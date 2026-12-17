@@ -1,0 +1,20 @@
+# Create art assets (All Rights Reserved by The Create Team — supply your own Create JAR)
+/assets/
+/create-assets/*.jar
+
+# Rust & Cargo build outputs
+/target/
+Cargo.lock
+
+# Horizon build caches & packaged artifacts
+/.horizon/
+/.horizon-cache/
+*.hmod
+*.pdb
+*.log
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
