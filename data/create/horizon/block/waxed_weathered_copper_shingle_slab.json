@@ -1,0 +1,7 @@
+{
+  "template": "minecraft:cut_copper_slab",
+  "item": true,
+  "properties": {
+    "requires_tool": true
+  }
+}

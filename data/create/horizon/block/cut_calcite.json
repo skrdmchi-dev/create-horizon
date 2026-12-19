@@ -1,0 +1,7 @@
+{
+  "template": "minecraft:calcite",
+  "item": true,
+  "properties": {
+    "requires_tool": true
+  }
+}

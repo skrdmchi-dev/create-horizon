@@ -1,0 +1,53 @@
+{
+  "template": "minecraft:glass",
+  "item": true,
+  "properties": {
+    "hardness": 1.5,
+    "explosion_resistance": 6.0,
+    "occludes": false
+  },
+  "state_properties": {
+    "bottom": {
+      "type": "boolean"
+    },
+    "top": {
+      "type": "boolean"
+    },
+    "x": {
+      "type": "boolean"
+    },
+    "z": {
+      "type": "boolean"
+    }
+  },
+  "default_state": {
+    "bottom": "false",
+    "top": "false",
+    "x": "false",
+    "z": "false"
+  },
+  "shapes": {
+    "default": [
+      [
+        0,
+        0,
+        0,
+        1,
+        1,
+        1
+      ]
+    ]
+  },
+  "collision_shapes": {
+    "default": [
+      [
+        0,
+        0,
+        0,
+        1,
+        1,
+        1
+      ]
+    ]
+  }
+}

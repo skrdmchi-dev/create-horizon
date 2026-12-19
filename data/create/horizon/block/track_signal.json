@@ -1,0 +1,49 @@
+{
+  "template": "minecraft:gold_block",
+  "item": true,
+  "properties": {
+    "hardness": 1.5,
+    "explosion_resistance": 6.0,
+    "occludes": false
+  },
+  "state_properties": {
+    "powered": {
+      "type": "boolean"
+    },
+    "type": {
+      "type": "enum",
+      "values": [
+        "cross_signal",
+        "entry_signal"
+      ]
+    }
+  },
+  "default_state": {
+    "powered": "false",
+    "type": "cross_signal"
+  },
+  "shapes": {
+    "default": [
+      [
+        0,
+        0,
+        0,
+        1,
+        1,
+        1
+      ]
+    ]
+  },
+  "collision_shapes": {
+    "default": [
+      [
+        0,
+        0,
+        0,
+        1,
+        1,
+        1
+      ]
+    ]
+  }
+}

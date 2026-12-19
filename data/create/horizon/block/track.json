@@ -1,0 +1,70 @@
+{
+  "template": "minecraft:gold_block",
+  "item": true,
+  "properties": {
+    "hardness": 1.5,
+    "explosion_resistance": 6.0,
+    "occludes": false
+  },
+  "state_properties": {
+    "shape": {
+      "type": "enum",
+      "values": [
+        "ae",
+        "an",
+        "as",
+        "aw",
+        "cr_d",
+        "cr_ndx",
+        "cr_ndz",
+        "cr_o",
+        "cr_pdx",
+        "cr_pdz",
+        "nd",
+        "none",
+        "pd",
+        "te",
+        "tn",
+        "ts",
+        "tw",
+        "xo",
+        "zo"
+      ]
+    },
+    "turn": {
+      "type": "boolean"
+    },
+    "waterlogged": {
+      "type": "boolean"
+    }
+  },
+  "default_state": {
+    "shape": "ae",
+    "turn": "false",
+    "waterlogged": "false"
+  },
+  "shapes": {
+    "default": [
+      [
+        0,
+        0,
+        0,
+        1,
+        0.125,
+        1
+      ]
+    ]
+  },
+  "collision_shapes": {
+    "default": [
+      [
+        0,
+        0,
+        0,
+        1,
+        0.125,
+        1
+      ]
+    ]
+  }
+}

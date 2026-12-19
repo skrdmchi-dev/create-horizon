@@ -1,0 +1,7 @@
+{
+  "template": "minecraft:quartz_pillar",
+  "item": true,
+  "properties": {
+    "requires_tool": true
+  }
+}

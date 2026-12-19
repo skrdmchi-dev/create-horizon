@@ -1,0 +1,68 @@
+{
+  "template": "minecraft:glass",
+  "item": true,
+  "properties": {
+    "hardness": 1.5,
+    "explosion_resistance": 6.0,
+    "occludes": false
+  },
+  "state_properties": {
+    "backwards": {
+      "type": "boolean"
+    },
+    "powered": {
+      "type": "boolean"
+    },
+    "rail_type": {
+      "type": "enum",
+      "values": [
+        "activator_rail",
+        "controller_rail",
+        "detector_rail",
+        "powered_rail",
+        "regular"
+      ]
+    },
+    "shape": {
+      "type": "enum",
+      "values": [
+        "east_west",
+        "north_south"
+      ]
+    },
+    "waterlogged": {
+      "type": "boolean"
+    }
+  },
+  "default_state": {
+    "backwards": "false",
+    "powered": "false",
+    "rail_type": "activator_rail",
+    "shape": "east_west",
+    "waterlogged": "false"
+  },
+  "shapes": {
+    "default": [
+      [
+        0,
+        0,
+        0,
+        1,
+        1,
+        1
+      ]
+    ]
+  },
+  "collision_shapes": {
+    "default": [
+      [
+        0,
+        0,
+        0,
+        1,
+        1,
+        1
+      ]
+    ]
+  }
+}

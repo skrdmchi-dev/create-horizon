@@ -1,0 +1,64 @@
+{
+  "template": "minecraft:glass",
+  "item": true,
+  "properties": {
+    "hardness": 1.5,
+    "explosion_resistance": 6.0,
+    "occludes": false
+  },
+  "state_properties": {
+    "face": {
+      "type": "enum",
+      "values": [
+        "ceiling",
+        "floor",
+        "wall"
+      ]
+    },
+    "facing": {
+      "type": "enum",
+      "values": [
+        "east",
+        "north",
+        "south",
+        "west"
+      ]
+    },
+    "waterlogged": {
+      "type": "boolean"
+    },
+    "written": {
+      "type": "boolean"
+    }
+  },
+  "default_state": {
+    "face": "ceiling",
+    "facing": "east",
+    "waterlogged": "false",
+    "written": "false"
+  },
+  "shapes": {
+    "default": [
+      [
+        0.25,
+        0,
+        0.25,
+        0.75,
+        0.5,
+        0.75
+      ]
+    ]
+  },
+  "collision_shapes": {
+    "default": [
+      [
+        0.25,
+        0,
+        0.25,
+        0.75,
+        0.5,
+        0.75
+      ]
+    ]
+  }
+}

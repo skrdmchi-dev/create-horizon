@@ -1,0 +1,65 @@
+{
+  "template": "minecraft:gold_block",
+  "item": true,
+  "properties": {
+    "occludes": false
+  },
+  "state_properties": {
+    "ceiling": {
+      "type": "boolean"
+    }
+  },
+  "default_state": {
+    "ceiling": "false"
+  },
+  "shapes": {
+    "property": "ceiling",
+    "values": {
+      "false": [
+        [
+          0.125,
+          0,
+          0.125,
+          0.875,
+          0.625,
+          0.875
+        ]
+      ],
+      "true": [
+        [
+          0.125,
+          0.375,
+          0.125,
+          0.875,
+          1,
+          0.875
+        ]
+      ]
+    }
+  },
+  "collision_shapes": {
+    "property": "ceiling",
+    "values": {
+      "false": [
+        [
+          0.125,
+          0,
+          0.125,
+          0.875,
+          0.625,
+          0.875
+        ]
+      ],
+      "true": [
+        [
+          0.125,
+          0.375,
+          0.125,
+          0.875,
+          1,
+          0.875
+        ]
+      ]
+    }
+  }
+}

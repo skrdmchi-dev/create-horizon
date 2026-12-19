@@ -1,0 +1,7 @@
+{
+  "template": "minecraft:copper_block",
+  "item": true,
+  "properties": {
+    "requires_tool": true
+  }
+}

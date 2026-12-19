@@ -1,0 +1,9 @@
+{
+  "template": "minecraft:scaffolding",
+  "item": true,
+  "properties": {
+    "hardness": 1.5,
+    "explosion_resistance": 6.0,
+    "occludes": false
+  }
+}

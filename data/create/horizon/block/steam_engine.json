@@ -1,0 +1,104 @@
+{
+  "template": "minecraft:copper_block",
+  "item": true,
+  "properties": {
+    "occludes": false
+  },
+  "state_properties": {
+    "face": {
+      "type": "enum",
+      "values": [
+        "floor",
+        "wall",
+        "ceiling"
+      ]
+    },
+    "facing": {
+      "type": "enum",
+      "values": [
+        "north",
+        "south",
+        "west",
+        "east"
+      ]
+    },
+    "waterlogged": {
+      "type": "boolean"
+    }
+  },
+  "default_state": {
+    "face": "floor",
+    "facing": "north",
+    "waterlogged": "false"
+  },
+  "shapes": {
+    "property": "face",
+    "values": {
+      "floor": [
+        [
+          0.0625,
+          0,
+          0.0625,
+          0.9375,
+          1,
+          0.9375
+        ]
+      ],
+      "ceiling": [
+        [
+          0.0625,
+          0,
+          0.0625,
+          0.9375,
+          1,
+          0.9375
+        ]
+      ],
+      "wall": [
+        [
+          0.0625,
+          0.0625,
+          0.0625,
+          0.9375,
+          0.9375,
+          0.9375
+        ]
+      ]
+    }
+  },
+  "collision_shapes": {
+    "property": "face",
+    "values": {
+      "floor": [
+        [
+          0.0625,
+          0,
+          0.0625,
+          0.9375,
+          1,
+          0.9375
+        ]
+      ],
+      "ceiling": [
+        [
+          0.0625,
+          0,
+          0.0625,
+          0.9375,
+          1,
+          0.9375
+        ]
+      ],
+      "wall": [
+        [
+          0.0625,
+          0.0625,
+          0.0625,
+          0.9375,
+          0.9375,
+          0.9375
+        ]
+      ]
+    }
+  }
+}

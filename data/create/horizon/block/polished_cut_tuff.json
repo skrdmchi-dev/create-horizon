@@ -1,0 +1,7 @@
+{
+  "template": "minecraft:tuff",
+  "item": true,
+  "properties": {
+    "requires_tool": true
+  }
+}

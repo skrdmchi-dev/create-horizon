@@ -1,0 +1,7 @@
+{
+  "template": "minecraft:andesite_wall",
+  "item": true,
+  "properties": {
+    "requires_tool": true
+  }
+}
