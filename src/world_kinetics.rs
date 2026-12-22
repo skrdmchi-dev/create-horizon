@@ -1,0 +1,575 @@
+use std::collections::{HashMap, HashSet};
+
+pub use crate::engine::kinetics::{Axis, Kind, Node, Pos, Status};
+pub use crate::engine::placement::Direction as Dir;
+use crate::engine::pressing::{PressCycle, PressMode};
+use crate::engine::visual::{CrankMotion, FlywheelMotion};
+
+pub fn dir_from_str(s: &str) -> Dir {
+    match s {
+        "up" => Dir::Up,
+        "down" => Dir::Down,
+        "south" => Dir::South,
+        "east" => Dir::East,
+        "west" => Dir::West,
+        _ => Dir::North,
+    }
+}
+
+pub fn axis_from_str(s: &str) -> Axis {
+    match s {
+        "x" | "east" | "west" => Axis::X,
+        "z" | "north" | "south" => Axis::Z,
+        _ => Axis::Y,
+    }
+}
+
+pub fn axis_next(a: Axis) -> Axis {
+    match a {
+        Axis::X => Axis::Y,
+        Axis::Y => Axis::Z,
+        Axis::Z => Axis::X,
+    }
+}
+
+pub fn is_kinetic_block(id: &str) -> bool {
+    matches!(
+        id,
+        "create:cogwheel"
+            | "create:large_cogwheel"
+            | "create:andesite_encased_cogwheel"
+            | "create:brass_encased_cogwheel"
+            | "create:andesite_encased_large_cogwheel"
+            | "create:brass_encased_large_cogwheel"
+            | "create:shaft"
+            | "create:andesite_encased_shaft"
+            | "create:brass_encased_shaft"
+            | "create:water_wheel"
+            | "create:large_water_wheel"
+            | "create:hand_crank"
+            | "create:creative_motor"
+            | "create:gearbox"
+            | "create:clutch"
+            | "create:gearshift"
+            | "create:mechanical_press"
+            | "create:mechanical_mixer"
+            | "create:mechanical_saw"
+            | "create:mechanical_drill"
+            | "create:flywheel"
+            | "create:crushing_wheel"
+            | "create:millstone"
+            | "create:deployer"
+            | "create:encased_fan"
+            | "create:speedometer"
+            | "create:stressometer"
+            | "create:rotation_speed_controller"
+            | "create:mechanical_pump"
+            | "create:mechanical_crafter"
+            | "create:mechanical_arm"
+            | "create:encased_chain_drive"
+            | "create:adjustable_chain_gearshift"
+    )
+}
+
+#[derive(Clone, Debug)]
+pub struct KineticRecord {
+    pub block_id: String,
+    pub pos: Pos,
+    pub axis: Axis,
+    pub facing: Dir,
+    pub powered: bool,
+    pub top_shaft: bool,
+    pub bottom_shaft: bool,
+    pub extension: bool,
+    pub placed_seq: u64,
+    pub source_rpm: f32,
+    pub crank_ticks: u32,
+    pub crank_motion: CrankMotion,
+    pub flywheel_motion: FlywheelMotion,
+    pub press_cycle: PressCycle,
+    pub press_mode: PressMode,
+    pub prev_press_ticks: i32,
+    pub mixer_progress: f32,
+    pub mixer_hold_ticks: u32,
+    pub mixing: bool,
+    pub rpm: f32,
+    pub prev_rpm: f32,
+    pub speed_burst_ticks: u8,
+    pub port_rpms: [f32; 6],
+    pub stress_capacity: f32,
+    pub stress_used: f32,
+    pub status: Status,
+}
+
+impl KineticRecord {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        pos: Pos,
+        block_id: &str,
+        axis: Axis,
+        facing: Dir,
+        powered: bool,
+        top_shaft: bool,
+        bottom_shaft: bool,
+        extension: bool,
+        placed_seq: u64,
+    ) -> Self {
+        let source_rpm = match block_id {
+            "create:creative_motor" => 16.0,
+            "create:rotation_speed_controller" => 16.0,
+            _ => 0.0,
+        };
+        Self {
+            block_id: block_id.to_owned(),
+            pos,
+            axis,
+            facing,
+            powered,
+            top_shaft,
+            bottom_shaft,
+            extension,
+            placed_seq,
+            source_rpm,
+            crank_ticks: 0,
+            crank_motion: CrankMotion::default(),
+            flywheel_motion: FlywheelMotion::default(),
+            press_cycle: PressCycle::default(),
+            press_mode: PressMode::World,
+            prev_press_ticks: 0,
+            mixer_progress: 0.0,
+            mixer_hold_ticks: 0,
+            mixing: false,
+            rpm: 0.0,
+            prev_rpm: 0.0,
+            speed_burst_ticks: 0,
+            port_rpms: [0.0; 6],
+            stress_capacity: 0.0,
+            stress_used: 0.0,
+            status: Status::Idle,
+        }
+    }
+
+    pub fn is_generator(&self) -> bool {
+        matches!(
+            self.block_id.as_str(),
+            "create:creative_motor"
+                | "create:hand_crank"
+                | "create:water_wheel"
+                | "create:large_water_wheel"
+        )
+    }
+
+    /// Build the exact 1:1 `crate::engine::kinetics::Node` for this block.
+    pub fn to_engine_node(&self) -> Node {
+        let kind = match self.block_id.as_str() {
+            "create:creative_motor" => Kind::Motor {
+                facing: self.facing.vector(),
+                rpm: self.source_rpm,
+                capacity: 16384.0,
+            },
+            "create:hand_crank" => Kind::Motor {
+                facing: self.facing.opposite().vector(),
+                rpm: if self.crank_ticks > 0 {
+                    self.source_rpm
+                } else {
+                    0.0
+                },
+                capacity: 8.0,
+            },
+            "create:water_wheel" => Kind::WaterWheel {
+                rpm: self.source_rpm,
+                capacity: 32.0,
+            },
+            "create:large_water_wheel" => Kind::WaterWheel {
+                rpm: self.source_rpm,
+                capacity: 128.0,
+            },
+            "create:cogwheel" => Kind::Cog { large: false },
+            "create:large_cogwheel" => Kind::Cog { large: true },
+            "create:andesite_encased_cogwheel" | "create:brass_encased_cogwheel" => {
+                Kind::EncasedCog {
+                    large: false,
+                    top_shaft: self.top_shaft,
+                    bottom_shaft: self.bottom_shaft,
+                }
+            }
+            "create:andesite_encased_large_cogwheel" | "create:brass_encased_large_cogwheel" => {
+                Kind::EncasedCog {
+                    large: true,
+                    top_shaft: self.top_shaft,
+                    bottom_shaft: self.bottom_shaft,
+                }
+            }
+            "create:gearbox" => Kind::Gearbox,
+            "create:clutch" => Kind::Clutch {
+                powered: self.powered,
+            },
+            "create:gearshift" => Kind::Gearshift {
+                powered: self.powered,
+            },
+            "create:mechanical_press" => Kind::Press,
+            "create:mechanical_mixer" => Kind::Mixer,
+            "create:millstone" => Kind::Millstone,
+            "create:mechanical_crafter" => Kind::Crafter,
+            "create:mechanical_pump" => Kind::Pump,
+            "create:mechanical_arm" => Kind::MechanicalArm,
+            "create:crushing_wheel" => Kind::CrushingWheel,
+            "create:rotation_speed_controller" => Kind::SpeedController {
+                target_rpm: self.source_rpm,
+            },
+            "create:mechanical_drill"
+            | "create:mechanical_saw"
+            | "create:deployer"
+            | "create:encased_fan" => Kind::Consumer {
+                facing: self.facing.opposite().vector(),
+                impact: 4.0,
+            },
+            _ => Kind::Shaft,
+        };
+        let axis = match self.block_id.as_str() {
+            "create:mechanical_mixer" | "create:millstone" | "create:mechanical_arm" => Axis::Y,
+            _ => self.axis,
+        };
+        Node {
+            pos: self.pos,
+            axis,
+            kind,
+        }
+    }
+
+    pub fn port_speed(&self, d: Dir) -> f32 {
+        self.port_rpms[d as usize]
+    }
+}
+
+#[derive(Default)]
+pub struct KineticWorld {
+    pub nodes: HashMap<Pos, KineticRecord>,
+    pub dirty: bool,
+    pub next_seq: u64,
+    pub pending_breaks: Vec<Pos>,
+}
+
+impl KineticWorld {
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_block(
+        &mut self,
+        pos: Pos,
+        block_id: &str,
+        axis_prop: Option<&str>,
+        facing_prop: Option<&str>,
+        powered_prop: Option<&str>,
+        top_shaft_prop: Option<&str>,
+        bottom_shaft_prop: Option<&str>,
+    ) {
+        self.set_block_ext(
+            pos,
+            block_id,
+            axis_prop,
+            facing_prop,
+            powered_prop,
+            top_shaft_prop,
+            bottom_shaft_prop,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_block_ext(
+        &mut self,
+        pos: Pos,
+        block_id: &str,
+        axis_prop: Option<&str>,
+        facing_prop: Option<&str>,
+        powered_prop: Option<&str>,
+        top_shaft_prop: Option<&str>,
+        bottom_shaft_prop: Option<&str>,
+        extension_prop: Option<&str>,
+    ) {
+        if is_kinetic_block(block_id) {
+            let facing = match facing_prop {
+                Some(f) => dir_from_str(f),
+                None => match axis_prop {
+                    Some("x") => Dir::East,
+                    Some("z") => Dir::South,
+                    _ => Dir::Up,
+                },
+            };
+            let axis = match block_id {
+                "create:mechanical_mixer" | "create:millstone" | "create:mechanical_arm" => {
+                    Axis::Y
+                }
+                _ => match axis_prop {
+                    Some(a) => axis_from_str(a),
+                    None => facing.axis(),
+                },
+            };
+            let powered = powered_prop == Some("true");
+            let top_shaft = top_shaft_prop != Some("false");
+            let bottom_shaft = bottom_shaft_prop != Some("false");
+            let extension = extension_prop == Some("true");
+
+            if let Some(existing) = self.nodes.get_mut(&pos) {
+                if existing.block_id == block_id {
+                    if existing.axis != axis
+                        || existing.facing != facing
+                        || existing.powered != powered
+                        || existing.top_shaft != top_shaft
+                        || existing.bottom_shaft != bottom_shaft
+                        || existing.extension != extension
+                    {
+                        existing.axis = axis;
+                        existing.facing = facing;
+                        existing.powered = powered;
+                        existing.top_shaft = top_shaft;
+                        existing.bottom_shaft = bottom_shaft;
+                        existing.extension = extension;
+                        self.dirty = true;
+                    }
+                    return;
+                }
+            }
+            self.next_seq = self.next_seq.wrapping_add(1);
+            let seq = self.next_seq;
+            self.nodes.insert(
+                pos,
+                KineticRecord::new(
+                    pos,
+                    block_id,
+                    axis,
+                    facing,
+                    powered,
+                    top_shaft,
+                    bottom_shaft,
+                    extension,
+                    seq,
+                ),
+            );
+            self.dirty = true;
+        } else if self.nodes.remove(&pos).is_some() {
+            self.dirty = true;
+        }
+    }
+
+    pub fn crank(&mut self, pos: Pos, reverse: bool) -> Option<f32> {
+        let rec = self.nodes.get_mut(&pos)?;
+        if rec.block_id != "create:hand_crank" {
+            return None;
+        }
+        rec.source_rpm = if reverse { -32.0 } else { 32.0 };
+        rec.crank_ticks = 40;
+        self.dirty = true;
+        Some(rec.source_rpm)
+    }
+
+    pub fn set_motor_rpm(&mut self, pos: Pos, rpm: f32) -> Option<f32> {
+        let rec = self.nodes.get_mut(&pos)?;
+        if !matches!(
+            rec.block_id.as_str(),
+            "create:creative_motor" | "create:rotation_speed_controller"
+        ) {
+            return None;
+        }
+        rec.source_rpm = rpm.round().clamp(-256.0, 256.0);
+        self.dirty = true;
+        Some(rec.source_rpm)
+    }
+
+    /// Adjust Creative Motor or Speed Controller RPM with clean Create snapping.
+    pub fn adjust_motor_rpm(&mut self, pos: Pos, step: f32, snap_to_step: bool) -> Option<f32> {
+        let rec = self.nodes.get_mut(&pos)?;
+        if !matches!(
+            rec.block_id.as_str(),
+            "create:creative_motor" | "create:rotation_speed_controller"
+        ) {
+            return None;
+        }
+        let next = if snap_to_step && step.abs() >= 2.0 {
+            let s = step.abs();
+            if step > 0.0 {
+                ((rec.source_rpm / s).floor() + 1.0) * s
+            } else {
+                ((rec.source_rpm / s).ceil() - 1.0) * s
+            }
+        } else {
+            rec.source_rpm + step
+        };
+        rec.source_rpm = next.round().clamp(-256.0, 256.0);
+        self.dirty = true;
+        Some(rec.source_rpm)
+    }
+
+    pub fn reverse_motor(&mut self, pos: Pos) -> Option<f32> {
+        let rec = self.nodes.get_mut(&pos)?;
+        if !matches!(
+            rec.block_id.as_str(),
+            "create:creative_motor" | "create:rotation_speed_controller"
+        ) {
+            return None;
+        }
+        rec.source_rpm = -rec.source_rpm;
+        self.dirty = true;
+        Some(rec.source_rpm)
+    }
+
+    /// Set Water Wheel / Large Water Wheel RPM using exact Create `waterwheel::rpm(score, large)`.
+    pub fn set_water_wheel_flow(&mut self, pos: Pos, flow_score: i32) {
+        if let Some(rec) = self.nodes.get_mut(&pos) {
+            let large = match rec.block_id.as_str() {
+                "create:water_wheel" => false,
+                "create:large_water_wheel" => true,
+                _ => return,
+            };
+            let target = crate::engine::waterwheel::rpm(flow_score, large);
+            if (rec.source_rpm - target).abs() > 0.01 {
+                rec.source_rpm = target;
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Tick Hand Crank timers, CrankMotion, FlywheelMotion, and recompute dirty networks.
+    /// Returns any newly broken block positions (over-speed > 256 RPM or conflicting rotation).
+    pub fn tick_sources(&mut self) -> Vec<Pos> {
+        for rec in self.nodes.values_mut() {
+            if rec.speed_burst_ticks > 0 {
+                rec.speed_burst_ticks -= 1;
+            }
+            if rec.block_id == "create:hand_crank" {
+                if rec.crank_ticks > 0 {
+                    rec.crank_ticks -= 1;
+                    if rec.crank_ticks == 0 {
+                        rec.source_rpm = 0.0;
+                        self.dirty = true;
+                    }
+                }
+                rec.crank_motion.tick(rec.rpm);
+            } else if rec.block_id == "create:flywheel" {
+                rec.flywheel_motion.tick(rec.rpm);
+            }
+        }
+        if self.dirty {
+            self.recompute();
+            self.dirty = false;
+        }
+        std::mem::take(&mut self.pending_breaks)
+    }
+
+    /// Solve every connected kinetic network using the exact 1:1 `crate::engine::kinetics::solve`.
+    /// Exactly like Create 6.0.10 `RotationPropagator`, any block forced above `256 RPM`
+    /// (`Status::TooFast`) or creating a rotational conflict (`ConflictingSources` /
+    /// `InconsistentCycle`) pops off & breaks instead of deadlocking the entire network at 0 RPM!
+    pub fn recompute(&mut self) {
+        for rec in self.nodes.values_mut() {
+            rec.prev_rpm = rec.rpm;
+        }
+        for _pass in 0..8 {
+            for rec in self.nodes.values_mut() {
+                rec.rpm = 0.0;
+                rec.port_rpms = [0.0; 6];
+                rec.stress_capacity = 0.0;
+                rec.stress_used = 0.0;
+                rec.status = Status::Idle;
+            }
+
+            let engine_nodes: HashMap<Pos, Node> = self
+                .nodes
+                .iter()
+                .map(|(&p, r)| (p, r.to_engine_node()))
+                .collect();
+
+            let mut visited: HashSet<(Pos, u8)> = HashSet::new();
+            let all_positions: Vec<Pos> = engine_nodes.keys().copied().collect();
+            let mut break_this_pass: Vec<Pos> = Vec::new();
+
+            for pos in all_positions {
+                if visited.contains(&(pos, 0)) {
+                    continue;
+                }
+                let Some(&start) = engine_nodes.get(&pos) else {
+                    continue;
+                };
+                let net = crate::engine::kinetics::solve(start, |p| engine_nodes.get(&p).copied());
+                for &(vpos, vhalf) in &net.vertices {
+                    visited.insert((vpos, vhalf));
+                }
+
+                match net.status {
+                    Status::TooFast => {
+                        // Break the offending over-speed block(s) (|speed| > 256 RPM),
+                        // preferring the most recently placed non-generator block!
+                        let victim = net
+                            .theoretical
+                            .iter()
+                            .filter(|&(_, &spd)| !spd.is_finite() || spd.abs() > 256.01)
+                            .filter_map(|(&p, &spd)| {
+                                let rec = self.nodes.get(&p)?;
+                                Some((!rec.is_generator(), rec.placed_seq, spd.abs(), p))
+                            })
+                            .max_by(|a, b| {
+                                a.0.cmp(&b.0)
+                                    .then_with(|| a.1.cmp(&b.1))
+                                    .then_with(|| a.2.total_cmp(&b.2))
+                            })
+                            .map(|(_, _, _, p)| p);
+                        if let Some(vp) = victim {
+                            break_this_pass.push(vp);
+                            continue;
+                        }
+                    }
+                    Status::ConflictingSources | Status::InconsistentCycle => {
+                        // Break the most recently placed block in the conflicting loop
+                        // (preferring non-generators so the motor stays alive!)
+                        let victim = net
+                            .vertices
+                            .iter()
+                            .filter_map(|&(p, _)| {
+                                let rec = self.nodes.get(&p)?;
+                                Some((!rec.is_generator(), rec.placed_seq, p))
+                            })
+                            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+                            .map(|(_, _, p)| p);
+                        if let Some(vp) = victim {
+                            break_this_pass.push(vp);
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+
+                for &(vpos, vhalf) in &net.vertices {
+                    if let Some(rec) = self.nodes.get_mut(&vpos) {
+                        if vhalf == 0 || rec.rpm.abs() < 0.01 {
+                            rec.rpm = net.speed(vpos);
+                            rec.stress_capacity = net.capacity;
+                            rec.stress_used = net.stress;
+                            rec.status = net.status;
+                        }
+                        for dir in Dir::ALL {
+                            let ps = net.port_speed(vpos, dir.vector());
+                            if ps.abs() > 0.001 {
+                                rec.port_rpms[dir as usize] = ps;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if break_this_pass.is_empty() {
+                break;
+            }
+            for bp in break_this_pass {
+                if self.nodes.remove(&bp).is_some() {
+                    self.pending_breaks.push(bp);
+                }
+            }
+        }
+        // Trigger Create's iconic speed-colored RotationIndicatorParticle arc burst whenever
+        // a kinetic block starts spinning or changes speed (`00_06_motor_box.png`, `00_33_cog_helper.png`)!
+        for rec in self.nodes.values_mut() {
+            if rec.rpm.abs() > 0.5 && (rec.rpm - rec.prev_rpm).abs() > 0.5 {
+                rec.speed_burst_ticks = 40;
+            }
+        }
+    }
+}
