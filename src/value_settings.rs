@@ -1,4 +1,4 @@
-use mod_api::{DrawContext, ScreenView, WorldDepth, WorldDrawContext, WorldQuad, WorldText};
+use mod_api::{DrawContext, ScreenView, WorldDepth, WorldDrawContext, WorldQuad};
 
 use crate::engine::kinetics::{Axis, Pos};
 use crate::engine::placement::Direction as Dir;
@@ -472,14 +472,29 @@ pub fn hit_value_box(pos: Pos, target: ValueBoxTarget, side: Dir, hit_point: [f6
     tan_sq <= 0.24 * 0.24
 }
 
-/// Draw Create 6.0.10's EXACT 3D Value Box on a Creative Motor / Speed Controller face
-/// (`motor_value_world.rs` + `assets/create/textures/gui/icons.png` tile `(2,8)`):
-///
-/// - When `active` (crosshair directly on this Value Box): draws the **4 thick, bright-white
-///   L-shaped corner brackets** (`icons.png` tile `(2,8)`: outer bounds `±3/16`, thickness `1/16`,
-///   arm length `2/16`, `2/16` center gap on all 4 sides, pure full-bright `0xFFFF_FFFF`)!
-/// - Draws bold pure-white outlined RPM text (`#EDEDED` with `#262626` dark 4-corner outline)
-///   flush inside the dial face with NO dark rectangle backing!
+/// Crisp 5x7 Minecraft-style bitmap glyph rows (bit 4 = leftmost pixel, bit 0 = rightmost pixel).
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00001, 0b10001, 0b01110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        _ => [0; 7],
+    }
+}
+
+/// Draw Create 6.0.10's EXACT 3D Value Box on a Creative Motor / Speed Controller face:
+/// - **ONLY visible when `active` (looking directly at that Value Box!)** — never floats on its own!
+/// - Draws the **4 thick, bright-white L-shaped corner brackets** flush on the face plane.
+/// - Draws the RPM digits as **flat, face-locked 3D `WorldQuad` pixel-font** directly ON the block
+///   model surface (ZERO camera-facing billboard rotation!) with a 1px dark drop shadow!
 pub fn draw_world_value_box(
     draw: &mut dyn WorldDrawContext,
     pos: Pos,
@@ -488,21 +503,30 @@ pub fn draw_world_value_box(
     rpm: f32,
     active: bool,
 ) {
-    if !target_side_active(target, face) {
+    // Exact Create `ValueBoxRenderer`: ONLY draw when the player is looking directly at this Value Box!
+    if !active || !target_side_active(target, face) {
         return;
     }
     let [fx, fy, fz] = face.vector();
     let c = value_box_center(pos, target, face);
-    // Cleanly outside the dial face (zero depth occlusion, tight against surface!)
-    let cx = c[0] + fx as f64 * 0.004;
-    let cy = c[1] + fy as f64 * 0.004;
-    let cz = c[2] + fz as f64 * 0.004;
+    // Flush directly on top of the dial surface (`+0.003` off surface to prevent z-fighting)
+    let cx = c[0] + fx as f64 * 0.003;
+    let cy = c[1] + fy as f64 * 0.003;
+    let cz = c[2] + fz as f64 * 0.003;
 
-    // Unit tangent vectors `(u, v)` on `face`, scaled in block units (1 pixel = 1/16 = 0.0625)
+    // Right-handed `(right, up)` basis on `face` (`right x up == face_normal`), locked to the model!
     let (ux, vx): ([f64; 3], [f64; 3]) = match face {
-        Dir::Up | Dir::Down => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
-        Dir::North | Dir::South => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
-        Dir::East | Dir::West => ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        Dir::South => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        Dir::North => ([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        Dir::East => ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
+        Dir::West => ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        Dir::Up => match target {
+            ValueBoxTarget::Motor(Dir::South) => ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ValueBoxTarget::Motor(Dir::East) => ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            ValueBoxTarget::Motor(Dir::West) => ([0.0, 0.0, -1.0], [-1.0, 0.0, 0.0]),
+            _ => ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+        },
+        Dir::Down => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
     };
 
     let pt = |u: f64, v: f64, n_off: f64| -> [f64; 3] {
@@ -513,70 +537,69 @@ pub fn draw_world_value_box(
         ]
     };
 
-    // Exact 1:1 Create `ValueBox.java` lines 86-97:
-    // NO dark/black square behind the number! Only the 4 THICK BRIGHT-WHITE L-CORNERS (`icons.png`
-    // tile `(2,8)`) when `active`, drawn cleanly on top of the dial face!
-    if active {
-        let px = if matches!(target, ValueBoxTarget::SpeedController(_)) {
-            0.82 / 16.0
-        } else {
-            1.005 / 16.0
-        };
-        let white = 0xFFFF_FFFF;
-        let cn = 0.006;
-        let mut quads = Vec::with_capacity(16);
-        let mut push_rect = |u0: f64, u1: f64, v0: f64, v1: f64| {
-            let q0 = pt(u0 * px, v0 * px, cn);
-            let q1 = pt(u1 * px, v0 * px, cn);
-            let q2 = pt(u1 * px, v1 * px, cn);
-            let q3 = pt(u0 * px, v1 * px, cn);
-            quads.push(WorldQuad::new([q0, q1, q2, q3], white, WorldDepth::Tested));
-            quads.push(WorldQuad::new([q0, q3, q2, q1], white, WorldDepth::Tested));
-        };
-        // Top-left L-bracket
-        push_rect(-3.0, -1.0, 2.0, 3.0);
-        push_rect(-3.0, -2.0, 1.0, 2.0);
-        // Top-right L-bracket
-        push_rect(1.0, 3.0, 2.0, 3.0);
-        push_rect(2.0, 3.0, 1.0, 2.0);
-        // Bottom-left L-bracket
-        push_rect(-3.0, -1.0, -3.0, -2.0);
-        push_rect(-3.0, -2.0, -2.0, -1.0);
-        // Bottom-right L-bracket
-        push_rect(1.0, 3.0, -3.0, -2.0);
-        push_rect(2.0, 3.0, -2.0, -1.0);
-        let _ = draw.quads(&quads);
+    let px = if matches!(target, ValueBoxTarget::SpeedController(_)) {
+        0.82 / 16.0
+    } else {
+        1.005 / 16.0
+    };
+    let white = 0xFFFF_FFFF;
+    let shadow_col = 0xFF22_2222;
+    let mut quads = Vec::with_capacity(180);
+    let mut push_rect = |u0: f64, u1: f64, v0: f64, v1: f64, n: f64, col: u32| {
+        let q0 = pt(u0, v0, n);
+        let q1 = pt(u1, v0, n);
+        let q2 = pt(u1, v1, n);
+        let q3 = pt(u0, v1, n);
+        quads.push(WorldQuad::new([q0, q1, q2, q3], col, WorldDepth::Tested));
+        quads.push(WorldQuad::new([q0, q3, q2, q1], col, WorldDepth::Tested));
+    };
+
+    // 1. 4 thick bright-white L-brackets (`icons.png` tile `(2,8)`) glued flat on the face!
+    let cn = 0.004;
+    // Top-left L-bracket
+    push_rect(-3.0 * px, -1.0 * px, 2.0 * px, 3.0 * px, cn, white);
+    push_rect(-3.0 * px, -2.0 * px, 1.0 * px, 2.0 * px, cn, white);
+    // Top-right L-bracket
+    push_rect(1.0 * px, 3.0 * px, 2.0 * px, 3.0 * px, cn, white);
+    push_rect(2.0 * px, 3.0 * px, 1.0 * px, 2.0 * px, cn, white);
+    // Bottom-left L-bracket
+    push_rect(-3.0 * px, -1.0 * px, -3.0 * px, -2.0 * px, cn, white);
+    push_rect(-3.0 * px, -2.0 * px, -2.0 * px, -1.0 * px, cn, white);
+    // Bottom-right L-bracket
+    push_rect(1.0 * px, 3.0 * px, -3.0 * px, -2.0 * px, cn, white);
+    push_rect(2.0 * px, 3.0 * px, -2.0 * px, -1.0 * px, cn, white);
+
+    // 2. Crisp flat 3D pixel-font RPM digits painted directly onto the block face (ZERO billboard!)
+    let label = format!("{}", rpm.round().abs() as i32);
+    let chars: Vec<char> = label.chars().collect();
+    let total_cols = (chars.len() * 6).saturating_sub(1) as f64;
+    let total_rows = 7.0f64;
+    // Fit cleanly inside the `±2.4 * px` inner dial window (`0.82` for 3 digits, `1.0` for 1-2 digits)
+    let box_inner_w = 4.6 * px;
+    let box_inner_h = 3.2 * px;
+    let dot = (box_inner_w / total_cols).min(box_inner_h / total_rows);
+    let start_u = -0.5 * total_cols * dot;
+    let start_v = 0.5 * total_rows * dot;
+    let n_shadow = 0.0045;
+    let n_front = 0.0065;
+
+    for (ci, &ch) in chars.iter().enumerate() {
+        let rows = glyph_5x7(ch);
+        let col_off = (ci * 6) as f64;
+        for (ri, &bits) in rows.iter().enumerate() {
+            for bit in 0..5 {
+                if (bits >> (4 - bit)) & 1 != 0 {
+                    let u0 = start_u + (col_off + bit as f64) * dot;
+                    let u1 = u0 + dot;
+                    let v1 = start_v - (ri as f64) * dot;
+                    let v0 = v1 - dot;
+                    // 1px dark drop shadow behind, bright white pixel on top
+                    push_rect(u0 + dot * 0.5, u1 + dot * 0.5, v0 - dot * 0.5, v1 - dot * 0.5, n_shadow, shadow_col);
+                    push_rect(u0, u1, v0, v1, n_front, white);
+                }
+            }
+        }
     }
 
-    // Exact Create ValueBox bold outlined white RPM number (`#FFFFFF` front + `#242424` dark outline),
-    // tightened flush (`0.011` / `0.009` off face — eliminates steep-angle parallax drift in BUG-04!).
-    let label = format!("{}", rpm.round().abs() as i32);
-    let base_scale = if matches!(target, ValueBoxTarget::SpeedController(_)) {
-        if label.len() >= 3 { 0.36 } else { 0.44 }
-    } else if label.len() >= 3 {
-        0.46
-    } else {
-        0.56
-    };
-    let n_front = 0.011;
-    let n_back = 0.009;
-    let outline_d = 0.006;
-    for &(du, dv) in &[
-        (-outline_d, -outline_d),
-        (outline_d, -outline_d),
-        (-outline_d, outline_d),
-        (outline_d, outline_d),
-    ] {
-        let shadow = WorldText::new(pt(du, dv, n_back), &label, 0xFF24_2424, WorldDepth::Tested)
-            .scale(base_scale);
-        let _ = draw.text(&shadow);
-    }
-    let front = WorldText::new(
-        pt(0.0, 0.0, n_front),
-        label,
-        if active { 0xFFFF_FFFF } else { 0xFFED_EDED },
-        WorldDepth::Tested,
-    )
-    .scale(base_scale);
-    let _ = draw.text(&front);
+    let _ = draw.quads(&quads);
 }

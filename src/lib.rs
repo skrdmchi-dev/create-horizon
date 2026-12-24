@@ -24,15 +24,13 @@ use mod_api::{
     RegistrationContext, RenderGuiPostEvent, RightClickBlockEvent, RightClickItemEvent,
     ScreenClosingEvent, ScreenMouseButtonReleasedPreEvent, ScreenMouseScrolledPreEvent,
     ScreenRenderPostEvent, ServerHost, ServerTickEvent, SoundPlay, SoundSource,
-    StandaloneModelsEvent, StateForPlacementEvent, SubmitCustomGeometryEvent, Text,
+    StandaloneModelsEvent, StateForPlacementEvent, SubmitCustomGeometryEvent,
 };
 
 use goggles_hud::GogglesHudState;
 use placement_helpers::{cog_size_of_id, cog_survives, compute_helper};
-use recipes::{
-    DeployerState, FluidContainerState, HeldItem, MachineStorage, MillstoneState, SpoutState,
-};
-use render::{BurnerRecord, CreateModels, STANDALONE_MODEL_IDS};
+use recipes::{FluidContainerState, HeldItem, MachineStorage};
+use render::{BurnerRecord, CreateModels, MovingPiston, STANDALONE_MODEL_IDS};
 use value_settings::{Holding, LastAimedMotor, Panel, Setting, ValueBoxTarget, ValueUiState};
 use world_kinetics::{KineticWorld, axis_from_str, axis_next, dir_from_str, is_kinetic_block};
 
@@ -49,8 +47,11 @@ struct CreateState {
     known_basins: HashSet<[i32; 3]>,
     known_millstones: HashSet<[i32; 3]>,
     drills: HashMap<[i32; 3], (i32, i32)>,
+    /// Tracks active break-crack overlay `(target_pos, breaker_id)` for each Mechanical Drill
+    drill_break_targets: HashMap<[i32; 3], ([i32; 3], i32)>,
     fan_item_timers: HashMap<[i32; 3], u32>,
     piston_cooldowns: HashMap<[i32; 3], u32>,
+    moving_pistons: HashMap<[i32; 3], MovingPiston>,
     pending_tank_sync: HashSet<[i32; 3]>,
     item_names: HashMap<ItemKey, String>,
     models: CreateModels,
@@ -364,6 +365,12 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     "create:gearshift",
     "create:encased_chain_drive",
     "create:rotation_speed_controller",
+    "create:piston_extension_pole",
+    "create:mechanical_piston",
+    "create:sticky_mechanical_piston",
+    "create:stressometer",
+    "create:speedometer",
+    "create:mechanical_pump",
 ];
 
 /// Exact 1:1 Create 6.0.10 block placement backed by `create_engine::placement`
@@ -537,6 +544,61 @@ impl BlockPart for CreatePlacementPart {
                     s = ns;
                 }
             }
+            "create:piston_extension_pole" => {
+                // Exact 1:1 `PistonExtensionPoleBlock.java:122`:
+                // `facing = context.getClickedFace().getOpposite()` so clicking the back of a piston
+                // or end of an existing pole snaps straight along its axis!
+                if let Ok(ns) = s.with(&meta, "facing", face.opposite().name()) {
+                    s = ns;
+                }
+            }
+            "create:mechanical_piston"
+            | "create:sticky_mechanical_piston"
+            | "create:stressometer"
+            | "create:speedometer" => {
+                // Exact 1:1 `DirectionalAxisKineticBlock.java:48-90` & `GaugeBlock.java:63-97`:
+                let facing = if matches!(block, "create:stressometer" | "create:speedometer") {
+                    face
+                } else if sneaking {
+                    look
+                } else {
+                    look.opposite()
+                };
+                let face_axis = facing.axis();
+                let mut along_first = if face_axis != Axis::Y {
+                    face_axis == Axis::Z
+                } else if matches!(block, "create:stressometer" | "create:speedometer") {
+                    horiz.axis() != Axis::X
+                } else {
+                    horiz.axis() == Axis::X
+                };
+                // Snap perpendicular shaft axis to an adjacent kinetic shaft port if present!
+                if let Some(pref) = engine::placement::preferred(ports) {
+                    if pref.axis() != face_axis {
+                        along_first = match face_axis {
+                            Axis::X => pref.axis() == Axis::Y,
+                            Axis::Y => pref.axis() == Axis::X,
+                            Axis::Z => pref.axis() == Axis::X,
+                        };
+                    }
+                }
+                if let Ok(ns) = s.with(&meta, "facing", facing.name()) {
+                    s = ns;
+                }
+                if let Ok(ns) = s.with(
+                    &meta,
+                    "axis_along_first",
+                    if along_first { "true" } else { "false" },
+                ) {
+                    s = ns;
+                }
+            }
+            "create:mechanical_pump" => {
+                let facing = if sneaking { look } else { look.opposite() };
+                if let Ok(ns) = s.with(&meta, "facing", facing.name()) {
+                    s = ns;
+                }
+            }
             _ => return None,
         }
 
@@ -670,6 +732,9 @@ impl Hooks for CreateMod {
             event.view,
             event.draw,
         );
+
+        // 3b. Render smoothly-sliding Mechanical Piston contraptions (head + poles + pushed blocks!)
+        render::draw_moving_pistons(host, &st.models, &st.moving_pistons, event.view, event.draw);
 
         st.active_helper_arrow = None;
         let mut aimed_motor_now = false;
@@ -807,42 +872,21 @@ impl Hooks for CreateMod {
             }
         }
 
-        // Draw exact 1:1 3D Value Box on the single aimed Creative Motor dial face (`00_06_motor_box.png`
-        // & user reference screenshot — NEVER clutters other faces with floating numbers!).
-        if let Some(lm) = st.value_ui.last_motor {
-            if let Some(rec) = st.kinetics.nodes.get(&lm.pos) {
-                let rpm = rec.source_rpm;
-                let cam = event.view.camera;
-                let chosen = if aimed_motor_now {
-                    lm.active_face.or_else(|| {
-                        // Aiming at motor rails/casing (e.g. Goggles check): pick single most camera-facing dial face
-                        Dir::ALL
-                            .into_iter()
-                            .filter(|&d| value_settings::target_side_active(lm.target, d))
-                            .filter_map(|d| {
-                                let c = value_settings::value_box_center(lm.pos, lm.target, d);
-                                let fv = d.vector();
-                                let dot = (cam[0] - c[0]) * fv[0] as f64
-                                    + (cam[1] - c[1]) * fv[1] as f64
-                                    + (cam[2] - c[2]) * fv[2] as f64;
-                                (dot > 0.02).then_some((d, dot))
-                            })
-                            .max_by(|a, b| a.1.total_cmp(&b.1))
-                            .map(|(d, _)| d)
-                    })
-                } else {
-                    lm.last_active_face
-                };
-                if let Some(face_dir) = chosen {
-                    let active = aimed_motor_now && lm.active_face == Some(face_dir);
-                    value_settings::draw_world_value_box(
-                        event.draw,
-                        lm.pos,
-                        lm.target,
-                        face_dir,
-                        rpm,
-                        active,
-                    );
+        // Exact 1:1 Create `ValueBoxRenderer`: ONLY draw the 4 white corners + flat face-locked RPM
+        // digits when the crosshair is directly aimed at this Value Box (NEVER floating on its own!).
+        if aimed_motor_now {
+            if let Some(lm) = st.value_ui.last_motor {
+                if let Some(face_dir) = lm.active_face {
+                    if let Some(rec) = st.kinetics.nodes.get(&lm.pos) {
+                        value_settings::draw_world_value_box(
+                            event.draw,
+                            lm.pos,
+                            lm.target,
+                            face_dir,
+                            rec.source_rpm,
+                            true,
+                        );
+                    }
                 }
             }
         }
@@ -2432,6 +2476,84 @@ impl Hooks for CreateMod {
             }
         }
 
+        // 4d. Piston Extension Pole chain placement helper (`PistonExtensionPoleBlock.PlacementHelper`)
+        if !sneaking
+            && held_id.as_deref() == Some("create:piston_extension_pole")
+            && matches!(
+                block_id.as_str(),
+                "create:piston_extension_pole"
+                    | "create:mechanical_piston"
+                    | "create:sticky_mechanical_piston"
+            )
+        {
+            if let Some(f_str) = parsed.facing {
+                let pdir = dir_from_str(f_str);
+                // Clicking an existing pole extends along whichever end is closer (or away from piston);
+                // clicking a piston's back face extends poles directly behind it!
+                let clicked_dir = Dir::from_vector(event.click.hit.face).unwrap_or(Dir::Up);
+                let step_dir = if block_id == "create:piston_extension_pole" {
+                    if clicked_dir.axis() == pdir.axis() {
+                        clicked_dir
+                    } else {
+                        pdir.opposite()
+                    }
+                } else if clicked_dir == pdir.opposite() {
+                    pdir.opposite()
+                } else {
+                    // Only chain-place behind the piston
+                    Dir::Up
+                };
+                if block_id == "create:piston_extension_pole" || clicked_dir == pdir.opposite() {
+                    let sv = step_dir.vector();
+                    let mut target = None;
+                    for dist in 1..=32i32 {
+                        let cand = [pos[0] + sv[0] * dist, pos[1] + sv[1] * dist, pos[2] + sv[2] * dist];
+                        let cs = level
+                            .block_state(server, cand)
+                            .and_then(|b| server.block_state_string(b))
+                            .unwrap_or_default();
+                        if cs.starts_with("create:piston_extension_pole") {
+                            continue;
+                        }
+                        if cs.starts_with("minecraft:air") || cs.starts_with("minecraft:cave_air") {
+                            target = Some(cand);
+                        }
+                        break;
+                    }
+                    if let Some(tpos) = target {
+                        let state_s = format!("create:piston_extension_pole[facing={f_str}]");
+                        if let Some(new_bs) = server.block_state_id(&state_s) {
+                            let _ = level.set_block(
+                                server,
+                                tpos,
+                                new_bs,
+                                BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
+                            );
+                            let _ = level.play_sound(
+                                server,
+                                "minecraft:block.wood.place",
+                                [tpos[0] as f64 + 0.5, tpos[1] as f64 + 0.5, tpos[2] as f64 + 0.5],
+                                SoundSource::Blocks,
+                                0.8,
+                                1.0,
+                            );
+                            if let Some(p) = player.as_ref() {
+                                if !p.is_creative(server).unwrap_or(false) {
+                                    consume_held_in_survival(
+                                        server,
+                                        event.click.player,
+                                        "create:piston_extension_pole",
+                                    );
+                                }
+                            }
+                            *event.cancellation_result = InteractionResult::Success;
+                            return Flow::Cancel;
+                        }
+                    }
+                }
+            }
+        }
+
         // 6. Encasing Shafts & Cogwheels + Manual Item Application
         if let Some(item_id) = held_id.as_deref() {
             let encased = match (block_id.as_str(), item_id) {
@@ -2607,6 +2729,9 @@ impl Hooks for CreateMod {
         };
 
         let mut breaks: Vec<[i32; 3]> = Vec::new();
+        let mut break_progress_writes: Vec<(i32, [i32; 3], i32)> = Vec::new();
+        let mut break_effects: Vec<([i32; 3], BlockState)> = Vec::new();
+        let mut drill_hurts: Vec<(mod_api::EntityRef, f32)> = Vec::new();
         let mut burner_state_updates: Vec<([i32; 3], Heat)> = Vec::new();
         let mut block_state_writes: Vec<([i32; 3], String)> = Vec::new();
         let mut tank_sync_positions: Vec<[i32; 3]> = Vec::new();
@@ -3086,7 +3211,8 @@ impl Hooks for CreateMod {
                 }
             }
 
-            // 8. Mechanical Drills: Exact `BlockBreakingKineticBlockEntity` block mining (BUG-02!)
+            // 8. Mechanical Drills: Exact `BlockBreakingKineticBlockEntity` cracking stages (0..9)
+            //    + `DrillBlock.entityInside` player & mob damage (`getDamage(speed)`)!
             let active_drills: Vec<([i32; 3], Dir, f32)> = st
                 .kinetics
                 .nodes
@@ -3094,12 +3220,66 @@ impl Hooks for CreateMod {
                 .filter(|(_, n)| n.block_id == "create:mechanical_drill" && n.rpm.abs() > 0.1)
                 .map(|(&p, n)| (p, n.facing, n.rpm.abs()))
                 .collect();
+            let active_drill_set: HashSet<[i32; 3]> =
+                active_drills.iter().map(|(p, _, _)| *p).collect();
+            // Clear crack overlays on any drill that stopped spinning or was removed!
+            let stale_drills: Vec<[i32; 3]> = st
+                .drill_break_targets
+                .keys()
+                .copied()
+                .filter(|p| !active_drill_set.contains(p))
+                .collect();
+            for sp in stale_drills {
+                if let Some((old_target, old_bid)) = st.drill_break_targets.remove(&sp) {
+                    break_progress_writes.push((old_bid, old_target, -1));
+                }
+                st.drills.remove(&sp);
+            }
             for (dpos, facing, rpm) in active_drills {
                 let fv = facing.vector();
                 let target = [dpos[0] + fv[0], dpos[1] + fv[1], dpos[2] + fv[2]];
-                let target_str = overworld
-                    .block_state(host, target)
-                    .and_then(|bs| host.block_state_string(bs));
+                // Stable negative breaker ID per drill position (matches `BlockBreakingKineticBlockEntity`)
+                let breaker_id = -(((dpos[0].wrapping_mul(73856093)
+                    ^ dpos[1].wrapping_mul(19349663)
+                    ^ dpos[2].wrapping_mul(83492791))
+                    & 0x3FFF_FFFF)
+                    .max(1));
+
+                // 8a. Hurt players & mobs intersecting the spinning Drill cone (`DrillBlock.java:62-73, 133-139`)!
+                let s = rpm as f64;
+                let dmg = ((s / 16.0).min(2.0) + (s / 32.0).min(4.0) + (s / 64.0).min(4.0))
+                    .clamp(1.0, 10.0) as f32;
+                let x0 = (dpos[0] as f64 - 0.1).min(dpos[0] as f64 + fv[0] as f64 * 0.95);
+                let y0 = (dpos[1] as f64 - 0.1).min(dpos[1] as f64 + fv[1] as f64 * 0.95);
+                let z0 = (dpos[2] as f64 - 0.1).min(dpos[2] as f64 + fv[2] as f64 * 0.95);
+                let x1 = (dpos[0] as f64 + 1.1).max(dpos[0] as f64 + 1.0 + fv[0] as f64 * 0.95);
+                let y1 = (dpos[1] as f64 + 1.1).max(dpos[1] as f64 + 1.0 + fv[1] as f64 * 0.95);
+                let z1 = (dpos[2] as f64 + 1.1).max(dpos[2] as f64 + 1.0 + fv[2] as f64 * 0.95);
+                if let Some(ents) = overworld.entities_in(host, [x0, y0, z0], [x1, y1, z1]) {
+                    for ent in ents {
+                        let is_item = host.item_entity(ent).is_some();
+                        if !is_item {
+                            drill_hurts.push((ent, dmg));
+                        }
+                    }
+                }
+                // Also explicitly check online players standing directly against the spinning drill bit!
+                for player_ref in host.players().server_players() {
+                    let pent = player_ref.entity();
+                    if let Some(ppos) = pent.position(host) {
+                        // Player AABB is [x-0.3..x+0.3, y..y+1.8, z-0.3..z+0.3]
+                        let hit_x = ppos[0] + 0.35 >= x0 && ppos[0] - 0.35 <= x1;
+                        let hit_y = ppos[1] + 1.8 >= y0 && ppos[1] <= y1;
+                        let hit_z = ppos[2] + 0.35 >= z0 && ppos[2] - 0.35 <= z1;
+                        if hit_x && hit_y && hit_z {
+                            drill_hurts.push((pent, dmg));
+                        }
+                    }
+                }
+
+                // 8b. Progressive block mining with REAL vanilla cracking stages `0..9` (`set_break_progress`)!
+                let target_bs = overworld.block_state(host, target);
+                let target_str = target_bs.and_then(|bs| host.block_state_string(bs));
                 let breakable = target_str.as_deref().is_some_and(|s| {
                     !s.starts_with("minecraft:air")
                         && !s.starts_with("minecraft:cave_air")
@@ -3110,16 +3290,39 @@ impl Hooks for CreateMod {
                         && !s.starts_with("minecraft:barrier")
                 });
                 if !breakable {
+                    if let Some((old_target, old_bid)) = st.drill_break_targets.remove(&dpos) {
+                        break_progress_writes.push((old_bid, old_target, -1));
+                    }
                     st.drills.remove(&dpos);
                     continue;
                 }
                 let entry = st.drills.entry(dpos).or_insert((0, 0));
                 if entry.1 > 0 {
                     entry.1 -= 1;
+                    // Emit subtle digging spark/chip particles while actively drilling!
+                    if st.tick_counter % 4 == 0 {
+                        st.pending_env_particles.push((
+                            [
+                                target[0] as f64 + 0.5 - fv[0] as f64 * 0.45,
+                                target[1] as f64 + 0.5 - fv[1] as f64 * 0.45,
+                                target[2] as f64 + 0.5 - fv[2] as f64 * 0.45,
+                            ],
+                            [-fv[0] as f64 * 0.08, 0.08, -fv[2] as f64 * 0.08],
+                            3,
+                        ));
+                    }
                     continue;
                 }
                 let break_speed = (rpm / 100.0).max(0.05);
-                let hardness = 1.5f32;
+                // Approximate vanilla hardness from block name (exact Create `destroyProgress += clamp(speed/hardness, 1, 10-p)`)
+                let hardness = match target_str.as_deref().unwrap_or("") {
+                    s if s.starts_with("minecraft:obsidian") || s.starts_with("minecraft:crying_obsidian") => 50.0,
+                    s if s.starts_with("minecraft:deepslate") || s.starts_with("minecraft:iron_block") || s.starts_with("minecraft:diamond_block") => 3.5,
+                    s if s.contains("_ore") || s.starts_with("minecraft:cobblestone") || s.starts_with("minecraft:gold_block") => 2.5,
+                    s if s.starts_with("minecraft:dirt") || s.starts_with("minecraft:grass_block") || s.starts_with("minecraft:sand") || s.starts_with("minecraft:gravel") => 0.6,
+                    s if s.contains("log") || s.contains("planks") || s.contains("wood") => 2.0,
+                    _ => 1.5,
+                };
                 let step_inc = ((break_speed / hardness) as i32).clamp(1, 10 - entry.0);
                 entry.0 += step_inc;
                 sounds.push((
@@ -3129,10 +3332,19 @@ impl Hooks for CreateMod {
                     1.0,
                 ));
                 if entry.0 >= 10 {
+                    if let Some(bs) = target_bs {
+                        break_effects.push((target, bs));
+                    }
                     breaks.push(target);
+                    break_progress_writes.push((breaker_id, target, -1));
+                    st.drill_break_targets.remove(&dpos);
                     st.drills.remove(&dpos);
                 } else {
+                    // Display REAL vanilla cracking stage `0..=9` on the mined block!
+                    let stage = (entry.0 - 1).clamp(0, 9);
                     entry.1 = ((hardness / break_speed) as i32).max(1);
+                    break_progress_writes.push((breaker_id, target, stage));
+                    st.drill_break_targets.insert(dpos, (target, breaker_id));
                 }
             }
 
@@ -3606,36 +3818,186 @@ impl Hooks for CreateMod {
                 tank_sync_positions = st.pending_tank_sync.drain().collect();
             }
 
-            // 15. Mechanical Piston discrete extension & retraction (BUG-07!)
+            // 15. Smooth IRL-like Mechanical Piston Contraption (`MechanicalPistonBlockEntity` + `LinearActuatorBlockEntity`!)
+            let dir_to_str = |d: Dir| match d {
+                Dir::Up => "up",
+                Dir::Down => "down",
+                Dir::North => "north",
+                Dir::South => "south",
+                Dir::East => "east",
+                Dir::West => "west",
+            };
+            let is_passable_for_piston = |s: &str| {
+                s.starts_with("minecraft:air")
+                    || s.starts_with("minecraft:cave_air")
+                    || s.starts_with("minecraft:void_air")
+                    || s.starts_with("minecraft:short_grass")
+                    || s.starts_with("minecraft:tall_grass")
+                    || s.starts_with("minecraft:water")
+            };
+            let is_immovable_for_piston = |s: &str| {
+                s.starts_with("minecraft:obsidian")
+                    || s.starts_with("minecraft:crying_obsidian")
+                    || s.starts_with("minecraft:bedrock")
+                    || s.starts_with("minecraft:barrier")
+                    || s.starts_with("create:mechanical_piston")
+                    || s.starts_with("create:sticky_mechanical_piston")
+            };
+
+            // 15a. Advance already-moving piston contraptions smoothly every tick (`clamp(rpm/512, -0.49, 0.49)`)!
+            let moving_keys: Vec<[i32; 3]> = st.moving_pistons.keys().copied().collect();
+            for ppos in moving_keys {
+                let node_opt = st.kinetics.nodes.get(&ppos).and_then(|n| {
+                    matches!(
+                        n.block_id.as_str(),
+                        "create:mechanical_piston" | "create:sticky_mechanical_piston"
+                    )
+                    .then_some(n.rpm)
+                });
+                let mut should_disassemble = false;
+                if let Some(mp) = st.moving_pistons.get_mut(&ppos) {
+                    mp.prev_offset = mp.offset;
+                    match node_opt {
+                        None => should_disassemble = true,
+                        Some(rpm) if rpm.abs() < 0.1 => should_disassemble = true,
+                        Some(rpm) => {
+                            let speed = (rpm / 512.0).clamp(-0.49, 0.49);
+                            let fv = mp.facing.vector();
+                            // If extending into a new integer cell ahead of the leading block, check obstacle collision
+                            if speed > 0.0 {
+                                let lead_off = mp.pushed_blocks.len() as i32;
+                                let next_cell = (mp.offset + speed).ceil() as i32 + lead_off;
+                                let cur_cell = mp.offset.ceil() as i32 + lead_off;
+                                if next_cell > cur_cell && next_cell <= mp.extension_length + lead_off {
+                                    let cp = [
+                                        ppos[0] + fv[0] * next_cell,
+                                        ppos[1] + fv[1] * next_cell,
+                                        ppos[2] + fv[2] * next_cell,
+                                    ];
+                                    let cs = overworld
+                                        .block_state(host, cp)
+                                        .and_then(|b| host.block_state_string(b))
+                                        .unwrap_or_else(|| "minecraft:air".to_owned());
+                                    if !is_passable_for_piston(&cs) {
+                                        mp.offset = mp.offset.floor();
+                                        should_disassemble = true;
+                                    }
+                                }
+                            }
+                            if !should_disassemble {
+                                mp.offset = (mp.offset + speed).clamp(0.0, mp.extension_length as f32);
+                                if (speed > 0.0 && mp.offset >= mp.extension_length as f32 - 0.001)
+                                    || (speed < 0.0 && mp.offset <= 0.001)
+                                {
+                                    should_disassemble = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if should_disassemble {
+                    if let Some(mp) = st.moving_pistons.remove(&ppos) {
+                        let fv = mp.facing.vector();
+                        let bv = mp.facing.opposite().vector();
+                        let dir_str = dir_to_str(mp.facing);
+                        let htype = if mp.sticky { "sticky" } else { "normal" };
+                        let final_ext = mp.offset.round().clamp(0.0, mp.extension_length as f32) as i32;
+                        let rem_back = (mp.extension_length - final_ext).max(0);
+                        // Restore unused poles behind the piston
+                        for s in 1..=rem_back {
+                            let bp = [ppos[0] + bv[0] * s, ppos[1] + bv[1] * s, ppos[2] + bv[2] * s];
+                            block_state_writes.push((
+                                bp,
+                                format!("create:piston_extension_pole[facing={dir_str}]"),
+                            ));
+                        }
+                        if final_ext == 0 {
+                            if let Some(cur_s) = overworld
+                                .block_state(host, ppos)
+                                .and_then(|b| host.block_state_string(b))
+                            {
+                                if cur_s.starts_with("create:mechanical_piston")
+                                    || cur_s.starts_with("create:sticky_mechanical_piston")
+                                {
+                                    block_state_writes.push((
+                                        ppos,
+                                        replace_prop_in_state_str(&cur_s, "state", "retracted"),
+                                    ));
+                                }
+                            }
+                            for (dist, bs_s) in mp.pushed_blocks {
+                                let dp = [ppos[0] + fv[0] * dist, ppos[1] + fv[1] * dist, ppos[2] + fv[2] * dist];
+                                block_state_writes.push((dp, bs_s));
+                            }
+                        } else {
+                            if let Some(cur_s) = overworld
+                                .block_state(host, ppos)
+                                .and_then(|b| host.block_state_string(b))
+                            {
+                                if cur_s.starts_with("create:mechanical_piston")
+                                    || cur_s.starts_with("create:sticky_mechanical_piston")
+                                {
+                                    block_state_writes.push((
+                                        ppos,
+                                        replace_prop_in_state_str(&cur_s, "state", "extended"),
+                                    ));
+                                }
+                            }
+                            for s in 1..final_ext {
+                                let fp = [ppos[0] + fv[0] * s, ppos[1] + fv[1] * s, ppos[2] + fv[2] * s];
+                                block_state_writes.push((
+                                    fp,
+                                    format!("create:piston_extension_pole[facing={dir_str}]"),
+                                ));
+                            }
+                            let hp = [
+                                ppos[0] + fv[0] * final_ext,
+                                ppos[1] + fv[1] * final_ext,
+                                ppos[2] + fv[2] * final_ext,
+                            ];
+                            block_state_writes.push((
+                                hp,
+                                format!("create:mechanical_piston_head[facing={dir_str},type={htype}]"),
+                            ));
+                            for (dist, bs_s) in mp.pushed_blocks {
+                                let d = final_ext + dist;
+                                let dp = [ppos[0] + fv[0] * d, ppos[1] + fv[1] * d, ppos[2] + fv[2] * d];
+                                block_state_writes.push((dp, bs_s));
+                            }
+                        }
+                        sounds.push((
+                            if final_ext == 0 {
+                                "minecraft:block.piston.contract"
+                            } else {
+                                "minecraft:block.piston.extend"
+                            },
+                            [ppos[0] as f64 + 0.5, ppos[1] as f64 + 0.5, ppos[2] as f64 + 0.5],
+                            0.45,
+                            1.0,
+                        ));
+                    }
+                }
+            }
+
+            // 15b. Assemble idle powered Mechanical Pistons into smooth `MovingPiston` contraptions!
             let pistons: Vec<([i32; 3], Dir, f32, bool)> = st
                 .kinetics
                 .nodes
                 .iter()
-                .filter(|(_, n)| {
-                    matches!(
-                        n.block_id.as_str(),
-                        "create:mechanical_piston" | "create:sticky_mechanical_piston"
-                    ) && n.rpm.abs() > 0.1
+                .filter(|&(p, n)| {
+                    !st.moving_pistons.contains_key(p)
+                        && matches!(
+                            n.block_id.as_str(),
+                            "create:mechanical_piston" | "create:sticky_mechanical_piston"
+                        )
+                        && n.rpm.abs() > 0.1
                 })
                 .map(|(&p, n)| (p, n.facing, n.rpm, n.block_id == "create:sticky_mechanical_piston"))
                 .collect();
             for (ppos, pdir, prpm, is_sticky) in pistons {
-                let cd = st.piston_cooldowns.entry(ppos).or_insert(0);
-                if *cd > 0 {
-                    *cd -= 1;
-                    continue;
-                }
-                let step_ticks = ((24.0 / (prpm.abs() / 16.0).clamp(0.5, 8.0)) as u32).clamp(4, 24);
+                let speed = (prpm / 512.0).clamp(-0.49, 0.49);
                 let fv = pdir.vector();
                 let bv = pdir.opposite().vector();
-                let dir_str = match pdir {
-                    Dir::Up => "up",
-                    Dir::Down => "down",
-                    Dir::North => "north",
-                    Dir::South => "south",
-                    Dir::East => "east",
-                    Dir::West => "west",
-                };
                 // Count poles behind
                 let mut back_poles = 0i32;
                 for s in 1..=32i32 {
@@ -3650,8 +4012,7 @@ impl Hooks for CreateMod {
                         break;
                     }
                 }
-                // Count already-extended front poles & locate piston head
-                let mut front_poles = 0i32;
+                // Locate piston head & front poles
                 let mut head_dist: Option<i32> = None;
                 for s in 1..=33i32 {
                     let fp = [ppos[0] + fv[0] * s, ppos[1] + fv[1] * s, ppos[2] + fv[2] * s];
@@ -3659,9 +4020,7 @@ impl Hooks for CreateMod {
                         .block_state(host, fp)
                         .and_then(|b| host.block_state_string(b));
                     match bs_s.as_deref() {
-                        Some(st_s) if st_s.starts_with("create:piston_extension_pole") => {
-                            front_poles += 1;
-                        }
+                        Some(st_s) if st_s.starts_with("create:piston_extension_pole") => continue,
                         Some(st_s) if st_s.starts_with("create:mechanical_piston_head") => {
                             head_dist = Some(s);
                             break;
@@ -3669,165 +4028,92 @@ impl Hooks for CreateMod {
                         _ => break,
                     }
                 }
-                if prpm > 0.1 && back_poles > 0 {
-                    // Extend forward by 1 block!
-                    let next_head_dist = head_dist.map_or(1, |d| d + 1);
-                    let push_start = next_head_dist;
-                    // Collect up to 8 pushable solid blocks ahead of head
-                    let mut push_chain: Vec<([i32; 3], String)> = Vec::new();
-                    let mut blocked = false;
-                    for k in 0..=8i32 {
-                        let d = push_start + k;
+                let initial_ext = head_dist.unwrap_or(0);
+                let extension_length = back_poles + initial_ext;
+                if extension_length <= 0 {
+                    continue;
+                }
+                let can_extend = speed > 0.001 && initial_ext < extension_length;
+                let can_retract = speed < -0.001 && initial_ext > 0;
+                if !can_extend && !can_retract {
+                    continue;
+                }
+                let mut pushed_blocks: Vec<(i32, String)> = Vec::new();
+                let mut blocked = false;
+                if can_extend {
+                    for k in 1..=9i32 {
+                        let d = initial_ext + k;
                         let cp = [ppos[0] + fv[0] * d, ppos[1] + fv[1] * d, ppos[2] + fv[2] * d];
                         let cs = overworld
                             .block_state(host, cp)
                             .and_then(|b| host.block_state_string(b))
                             .unwrap_or_else(|| "minecraft:air".to_owned());
-                        if cs.starts_with("minecraft:air")
-                            || cs.starts_with("minecraft:cave_air")
-                            || cs.starts_with("minecraft:short_grass")
-                            || cs.starts_with("minecraft:tall_grass")
-                        {
+                        if is_passable_for_piston(&cs) {
                             break;
                         }
-                        if k == 8
-                            || cs.starts_with("minecraft:obsidian")
-                            || cs.starts_with("minecraft:bedrock")
-                        {
+                        if k == 9 || is_immovable_for_piston(&cs) {
                             blocked = true;
                             break;
                         }
-                        push_chain.push((cp, cs));
+                        pushed_blocks.push((k, cs));
                     }
-                    if !blocked {
-                        // Move pushed blocks from farthest to nearest
-                        for (cp, cs) in push_chain.into_iter().rev() {
-                            let dst = [cp[0] + fv[0], cp[1] + fv[1], cp[2] + fv[2]];
-                            block_state_writes.push((dst, cs));
+                } else if can_retract && is_sticky {
+                    let d = initial_ext + 1;
+                    let cp = [ppos[0] + fv[0] * d, ppos[1] + fv[1] * d, ppos[2] + fv[2] * d];
+                    if let Some(cs) = overworld
+                        .block_state(host, cp)
+                        .and_then(|b| host.block_state_string(b))
+                    {
+                        if !is_passable_for_piston(&cs) && !is_immovable_for_piston(&cs) {
+                            pushed_blocks.push((1, cs));
                         }
-                        // Place head at `next_head_dist`, pole behind head if extending past 1
-                        let head_pos = [
-                            ppos[0] + fv[0] * next_head_dist,
-                            ppos[1] + fv[1] * next_head_dist,
-                            ppos[2] + fv[2] * next_head_dist,
-                        ];
-                        let htype = if is_sticky { "sticky" } else { "normal" };
-                        block_state_writes.push((
-                            head_pos,
-                            format!("create:mechanical_piston_head[facing={dir_str},type={htype}]"),
-                        ));
-                        if let Some(old_hd) = head_dist {
-                            let old_hp = [
-                                ppos[0] + fv[0] * old_hd,
-                                ppos[1] + fv[1] * old_hd,
-                                ppos[2] + fv[2] * old_hd,
-                            ];
-                            block_state_writes.push((
-                                old_hp,
-                                format!("create:piston_extension_pole[facing={dir_str}]"),
-                            ));
-                        } else if let Some(cur_s) = overworld
-                            .block_state(host, ppos)
-                            .and_then(|b| host.block_state_string(b))
-                        {
-                            block_state_writes.push((
-                                ppos,
-                                replace_prop_in_state_str(&cur_s, "state", "extended"),
-                            ));
-                        }
-                        // Consume farthest back pole
-                        let far_back = [
-                            ppos[0] + bv[0] * back_poles,
-                            ppos[1] + bv[1] * back_poles,
-                            ppos[2] + bv[2] * back_poles,
-                        ];
-                        block_state_writes.push((far_back, "minecraft:air".to_owned()));
-                        sounds.push((
-                            "minecraft:block.piston.extend",
-                            [ppos[0] as f64 + 0.5, ppos[1] as f64 + 0.5, ppos[2] as f64 + 0.5],
-                            0.45,
-                            1.0,
-                        ));
-                        *cd = step_ticks;
-                    }
-                } else if prpm < -0.1 {
-                    if let Some(hd) = head_dist {
-                        // Retract by 1 block!
-                        let old_hp = [
-                            ppos[0] + fv[0] * hd,
-                            ppos[1] + fv[1] * hd,
-                            ppos[2] + fv[2] * hd,
-                        ];
-                        // If sticky, pull the block directly in front of the head!
-                        let pulled = if is_sticky {
-                            let ap = [old_hp[0] + fv[0], old_hp[1] + fv[1], old_hp[2] + fv[2]];
-                            overworld
-                                .block_state(host, ap)
-                                .and_then(|b| host.block_state_string(b))
-                                .filter(|s| {
-                                    !s.starts_with("minecraft:air")
-                                        && !s.starts_with("minecraft:cave_air")
-                                        && !s.starts_with("minecraft:bedrock")
-                                        && !s.starts_with("minecraft:obsidian")
-                                })
-                                .map(|s| (ap, s))
-                        } else {
-                            None
-                        };
-                        if hd == 1 {
-                            block_state_writes.push((old_hp, "minecraft:air".to_owned()));
-                            if let Some(cur_s) = overworld
-                                .block_state(host, ppos)
-                                .and_then(|b| host.block_state_string(b))
-                            {
-                                block_state_writes.push((
-                                    ppos,
-                                    replace_prop_in_state_str(&cur_s, "state", "retracted"),
-                                ));
-                            }
-                        } else {
-                            let new_hp = [
-                                ppos[0] + fv[0] * (hd - 1),
-                                ppos[1] + fv[1] * (hd - 1),
-                                ppos[2] + fv[2] * (hd - 1),
-                            ];
-                            let htype = if is_sticky { "sticky" } else { "normal" };
-                            block_state_writes.push((old_hp, "minecraft:air".to_owned()));
-                            block_state_writes.push((
-                                new_hp,
-                                format!("create:mechanical_piston_head[facing={dir_str},type={htype}]"),
-                            ));
-                        }
-                        if let Some((ap, s)) = pulled {
-                            block_state_writes.push((old_hp, s));
-                            block_state_writes.push((ap, "minecraft:air".to_owned()));
-                        }
-                        // Restore 1 pole at back_poles + 1
-                        let restore_back = [
-                            ppos[0] + bv[0] * (back_poles + 1),
-                            ppos[1] + bv[1] * (back_poles + 1),
-                            ppos[2] + bv[2] * (back_poles + 1),
-                        ];
-                        let back_air = overworld
-                            .block_state(host, restore_back)
-                            .and_then(|b| host.block_state_string(b))
-                            .is_some_and(|s| s.starts_with("minecraft:air"));
-                        if back_air {
-                            block_state_writes.push((
-                                restore_back,
-                                format!("create:piston_extension_pole[facing={dir_str}]"),
-                            ));
-                        }
-                        let _ = front_poles;
-                        sounds.push((
-                            "minecraft:block.piston.contract",
-                            [ppos[0] as f64 + 0.5, ppos[1] as f64 + 0.5, ppos[2] as f64 + 0.5],
-                            0.45,
-                            1.0,
-                        ));
-                        *cd = step_ticks;
                     }
                 }
+                if blocked {
+                    continue;
+                }
+                // Remove static poles, head, and pushed blocks into our live smooth `MovingPiston`!
+                for s in 1..=back_poles {
+                    let bp = [ppos[0] + bv[0] * s, ppos[1] + bv[1] * s, ppos[2] + bv[2] * s];
+                    block_state_writes.push((bp, "minecraft:air".to_owned()));
+                }
+                for s in 1..=initial_ext {
+                    let fp = [ppos[0] + fv[0] * s, ppos[1] + fv[1] * s, ppos[2] + fv[2] * s];
+                    block_state_writes.push((fp, "minecraft:air".to_owned()));
+                }
+                for (dist, _) in &pushed_blocks {
+                    let d = initial_ext + *dist;
+                    let dp = [ppos[0] + fv[0] * d, ppos[1] + fv[1] * d, ppos[2] + fv[2] * d];
+                    block_state_writes.push((dp, "minecraft:air".to_owned()));
+                }
+                if let Some(cur_s) = overworld
+                    .block_state(host, ppos)
+                    .and_then(|b| host.block_state_string(b))
+                {
+                    block_state_writes.push((
+                        ppos,
+                        replace_prop_in_state_str(&cur_s, "state", "moving"),
+                    ));
+                }
+                let start_off = initial_ext as f32;
+                let first_off = (start_off + speed).clamp(0.0, extension_length as f32);
+                st.moving_pistons.insert(
+                    ppos,
+                    MovingPiston {
+                        facing: pdir,
+                        sticky: is_sticky,
+                        extension_length,
+                        offset: first_off,
+                        prev_offset: start_off,
+                        pushed_blocks,
+                    },
+                );
+                sounds.push((
+                    "minecraft:block.piston.extend",
+                    [ppos[0] as f64 + 0.5, ppos[1] as f64 + 0.5, ppos[2] as f64 + 0.5],
+                    0.45,
+                    0.95,
+                ));
             }
 
             // 16. Mechanical Pump + Fluid Pipe transfer (every 4 ticks!)
@@ -4018,6 +4304,18 @@ impl Hooks for CreateMod {
         }
 
         // Execute world writes cleanly outside the mutex lock!
+        for (bid, bpos, stage) in break_progress_writes {
+            let _ = overworld.set_break_progress(host, bid, bpos, stage);
+        }
+
+        for (bpos, bs) in break_effects {
+            let _ = overworld.block_break_effect(host, bpos, bs);
+        }
+
+        for (ent, dmg) in drill_hurts {
+            let _ = ent.hurt(host, "minecraft:generic", dmg, None, None);
+        }
+
         for tpos in tank_sync_positions {
             if let Some(bs) = overworld.block_state(host, tpos) {
                 if let Some(s) = host.block_state_string(bs) {

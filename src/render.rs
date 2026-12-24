@@ -20,6 +20,19 @@ pub struct BurnerRecord {
     pub above_basin: bool,
 }
 
+/// Live smoothly-moving Mechanical Piston contraption (`MechanicalPistonBlockEntity.java` +
+/// `LinearActuatorBlockEntity.java`) interpolated at full frame rate with `partial_tick`!
+#[derive(Clone, Debug)]
+pub struct MovingPiston {
+    pub facing: Dir,
+    pub sticky: bool,
+    pub extension_length: i32,
+    pub offset: f32,
+    pub prev_offset: f32,
+    /// `(distance_ahead_of_head_1_based, block_state_string)`
+    pub pushed_blocks: Vec<(i32, String)>,
+}
+
 #[derive(Default, Clone)]
 pub struct CreateModels {
     pub cogwheel: Option<ModelRef>,
@@ -52,6 +65,9 @@ pub struct CreateModels {
     pub gauge_head_speed: Option<ModelRef>,
     pub gauge_head_stress: Option<ModelRef>,
     pub pump_cog: Option<ModelRef>,
+    pub piston_head_normal: Option<ModelRef>,
+    pub piston_head_sticky: Option<ModelRef>,
+    pub piston_pole: Option<ModelRef>,
     pub blaze_idle: Option<ModelRef>,
     pub blaze_active: Option<ModelRef>,
     pub blaze_super: Option<ModelRef>,
@@ -130,6 +146,9 @@ pub const STANDALONE_MODEL_IDS: &[&str] = &[
     "create:block/gauge/speedometer/head",
     "create:block/gauge/stressometer/head",
     "create:block/mechanical_pump/cog",
+    "create:block/mechanical_piston/normal/head",
+    "create:block/mechanical_piston/sticky/head",
+    "create:block/piston_extension_pole",
     "create:block/blaze_burner/blaze/idle",
     "create:block/blaze_burner/blaze/active",
     "create:block/blaze_burner/blaze/super",
@@ -169,6 +188,31 @@ pub const STANDALONE_MODEL_IDS: &[&str] = &[
     "create:block/item_3d/crushed_raw_zinc",
     "create:block/item_3d/crushed_raw_iron",
     "create:block/item_3d/crushed_raw_gold",
+    // Common vanilla & Create blocks preloaded for smooth sliding Mechanical Piston contraptions!
+    "minecraft:block/gold_block",
+    "minecraft:block/iron_block",
+    "minecraft:block/diamond_block",
+    "minecraft:block/emerald_block",
+    "minecraft:block/copper_block",
+    "minecraft:block/redstone_block",
+    "minecraft:block/slime_block",
+    "minecraft:block/honey_block",
+    "minecraft:block/stone",
+    "minecraft:block/cobblestone",
+    "minecraft:block/deepslate",
+    "minecraft:block/stone_bricks",
+    "minecraft:block/bricks",
+    "minecraft:block/oak_planks",
+    "minecraft:block/spruce_planks",
+    "minecraft:block/oak_log",
+    "minecraft:block/dirt",
+    "minecraft:block/sand",
+    "minecraft:block/glass",
+    "create:block/andesite_casing",
+    "create:block/brass_casing",
+    "create:block/copper_casing",
+    "create:block/linear_chassis/block",
+    "create:block/radial_chassis/block",
 ];
 
 impl CreateModels {
@@ -212,6 +256,9 @@ impl CreateModels {
         self.gauge_head_speed = get("create:block/gauge/speedometer/head");
         self.gauge_head_stress = get("create:block/gauge/stressometer/head");
         self.pump_cog = get("create:block/mechanical_pump/cog");
+        self.piston_head_normal = get("create:block/mechanical_piston/normal/head");
+        self.piston_head_sticky = get("create:block/mechanical_piston/sticky/head");
+        self.piston_pole = get("create:block/piston_extension_pole");
         self.blaze_idle = get("create:block/blaze_burner/blaze/idle");
         self.blaze_active = get("create:block/blaze_burner/blaze/active");
         self.blaze_super = get("create:block/blaze_burner/blaze/super");
@@ -578,15 +625,18 @@ pub fn draw_kinetics(
                     world_spin_y(Dir::Up, cog_deg, [0.0; 3]),
                     light,
                 ));
-                let drop = -rec.mixer_progress * 1.15;
+                // Exact 1:1 `MechanicalMixerBlockEntity.java:80` + `MechanicalMixerRenderer.java:48,55`:
+                // `renderedHeadOffset = offset + 7/16` (`-0.4375` at rest, `-1.4375` when mixing!)
+                let drop = -(rec.mixer_progress + 7.0 / 16.0);
                 let below_light = sample_light(host, client_level, [pos[0], pos[1] - 1, pos[2]]);
                 mixer_poles.push(make_instance(
                     pos,
                     world_spin_y(Dir::Up, 0.0, [0.0, drop, 0.0]),
                     below_light,
                 ));
-                let head_spin_mult = if rec.mixing { 3.5 } else { 2.0 };
-                let head_deg = (time_ticks as f32 * rec.rpm * head_spin_mult * 3.0 / 10.0) % 360.0;
+                // Exact `getRenderedHeadRotationSpeed`: `speed / 2` idle, `speed * 2` when mixing!
+                let head_spin_mult = if rec.mixing { 2.0 } else { 0.5 };
+                let head_deg = (time_ticks as f32 * rec.rpm * head_spin_mult * 6.0 / 10.0) % 360.0;
                 mixer_heads.push(make_instance(
                     pos,
                     world_spin_y(Dir::Up, head_deg, [0.0, drop, 0.0]),
@@ -1517,4 +1567,129 @@ pub fn draw_ghost_preview(
     );
     inst.color = 0x82FF_C860;
     let _ = draw.draw_model_instances(m, &[inst]);
+}
+
+/// Render smoothly-interpolated Mechanical Piston contraptions (`MechanicalPistonBlockEntity` +
+/// `ControlledContraptionEntity`): piston head, continuous sliding poles passing through the
+/// housing, and every pushed block sliding smoothly at full frame rate (`partial_tick`)!
+pub fn draw_moving_pistons(
+    host: &dyn ClientHost,
+    models: &CreateModels,
+    moving: &HashMap<[i32; 3], MovingPiston>,
+    view: &WorldRenderView,
+    draw: &mut dyn WorldDrawContext,
+) {
+    if moving.is_empty() {
+        return;
+    }
+    let partial = view.partial_tick;
+    let client_level = host.client_session().client_level();
+    let assets = host.render_assets();
+
+    let mut heads_normal = Vec::new();
+    let mut heads_sticky = Vec::new();
+    let mut poles = Vec::new();
+
+    for (&ppos, mp) in moving {
+        let interp = mp.prev_offset + (mp.offset - mp.prev_offset) * partial;
+        let fv = mp.facing.vector();
+        let fx = fv[0] as f64;
+        let fy = fv[1] as f64;
+        let fz = fv[2] as f64;
+        let base_rot = orient_y(mp.facing);
+        let head_xf = affine_centered(base_rot, [0.0; 3]);
+
+        // 1. Smoothly sliding Piston Head at `ppos + fv * interp`
+        let h_origin = [
+            ppos[0] as f64 + fx * interp as f64,
+            ppos[1] as f64 + fy * interp as f64,
+            ppos[2] as f64 + fz * interp as f64,
+        ];
+        let h_cell = [
+            h_origin[0].round() as i32,
+            h_origin[1].round() as i32,
+            h_origin[2].round() as i32,
+        ];
+        let h_light = sample_light(host, client_level, h_cell);
+        let h_inst = ModelInstance::new(h_origin, head_xf, 0xFFFF_FFFF, h_light, Overlay::NONE);
+        if mp.sticky {
+            heads_sticky.push(h_inst);
+        } else {
+            heads_normal.push(h_inst);
+        }
+
+        // 2. Smoothly sliding Extension Poles at `ppos + fv * (interp - k)` for `k = 1..=extension_length`
+        for k in 1..=mp.extension_length {
+            let d = interp as f64 - k as f64;
+            let o = [
+                ppos[0] as f64 + fx * d,
+                ppos[1] as f64 + fy * d,
+                ppos[2] as f64 + fz * d,
+            ];
+            let cell = [o[0].round() as i32, o[1].round() as i32, o[2].round() as i32];
+            let l = sample_light(host, client_level, cell);
+            poles.push(ModelInstance::new(o, head_xf, 0xFFFF_FFFF, l, Overlay::NONE));
+        }
+
+        // 3. Smoothly sliding Pushed Blocks at `ppos + fv * (interp + dist)`!
+        //    Resolve block model directly by `<ns>:block/<name>` so any vanilla or Create block slides smoothly!
+        let id_xf = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        for (dist, state_str) in &mp.pushed_blocks {
+            let base_id = state_str.split('[').next().unwrap_or(state_str);
+            let model_str = if let Some((ns, name)) = base_id.split_once(':') {
+                format!("{ns}:block/{name}")
+            } else {
+                format!("minecraft:block/{base_id}")
+            };
+            let resolved = Identifier::parse(&model_str)
+                .ok()
+                .and_then(|id| assets.model(&id).ok())
+                .or_else(|| {
+                    // Fallback to `block/<name>/block` for Create multi-part block models
+                    base_id.split_once(':').and_then(|(ns, name)| {
+                        Identifier::parse(&format!("{ns}:block/{name}/block"))
+                            .ok()
+                            .and_then(|id| assets.model(&id).ok())
+                    })
+                });
+            let d = interp as f64 + *dist as f64;
+            let o = [
+                ppos[0] as f64 + fx * d,
+                ppos[1] as f64 + fy * d,
+                ppos[2] as f64 + fz * d,
+            ];
+            if let Some(model) = resolved {
+                let cell = [o[0].round() as i32, o[1].round() as i32, o[2].round() as i32];
+                let l = sample_light(host, client_level, cell);
+                let inst = ModelInstance::new(o, id_xf, 0xFFFF_FFFF, l, Overlay::NONE);
+                let _ = draw.draw_model_instances(model, &[inst]);
+            } else {
+                // Universal shaded 3D cube fallback for any exotic/un-preloaded block
+                let mut fb_quads = Vec::with_capacity(12);
+                push_mini_box(
+                    &mut fb_quads,
+                    [o[0] + 0.5, o[1] + 0.5, o[2] + 0.5],
+                    [0.498, 0.498, 0.498],
+                    0xFF9A_9A9A,
+                );
+                let _ = draw.quads(&fb_quads);
+            }
+        }
+    }
+
+    if let Some(m) = models.piston_head_normal {
+        if !heads_normal.is_empty() {
+            let _ = draw.draw_model_instances(m, &heads_normal);
+        }
+    }
+    if let Some(m) = models.piston_head_sticky {
+        if !heads_sticky.is_empty() {
+            let _ = draw.draw_model_instances(m, &heads_sticky);
+        }
+    }
+    if let Some(m) = models.piston_pole {
+        if !poles.is_empty() {
+            let _ = draw.draw_model_instances(m, &poles);
+        }
+    }
 }
