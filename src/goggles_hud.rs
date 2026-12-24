@@ -1,7 +1,10 @@
 use mod_api::{DrawContext, ItemKey};
 
 use crate::engine::kinetics::Status;
-use crate::recipes::{BasinState, display_fluid_name, display_item_name};
+use crate::recipes::{
+    BasinState, DeployerState, FluidContainerState, MillstoneState, display_fluid_name,
+    display_item_name,
+};
 use crate::world_kinetics::KineticRecord;
 
 #[derive(Default)]
@@ -219,5 +222,223 @@ pub fn draw_basin_goggles_overlay(
         return;
     }
 
+    render_goggle_box(hud, draw, goggles_item, &lines);
+}
+
+/// Exact 1:1 Create `IHaveGoggleInformation.containedFluidTooltip` for Fluid Tanks, Item Drains, Spouts!
+pub fn draw_fluid_container_goggles_overlay(
+    hud: &mut GogglesHudState,
+    draw: &mut dyn DrawContext,
+    goggles_item: Option<ItemKey>,
+    container: &FluidContainerState,
+    wearing_goggles: bool,
+) {
+    if !wearing_goggles {
+        hud.hover_frames = 0;
+        return;
+    }
+    let mut lines: Vec<Vec<(String, u32)>> = Vec::new();
+    lines.push(vec![("Fluid Container Info:".to_owned(), 0xFFFF_FFFF)]);
+    if let Some((fluid_id, amt)) = &container.fluid {
+        if *amt > 0 {
+            lines.push(vec![(format!(" {}", display_fluid_name(fluid_id)), 0xFFAA_AAAA)]);
+            if container.creative {
+                lines.push(vec![
+                    (" ∞mB".to_owned(), 0xFFFF_D700),
+                    (" (Creative)".to_owned(), 0xFF55_5555),
+                ]);
+            } else {
+                lines.push(vec![
+                    (format!(" {}mB", format_commas(*amt as f32)), 0xFFFF_D700),
+                    (
+                        format!(" / {}mB", format_commas(container.capacity as f32)),
+                        0xFF55_5555,
+                    ),
+                ]);
+            }
+            render_goggle_box(hud, draw, goggles_item, &lines);
+            return;
+        }
+    }
+    lines.push(vec![
+        (" Capacity: ".to_owned(), 0xFFAA_AAAA),
+        (format!("{}mB", format_commas(container.capacity as f32)), 0xFFFF_D700),
+    ]);
+    render_goggle_box(hud, draw, goggles_item, &lines);
+}
+
+/// Exact 1:1 Create `DeployerBlockEntity.addToGoggleTooltip`:
+/// - `Deployer Information:` (white)
+/// - ` Mode: Use` / ` Mode: Attack` (gray + aqua)
+/// - ` Holding: <item>` (if holding)
+/// - ` Kinetic Stress Impact: Xsu at current speed`
+pub fn draw_deployer_goggles_overlay(
+    hud: &mut GogglesHudState,
+    draw: &mut dyn DrawContext,
+    goggles_item: Option<ItemKey>,
+    dep: &DeployerState,
+    rec: &KineticRecord,
+    wearing_goggles: bool,
+) {
+    if !wearing_goggles {
+        hud.hover_frames = 0;
+        return;
+    }
+    let mut lines: Vec<Vec<(String, u32)>> = Vec::new();
+    lines.push(vec![("Deployer Information:".to_owned(), 0xFFFF_FFFF)]);
+    lines.push(vec![
+        (" Mode: ".to_owned(), 0xFFAA_AAAA),
+        (
+            if dep.attack_mode { "Attack" } else { "Use" }.to_owned(),
+            0xFF55_FFFF,
+        ),
+    ]);
+    if let Some(held) = &dep.held_item {
+        if held.count > 0 {
+            lines.push(vec![
+                (" Holding: ".to_owned(), 0xFFAA_AAAA),
+                (display_item_name(&held.item_id), 0xFF55_FF55),
+                (format!(" x{}", held.count), 0xFFAA_AAAA),
+            ]);
+        }
+    }
+    let used_su = 4.0 * rec.rpm.abs();
+    lines.push(vec![(" Kinetic Stress Impact:".to_owned(), 0xFFAA_AAAA)]);
+    lines.push(vec![
+        (format!(" {}su", format_commas(used_su)), 0xFF55_FFFF),
+        (" at current speed".to_owned(), 0xFF55_5555),
+    ]);
+    render_goggle_box(hud, draw, goggles_item, &lines);
+}
+
+/// Exact 1:1 Create `StressGaugeBlockEntity.addToGoggleTooltip` & `SpeedGaugeBlockEntity`:
+pub fn draw_gauge_goggles_overlay(
+    hud: &mut GogglesHudState,
+    draw: &mut dyn DrawContext,
+    goggles_item: Option<ItemKey>,
+    rec: &KineticRecord,
+) {
+    let mut lines: Vec<Vec<(String, u32)>> = Vec::new();
+    lines.push(vec![("Gauge Information:".to_owned(), 0xFFFF_FFFF)]);
+    if rec.block_id == "create:stressometer" {
+        lines.push(vec![(" Network Stress:".to_owned(), 0xFFAA_AAAA)]);
+        if rec.rpm.abs() < 0.01 && rec.status != Status::Overstressed {
+            lines.push(vec![(" ||| Not rotating".to_owned(), 0xFF55_5555)]);
+        } else {
+            let cap = rec.stress_capacity.max(1.0);
+            let frac = rec.stress_used / cap;
+            let pct = (frac * 100.0).round() as i32;
+            let (tier, col) = if rec.status == Status::Overstressed || frac > 1.0 {
+                ("Overstressed", 0xFFFF_5555)
+            } else if frac >= 0.75 {
+                ("High", 0xFFFF_AA00)
+            } else if frac >= 0.50 {
+                ("Medium", 0xFFFF_FF55)
+            } else {
+                ("Low", 0xFF55_FF55)
+            };
+            lines.push(vec![(format!(" ||| {tier} ({pct}%)"), col)]);
+            lines.push(vec![(" Remaining Capacity:".to_owned(), 0xFFAA_AAAA)]);
+            let rem = (rec.stress_capacity - rec.stress_used).max(0.0);
+            lines.push(vec![
+                (format!(" {}su", format_commas(rem)), col),
+                (" / ".to_owned(), 0xFFAA_AAAA),
+                (format!("{}su", format_commas(rec.stress_capacity)), 0xFF55_5555),
+            ]);
+        }
+    } else {
+        lines.push(vec![(" Kinetic Speed:".to_owned(), 0xFFAA_AAAA)]);
+        let spd = rec.rpm.abs();
+        let (tier, col) = if spd < 1.0 {
+            ("None", 0xFF55_5555)
+        } else if spd < 30.0 {
+            ("Slow", 0xFF55_FF55)
+        } else if spd < 100.0 {
+            ("Medium", 0xFF55_FFFF)
+        } else {
+            ("Fast", 0xFFFF_55FF)
+        };
+        lines.push(vec![(format!(" ||| {tier} ({} RPM)", format_commas(spd)), col)]);
+    }
+    render_goggle_box(hud, draw, goggles_item, &lines);
+}
+
+/// Exact Create `MechanicalPiston` missing-poles warning (`AssemblyException.noPistonPoles`)!
+pub fn draw_piston_goggles_overlay(
+    hud: &mut GogglesHudState,
+    draw: &mut dyn DrawContext,
+    goggles_item: Option<ItemKey>,
+    poles: usize,
+    rec: &KineticRecord,
+    wearing_goggles: bool,
+) {
+    let mut lines: Vec<Vec<(String, u32)>> = Vec::new();
+    if poles == 0 && rec.rpm.abs() > 0.1 {
+        lines.push(vec![(
+            "This Contraption was unable to assemble:".to_owned(),
+            0xFFFF_5555,
+        )]);
+        lines.push(vec![(
+            " The Piston is missing some Extension Poles".to_owned(),
+            0xFFFF_AA00,
+        )]);
+    } else if wearing_goggles {
+        let used_su = 4.0 * rec.rpm.abs();
+        lines.push(vec![("Kinetic Stats:".to_owned(), 0xFFFF_FFFF)]);
+        lines.push(vec![(" Kinetic Stress Impact:".to_owned(), 0xFFAA_AAAA)]);
+        lines.push(vec![
+            (format!(" {}su", format_commas(used_su)), 0xFF55_FFFF),
+            (" at current speed".to_owned(), 0xFF55_5555),
+        ]);
+        lines.push(vec![
+            (" Extension Poles: ".to_owned(), 0xFFAA_AAAA),
+            (format!("{poles}"), 0xFF55_FF55),
+        ]);
+    } else {
+        hud.hover_frames = 0;
+        return;
+    }
+    render_goggle_box(hud, draw, goggles_item, &lines);
+}
+
+/// Optional Millstone contents suffix when hovering a Millstone with items inside!
+pub fn draw_millstone_goggles_overlay(
+    hud: &mut GogglesHudState,
+    draw: &mut dyn DrawContext,
+    goggles_item: Option<ItemKey>,
+    mill: &MillstoneState,
+    rec: &KineticRecord,
+    wearing_goggles: bool,
+) {
+    if !wearing_goggles {
+        hud.hover_frames = 0;
+        return;
+    }
+    let mut lines: Vec<Vec<(String, u32)>> = Vec::new();
+    let used_su = 4.0 * rec.rpm.abs();
+    lines.push(vec![("Kinetic Stats:".to_owned(), 0xFFFF_FFFF)]);
+    lines.push(vec![(" Kinetic Stress Impact:".to_owned(), 0xFFAA_AAAA)]);
+    lines.push(vec![
+        (format!(" {}su", format_commas(used_su)), 0xFF55_FFFF),
+        (" at current speed".to_owned(), 0xFF55_5555),
+    ]);
+    if let Some(inp) = &mill.input {
+        if inp.count > 0 {
+            lines.push(vec![
+                (" Milling: ".to_owned(), 0xFFAA_AAAA),
+                (display_item_name(&inp.item_id), 0xFFFF_D700),
+                (format!(" x{}", inp.count), 0xFF55_FF55),
+            ]);
+        }
+    }
+    for out in &mill.outputs {
+        if out.count > 0 {
+            lines.push(vec![
+                (" Output: ".to_owned(), 0xFFAA_AAAA),
+                (display_item_name(&out.item_id), 0xFF55_FF55),
+                (format!(" x{}", out.count), 0xFFAA_AAAA),
+            ]);
+        }
+    }
     render_goggle_box(hud, draw, goggles_item, &lines);
 }

@@ -114,6 +114,24 @@ pub fn compute_helper(
     let (a1, a2) = perp_axes(target_axis);
     let ax = target_axis.index();
 
+    // Case 1b: Large Cogwheel aimed at Rotation Speed Controller -> snap vertically into top bracket!
+    if held_id == "create:large_cogwheel" && target_id == "create:rotation_speed_controller" {
+        let dest = [target_pos[0], target_pos[1] + 1, target_pos[2]];
+        let cog_axis = match target_axis {
+            Axis::X => Axis::Z,
+            _ => Axis::X,
+        };
+        if is_replaceable(dest) && cog_survives(dest, cog_axis, true, kinetics) {
+            return Some(PlacementTarget {
+                pos: dest,
+                axis: cog_axis,
+                block_id: "create:large_cogwheel",
+                is_large_cog: true,
+            });
+        }
+        return None;
+    }
+
     // Case 1: Shaft aimed at Shaft/Cogwheel -> extend coaxially along target_axis
     if held_id == "create:shaft"
         && (target_id == "create:shaft"

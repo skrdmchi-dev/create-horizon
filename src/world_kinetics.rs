@@ -68,7 +68,20 @@ pub fn is_kinetic_block(id: &str) -> bool {
             | "create:mechanical_arm"
             | "create:encased_chain_drive"
             | "create:adjustable_chain_gearshift"
+            | "create:mechanical_piston"
+            | "create:sticky_mechanical_piston"
+            | "create:steam_engine"
     )
+}
+
+/// Exact 1:1 `DirectionalAxisKineticBlock.getRotationAxis(BlockState)` (`Create-mc1.21.1-dev`):
+/// shaft axis is perpendicular to `facing`, chosen by `axis_along_first`.
+pub fn directional_axis(facing: Dir, axis_along_first: bool) -> Axis {
+    match facing.axis() {
+        Axis::X => if axis_along_first { Axis::Y } else { Axis::Z },
+        Axis::Y => if axis_along_first { Axis::X } else { Axis::Z },
+        Axis::Z => if axis_along_first { Axis::X } else { Axis::Y },
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +169,7 @@ impl KineticRecord {
                 | "create:hand_crank"
                 | "create:water_wheel"
                 | "create:large_water_wheel"
+                | "create:steam_engine"
         )
     }
 
@@ -183,6 +197,10 @@ impl KineticRecord {
             "create:large_water_wheel" => Kind::WaterWheel {
                 rpm: self.source_rpm,
                 capacity: 128.0,
+            },
+            "create:steam_engine" => Kind::WaterWheel {
+                rpm: self.source_rpm,
+                capacity: 256.0,
             },
             "create:cogwheel" => Kind::Cog { large: false },
             "create:large_cogwheel" => Kind::Cog { large: true },
@@ -219,11 +237,15 @@ impl KineticRecord {
             },
             "create:mechanical_drill"
             | "create:mechanical_saw"
-            | "create:deployer"
-            | "create:encased_fan" => Kind::Consumer {
+            | "create:deployer" => Kind::Consumer {
                 facing: self.facing.opposite().vector(),
                 impact: 4.0,
             },
+            "create:encased_fan" => Kind::Consumer {
+                facing: self.facing.opposite().vector(),
+                impact: 2.0,
+            },
+            "create:mechanical_piston" | "create:sticky_mechanical_piston" => Kind::LinearActuator,
             _ => Kind::Shaft,
         };
         let axis = match self.block_id.as_str() {
@@ -286,6 +308,32 @@ impl KineticWorld {
         bottom_shaft_prop: Option<&str>,
         extension_prop: Option<&str>,
     ) {
+        self.set_block_full(
+            pos,
+            block_id,
+            axis_prop,
+            facing_prop,
+            powered_prop,
+            top_shaft_prop,
+            bottom_shaft_prop,
+            extension_prop,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_block_full(
+        &mut self,
+        pos: Pos,
+        block_id: &str,
+        axis_prop: Option<&str>,
+        facing_prop: Option<&str>,
+        powered_prop: Option<&str>,
+        top_shaft_prop: Option<&str>,
+        bottom_shaft_prop: Option<&str>,
+        extension_prop: Option<&str>,
+        axis_along_first_prop: Option<&str>,
+    ) {
         if is_kinetic_block(block_id) {
             let facing = match facing_prop {
                 Some(f) => dir_from_str(f),
@@ -295,10 +343,15 @@ impl KineticWorld {
                     _ => Dir::Up,
                 },
             };
+            let along_first = axis_along_first_prop == Some("true");
             let axis = match block_id {
                 "create:mechanical_mixer" | "create:millstone" | "create:mechanical_arm" => {
                     Axis::Y
                 }
+                "create:mechanical_piston"
+                | "create:sticky_mechanical_piston"
+                | "create:stressometer"
+                | "create:speedometer" => directional_axis(facing, along_first),
                 _ => match axis_prop {
                     Some(a) => axis_from_str(a),
                     None => facing.axis(),

@@ -179,15 +179,11 @@ impl Node {
         }
     }
 }
-/// Target reference RPM / source reference RPM. A powered clutch's two
-/// independent shaft halves are separated by the graph, not by deleting ports.
-pub fn ratio(from: Node, to: Node) -> Option<f32> {
+/// Exact 1:1 `RotationPropagator.isLargeCogToSpeedController` (`SpeedControllerBlockEntity.java`):
+/// Returns `Some(target_rpm)` when `from` and `to` form a valid Rotational Speed Controller <->
+/// perpendicular horizontal Large Cogwheel pair directly above the controller.
+pub fn speed_controller_link(from: Node, to: Node) -> Option<f32> {
     let delta: Pos = std::array::from_fn(|i| to.pos[i] - from.pos[i]);
-    let distance: i32 = delta.iter().map(|n| n.abs()).sum();
-    if distance == 1 && from.shaft_port(delta) && to.shaft_port(delta.map(|v| -v)) {
-        return Some(from.port_modifier(delta) / to.port_modifier(delta.map(|v| -v)));
-    }
-    // Rotational Speed Controller <-> perpendicular Large Cogwheel directly above it.
     match (from.kind, to.kind) {
         (Kind::SpeedController { target_rpm }, Kind::Cog { large: true })
             if delta == [0, 1, 0]
@@ -195,7 +191,7 @@ pub fn ratio(from: Node, to: Node) -> Option<f32> {
                 && to.axis != Axis::Y
                 && target_rpm.abs() > 1e-4 =>
         {
-            return Some(target_rpm / 16.0);
+            Some(target_rpm)
         }
         (Kind::Cog { large: true }, Kind::SpeedController { target_rpm })
             if delta == [0, -1, 0]
@@ -203,9 +199,19 @@ pub fn ratio(from: Node, to: Node) -> Option<f32> {
                 && from.axis != Axis::Y
                 && target_rpm.abs() > 1e-4 =>
         {
-            return Some(16.0 / target_rpm);
+            Some(target_rpm)
         }
-        _ => {}
+        _ => None,
+    }
+}
+
+/// Target reference RPM / source reference RPM. A powered clutch's two
+/// independent shaft halves are separated by the graph, not by deleting ports.
+pub fn ratio(from: Node, to: Node) -> Option<f32> {
+    let delta: Pos = std::array::from_fn(|i| to.pos[i] - from.pos[i]);
+    let distance: i32 = delta.iter().map(|n| n.abs()).sum();
+    if distance == 1 && from.shaft_port(delta) && to.shaft_port(delta.map(|v| -v)) {
+        return Some(from.port_modifier(delta) / to.port_modifier(delta.map(|v| -v)));
     }
     match (from.kind, to.kind) {
         (
@@ -387,12 +393,17 @@ pub fn solve(start: Node, read: impl FnMut(Pos) -> Option<Node>) -> Network {
 }
 /// Every powered clutch has two vertices. Its shafts remain connected to their
 /// own neighbors but cannot transmit across the open clutch. No chunks are loaded.
+/// Rotational Speed Controllers act as exact Create `SpeedControllerBlockEntity` speed-override
+/// boundaries between their shaft sub-network and the top Large Cogwheel sub-network while
+/// sharing the same combined stress pool!
 pub fn solve_half(start: Node, half: u8, mut read: impl FnMut(Pos) -> Option<Node>) -> Network {
     let first = (start.pos, half);
     let mut nodes = BTreeMap::from([(first, start)]);
-    let mut factors = BTreeMap::from([(first, 1.0_f32)]);
     let mut queue = VecDeque::from([(first, start)]);
     let mut failure = None;
+
+    // 1. Discover the full stress-connected graph (including SpeedController <-> Top Large Cog links)
+    let mut sc_links: Vec<((Pos, u8), (Pos, u8), f32)> = Vec::new();
     while let Some((key, from)) = queue.pop_front() {
         for x in -1..=1 {
             for y in -1..=1 {
@@ -406,30 +417,89 @@ pub fn solve_half(start: Node, half: u8, mut read: impl FnMut(Pos) -> Option<Nod
                     let Some(to) = read(pos) else {
                         continue;
                     };
-                    let Some(ratio) = ratio(from, to) else {
-                        continue;
-                    };
-                    let target = (pos, to.half(offset.map(|v| -v)));
-                    let factor = factors[&key] * ratio;
-                    if let Some(old) = factors.get(&target) {
-                        if !close(*old, factor) {
-                            failure = Some(Status::InconsistentCycle);
-                        }
+                    let sc_target = speed_controller_link(from, to);
+                    let normal_r = if sc_target.is_none() {
+                        ratio(from, to)
                     } else {
+                        None
+                    };
+                    if sc_target.is_none() && normal_r.is_none() {
+                        continue;
+                    }
+                    let target = (pos, to.half(offset.map(|v| -v)));
+                    if let Some(trpm) = sc_target {
+                        sc_links.push((key, target, trpm));
+                    }
+                    if !nodes.contains_key(&target) {
                         if nodes.len() >= MAX_NODES {
                             failure = Some(Status::TooLarge);
                             queue.clear();
                             break;
                         }
                         nodes.insert(target, to);
-                        factors.insert(target, factor);
                         queue.push_back((target, to));
                     }
                 }
             }
         }
     }
-    let mut base = None;
+
+    // 2. Partition `nodes` into normal-ratio sub-components (not crossing SpeedController top links)
+    let mut comp_of: BTreeMap<(Pos, u8), usize> = BTreeMap::new();
+    let mut factors: BTreeMap<(Pos, u8), f32> = BTreeMap::new();
+    let mut comp_count = 0usize;
+    let all_keys: Vec<(Pos, u8)> = nodes.keys().copied().collect();
+    for seed in all_keys {
+        if comp_of.contains_key(&seed) {
+            continue;
+        }
+        let cid = comp_count;
+        comp_count += 1;
+        comp_of.insert(seed, cid);
+        factors.insert(seed, 1.0);
+        let mut q = VecDeque::from([seed]);
+        while let Some(key) = q.pop_front() {
+            let from = nodes[&key];
+            for x in -1..=1 {
+                for y in -1..=1 {
+                    for z in -1..=1 {
+                        let offset: Pos = [x, y, z];
+                        let distance: i32 = offset.iter().map(|n| n.abs()).sum();
+                        if !(1..=2).contains(&distance) || from.half(offset) != key.1 {
+                            continue;
+                        }
+                        let pos = std::array::from_fn(|i| from.pos[i] + offset[i]);
+                        let target_half_opt = [0u8, 1u8]
+                            .into_iter()
+                            .find_map(|h| nodes.get(&(pos, h)).map(|&n| ((pos, h), n)));
+                        let Some((_, to)) = target_half_opt else {
+                            continue;
+                        };
+                        let target = (pos, to.half(offset.map(|v| -v)));
+                        if !nodes.contains_key(&target) {
+                            continue;
+                        }
+                        let Some(r) = ratio(from, to) else {
+                            continue;
+                        };
+                        let factor = factors[&key] * r;
+                        if let Some(&old) = factors.get(&target) {
+                            if comp_of.get(&target) == Some(&cid) && !close(old, factor) {
+                                failure = Some(Status::InconsistentCycle);
+                            }
+                        } else {
+                            comp_of.insert(target, cid);
+                            factors.insert(target, factor);
+                            q.push_back(target);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Seed each sub-component's base speed from its own generators & sum total stress capacity
+    let mut comp_base: Vec<Option<f32>> = vec![None; comp_count];
     let mut capacity = 0.0;
     for (key, node) in &nodes {
         if let Kind::Motor {
@@ -449,30 +519,72 @@ pub fn solve_half(start: Node, half: u8, mut read: impl FnMut(Pos) -> Option<Nod
             if rpm == 0.0 {
                 continue;
             }
+            let cid = comp_of[key];
             let proposed = rpm / factors[key];
-            if base.is_some_and(|old: f32| old.signum() != proposed.signum()) {
+            if comp_base[cid].is_some_and(|old: f32| old.signum() != proposed.signum()) {
                 failure = Some(Status::ConflictingSources);
             }
-            // RotationPropagator propagates the faster compatible source back
-            // through the slower drive. Merely differing RPM is not a conflict.
-            if base.is_none_or(|old| proposed.abs() > old.abs()) {
-                base = Some(proposed);
+            if comp_base[cid].is_none_or(|old| proposed.abs() > old.abs()) {
+                comp_base[cid] = Some(proposed);
             }
             capacity += per_rpm * rpm.abs();
         }
     }
-    let base = base.unwrap_or(0.0);
-    let stress = nodes
+
+    // 4. Propagate exact target_rpm across SpeedController <-> Top Large Cog links!
+    //    Matches `SpeedControllerBlockEntity.getConveyedSpeed`: any powered input side drives
+    //    the output side at the exact signed `target_rpm` (independent of input RPM magnitude).
+    for _ in 0..=comp_count {
+        let mut changed = false;
+        for &(from_key, to_key, target_rpm) in &sc_links {
+            let (Some(&c_from), Some(&c_to)) = (comp_of.get(&from_key), comp_of.get(&to_key))
+            else {
+                continue;
+            };
+            if c_from == c_to {
+                continue;
+            }
+            if comp_base[c_from].is_some_and(|b| b.abs() > 1e-4) {
+                let proposed = target_rpm / factors[&to_key];
+                match comp_base[c_to] {
+                    None => {
+                        comp_base[c_to] = Some(proposed);
+                        changed = true;
+                    }
+                    Some(old) => {
+                        if old.signum() != proposed.signum() {
+                            // Opposite sources feeding both ends of a Speed Controller
+                            failure = Some(Status::ConflictingSources);
+                        } else if proposed.abs() > old.abs() + 1e-3 {
+                            comp_base[c_to] = Some(proposed);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let any_active = comp_base.iter().any(|b| b.is_some_and(|v| v.abs() > 0.0));
+    let stress: f32 = nodes
         .iter()
-        .map(|(key, n)| n.impact() * (base * factors[key]).abs())
+        .map(|(key, n)| {
+            let base = comp_base[comp_of[key]].unwrap_or(0.0);
+            n.impact() * (base * factors[key]).abs()
+        })
         .sum();
+    let too_fast = nodes.keys().any(|key| {
+        let base = comp_base[comp_of[key]].unwrap_or(0.0);
+        let spd = base * factors[key];
+        !spd.is_finite() || spd.abs() > MAX_RPM + 0.01
+    });
     let status = failure.unwrap_or_else(|| {
-        if factors
-            .values()
-            .any(|factor| !(base * factor).is_finite() || (base * factor).abs() > MAX_RPM)
-        {
+        if too_fast {
             Status::TooFast
-        } else if base == 0.0 {
+        } else if !any_active {
             Status::Idle
         } else if stress > capacity {
             Status::Overstressed
@@ -484,6 +596,7 @@ pub fn solve_half(start: Node, half: u8, mut read: impl FnMut(Pos) -> Option<Nod
     let mut ports = BTreeMap::new();
     let vertices = nodes.keys().copied().collect();
     for (key, n) in nodes {
+        let base = comp_base[comp_of[&key]].unwrap_or(0.0);
         let speed = base * factors[&key];
         theoretical.entry(n.pos).or_insert(speed);
         for d in [
@@ -970,6 +1083,34 @@ mod tests {
         assert_eq!(n.status, Status::Running);
         assert_eq!(n.speed([1, 0, 0]), 32.0);
         assert_eq!(n.capacity, 768.0);
+    }
+
+    #[test]
+    fn speed_controller_overrides_top_large_cog_to_exact_target_rpm_without_shattering() {
+        let nodes = [
+            motor([0, 0, 0], 73.0, 16384.0),
+            Node {
+                pos: [1, 0, 0],
+                axis: Axis::X,
+                kind: Kind::SpeedController { target_rpm: 256.0 },
+            },
+            Node {
+                pos: [1, 1, 0],
+                axis: Axis::Z,
+                kind: Kind::Cog { large: true },
+            },
+            Node {
+                pos: [1, 1, 1],
+                axis: Axis::Z,
+                kind: Kind::Press,
+            },
+        ];
+        let n = network(&nodes);
+        assert_eq!(n.status, Status::Running);
+        assert_eq!(n.speed([1, 0, 0]), 73.0);
+        assert_eq!(n.speed([1, 1, 0]), 256.0);
+        assert_eq!(n.speed([1, 1, 1]), 256.0);
+        assert_eq!(n.stress, 2048.0);
     }
 
     #[test]

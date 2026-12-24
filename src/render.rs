@@ -42,6 +42,16 @@ pub struct CreateModels {
     pub millstone_inner: Option<ModelRef>,
     pub deployer_pole: Option<ModelRef>,
     pub deployer_hand: Option<ModelRef>,
+    pub deployer_hand_punching: Option<ModelRef>,
+    pub speed_controller_bracket: Option<ModelRef>,
+    pub fan_propeller: Option<ModelRef>,
+    pub spout_top: Option<ModelRef>,
+    pub spout_middle: Option<ModelRef>,
+    pub spout_bottom: Option<ModelRef>,
+    pub gauge_dial: Option<ModelRef>,
+    pub gauge_head_speed: Option<ModelRef>,
+    pub gauge_head_stress: Option<ModelRef>,
+    pub pump_cog: Option<ModelRef>,
     pub blaze_idle: Option<ModelRef>,
     pub blaze_active: Option<ModelRef>,
     pub blaze_super: Option<ModelRef>,
@@ -110,6 +120,16 @@ pub const STANDALONE_MODEL_IDS: &[&str] = &[
     "create:block/millstone/inner",
     "create:block/deployer/pole",
     "create:block/deployer/hand_pointing",
+    "create:block/deployer/hand_punching",
+    "create:block/rotation_speed_controller/bracket",
+    "create:block/encased_fan/propeller",
+    "create:block/spout/top",
+    "create:block/spout/middle",
+    "create:block/spout/bottom",
+    "create:block/gauge/dial",
+    "create:block/gauge/speedometer/head",
+    "create:block/gauge/stressometer/head",
+    "create:block/mechanical_pump/cog",
     "create:block/blaze_burner/blaze/idle",
     "create:block/blaze_burner/blaze/active",
     "create:block/blaze_burner/blaze/super",
@@ -182,6 +202,16 @@ impl CreateModels {
         self.millstone_inner = get("create:block/millstone/inner");
         self.deployer_pole = get("create:block/deployer/pole");
         self.deployer_hand = get("create:block/deployer/hand_pointing");
+        self.deployer_hand_punching = get("create:block/deployer/hand_punching");
+        self.speed_controller_bracket = get("create:block/rotation_speed_controller/bracket");
+        self.fan_propeller = get("create:block/encased_fan/propeller");
+        self.spout_top = get("create:block/spout/top");
+        self.spout_middle = get("create:block/spout/middle");
+        self.spout_bottom = get("create:block/spout/bottom");
+        self.gauge_dial = get("create:block/gauge/dial");
+        self.gauge_head_speed = get("create:block/gauge/speedometer/head");
+        self.gauge_head_stress = get("create:block/gauge/stressometer/head");
+        self.pump_cog = get("create:block/mechanical_pump/cog");
         self.blaze_idle = get("create:block/blaze_burner/blaze/idle");
         self.blaze_active = get("create:block/blaze_burner/blaze/active");
         self.blaze_super = get("create:block/blaze_burner/blaze/super");
@@ -345,6 +375,7 @@ pub fn draw_kinetics(
     host: &dyn ClientHost,
     models: &CreateModels,
     world: &KineticWorld,
+    storage: &MachineStorage,
     view: &WorldRenderView,
     draw: &mut dyn WorldDrawContext,
 ) {
@@ -371,7 +402,14 @@ pub fn draw_kinetics(
     let mut drill_heads = Vec::new();
     let mut millstone_inners = Vec::new();
     let mut deployer_poles = Vec::new();
-    let mut deployer_hands = Vec::new();
+    let mut deployer_hands_point = Vec::new();
+    let mut deployer_hands_punch = Vec::new();
+    let mut sc_brackets = Vec::new();
+    let mut fan_propellers = Vec::new();
+    let mut gauge_dials = Vec::new();
+    let mut gauge_heads_speed = Vec::new();
+    let mut gauge_heads_stress = Vec::new();
+    let mut pump_cogs = Vec::new();
 
     for (&pos, rec) in &world.nodes {
         let dx = pos[0] as f64 + 0.5 - view.camera[0];
@@ -424,9 +462,6 @@ pub fn draw_kinetics(
             "create:shaft"
             | "create:andesite_encased_shaft"
             | "create:brass_encased_shaft"
-            | "create:speedometer"
-            | "create:stressometer"
-            | "create:rotation_speed_controller"
             | "create:encased_chain_drive"
             | "create:adjustable_chain_gearshift" => {
                 shafts.push(make_instance(
@@ -559,24 +594,41 @@ pub fn draw_kinetics(
                 ));
             }
             "create:mechanical_drill" => {
-                let fl = sample_face_light(host, client_level, pos, rec.facing.opposite());
-                half_shafts.push(make_instance(
-                    pos,
-                    world_spin_z(rec.facing.opposite(), shaft_deg, [0.0; 3]),
-                    fl,
-                ));
+                // Exact 1:1 `DrillRenderer.java:26`: `partialFacing(DRILL_HEAD, state)` uses `rec.facing`
+                // (head.json has Bit1..Bit4 on +Z AND Axle on -Z, so no separate half_shaft needed!)
+                let fl = sample_face_light(host, client_level, pos, rec.facing);
                 drill_heads.push(make_instance(
                     pos,
-                    world_spin_z(rec.facing.opposite(), shaft_deg, [0.0; 3]),
-                    light,
+                    world_spin_z(rec.facing, shaft_deg, [0.0; 3]),
+                    fl,
                 ));
             }
-            "create:mechanical_saw" | "create:encased_fan" => {
+            "create:mechanical_saw" => {
                 let fl = sample_face_light(host, client_level, pos, rec.facing.opposite());
                 half_shafts.push(make_instance(
                     pos,
                     world_spin_z(rec.facing.opposite(), shaft_deg, [0.0; 3]),
                     fl,
+                ));
+            }
+            "create:encased_fan" => {
+                let fl_back = sample_face_light(host, client_level, pos, rec.facing.opposite());
+                half_shafts.push(make_instance(
+                    pos,
+                    world_spin_z(rec.facing.opposite(), shaft_deg, [0.0; 3]),
+                    fl_back,
+                ));
+                // Exact 1:1 `EncasedFanRenderer.java`: propeller spins at 5x speed inside casing!
+                let fan_deg = create_angle(
+                    time_ticks,
+                    rec.rpm * 5.0,
+                    rotation_offset(pos, rec.facing.axis(), false),
+                );
+                let fl_front = sample_face_light(host, client_level, pos, rec.facing);
+                fan_propellers.push(make_instance(
+                    pos,
+                    world_spin_z(rec.facing.opposite(), fan_deg, [0.0; 3]),
+                    fl_front,
                 ));
             }
             "create:millstone" => {
@@ -593,16 +645,133 @@ pub fn draw_kinetics(
                     world_spin_z(rec.facing.opposite(), shaft_deg, [0.0; 3]),
                     fl,
                 ));
+                let dep = storage.deployers.get(&pos);
+                let ext = dep.map_or(0.0, |d| d.extension);
+                let fv = rec.facing.vector();
+                let off = [
+                    fv[0] as f32 * ext,
+                    fv[1] as f32 * ext,
+                    fv[2] as f32 * ext,
+                ];
+                let fl_front = sample_face_light(host, client_level, pos, rec.facing);
+                // Exact 1:1 `DeployerRenderer.java`: pole & hand point along `rec.facing`!
                 deployer_poles.push(make_instance(
                     pos,
-                    world_spin_z(rec.facing.opposite(), 0.0, [0.0; 3]),
-                    light,
+                    world_spin_z(rec.facing, 0.0, off),
+                    fl_front,
                 ));
-                deployer_hands.push(make_instance(
+                let hand_inst = make_instance(pos, world_spin_z(rec.facing, 0.0, off), fl_front);
+                if dep.is_some_and(|d| d.attack_mode) {
+                    deployer_hands_punch.push(hand_inst);
+                } else {
+                    deployer_hands_point.push(hand_inst);
+                }
+            }
+            "create:rotation_speed_controller" => {
+                // Shaft along `rec.axis`
+                shafts.push(make_instance(
                     pos,
-                    world_spin_z(rec.facing.opposite(), 0.0, [0.0; 3]),
+                    world_spin_y(axis_dir, shaft_deg, [0.0; 3]),
                     light,
                 ));
+                // Exact 1:1 `SpeedControllerRenderer.java`: render brass bracket on `pos.above()`
+                // whenever a perpendicular horizontal Large Cogwheel sits directly on top!
+                let above = [pos[0], pos[1] + 1, pos[2]];
+                if let Some(top_rec) = world.nodes.get(&above) {
+                    if top_rec.block_id == "create:large_cogwheel"
+                        && top_rec.axis != Axis::Y
+                        && top_rec.axis != rec.axis
+                    {
+                        let yaw = if rec.axis == Axis::Z { 90.0 } else { 0.0 };
+                        let above_light = sample_light(host, client_level, above);
+                        sc_brackets.push(make_instance(
+                            above,
+                            world_spin_y(Dir::Up, yaw, [0.0; 3]),
+                            above_light,
+                        ));
+                    }
+                }
+            }
+            "create:mechanical_pump" => {
+                let cog_deg =
+                    create_angle(time_ticks, rec.rpm, rotation_offset(pos, rec.facing.axis(), false));
+                pump_cogs.push(make_instance(
+                    pos,
+                    world_spin_y(rec.facing, cog_deg, [0.0; 3]),
+                    light,
+                ));
+            }
+            "create:mechanical_piston" | "create:sticky_mechanical_piston" => {
+                shafts.push(make_instance(
+                    pos,
+                    world_spin_y(axis_dir, shaft_deg, [0.0; 3]),
+                    light,
+                ));
+            }
+            "create:speedometer" | "create:stressometer" => {
+                shafts.push(make_instance(
+                    pos,
+                    world_spin_y(axis_dir, shaft_deg, [0.0; 3]),
+                    light,
+                ));
+                // Exact 1:1 `GaugeRenderer.java`: color-coded gauge head + pivoting needle on horizontal sides!
+                let frac = if rec.block_id == "create:stressometer" {
+                    if rec.status == crate::engine::kinetics::Status::Overstressed {
+                        1.0
+                    } else if rec.stress_capacity > 0.01 {
+                        (rec.stress_used / rec.stress_capacity).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    (rec.rpm.abs() / 256.0).clamp(0.0, 1.0)
+                };
+                let needle_rad = -(std::f32::consts::FRAC_PI_2) * frac;
+                let pivot = 5.75 / 16.0_f32;
+                let rx = rot_world_axis(Axis::X, needle_rad);
+                for d in [Dir::North, Dir::South, Dir::East, Dir::West] {
+                    if d.axis() == rec.axis || d == rec.facing.opposite() {
+                        continue;
+                    }
+                    if rec.axis == Axis::Y && d != rec.facing {
+                        continue;
+                    }
+                    let yaw_rad = match d {
+                        Dir::East => 0.0_f32,
+                        Dir::North => std::f32::consts::FRAC_PI_2,
+                        Dir::West => std::f32::consts::PI,
+                        Dir::South => -std::f32::consts::FRAC_PI_2,
+                        _ => 0.0,
+                    };
+                    let ry = rot_world_axis(Axis::Y, yaw_rad);
+                    let fl = sample_face_light(host, client_level, pos, d);
+                    // Head sits at East (+X) in model space, rotated around block center by `ry`
+                    let head_xf = affine_centered(ry, [0.0; 3]);
+                    if rec.block_id == "create:stressometer" {
+                        gauge_heads_stress.push(make_instance(pos, head_xf, fl));
+                    } else {
+                        gauge_heads_speed.push(make_instance(pos, head_xf, fl));
+                    }
+                    // Dial pivots around `(0, pivot, pivot)` by `rx`, then rotates around `(0.5, 0.5, 0.5)` by `ry`
+                    let m = mat3_mul(ry, rx);
+                    // Local translation after `rx` around `(0, pivot, pivot)`: `t_loc = p - rx*p`
+                    let t_loc = [
+                        0.0 - (rx[0][1] * pivot + rx[0][2] * pivot),
+                        pivot - (rx[1][1] * pivot + rx[1][2] * pivot),
+                        pivot - (rx[2][1] * pivot + rx[2][2] * pivot),
+                    ];
+                    // Centered `ry` applied to `(rx*v + t_loc)` -> `ry*rx*v + ry*(t_loc - 0.5) + 0.5`
+                    let d0 = [t_loc[0] - 0.5, t_loc[1] - 0.5, t_loc[2] - 0.5];
+                    let tx = 0.5 + ry[0][0] * d0[0] + ry[0][1] * d0[1] + ry[0][2] * d0[2];
+                    let ty = 0.5 + ry[1][0] * d0[0] + ry[1][1] * d0[1] + ry[1][2] * d0[2];
+                    let tz = 0.5 + ry[2][0] * d0[0] + ry[2][1] * d0[1] + ry[2][2] * d0[2];
+                    let dial_xf = [
+                        m[0][0], m[0][1], m[0][2], tx,
+                        m[1][0], m[1][1], m[1][2], ty,
+                        m[2][0], m[2][1], m[2][2], tz,
+                    ];
+                    gauge_dials.push(make_instance(pos, dial_xf, fl));
+                }
             }
             _ => {}
         }
@@ -635,7 +804,14 @@ pub fn draw_kinetics(
     submit(draw, models.drill_head, &drill_heads);
     submit(draw, models.millstone_inner, &millstone_inners);
     submit(draw, models.deployer_pole, &deployer_poles);
-    submit(draw, models.deployer_hand, &deployer_hands);
+    submit(draw, models.deployer_hand, &deployer_hands_point);
+    submit(draw, models.deployer_hand_punching, &deployer_hands_punch);
+    submit(draw, models.speed_controller_bracket, &sc_brackets);
+    submit(draw, models.fan_propeller, &fan_propellers);
+    submit(draw, models.gauge_head_speed, &gauge_heads_speed);
+    submit(draw, models.gauge_head_stress, &gauge_heads_stress);
+    submit(draw, models.gauge_dial, &gauge_dials);
+    submit(draw, models.pump_cog, &pump_cogs);
 
     // Draw Create's iconic speed-colored RotationIndicatorParticle arcs whenever a kinetic block
     // starts spinning or changes speed (`00_06_motor_box.png`, `00_33_cog_helper.png`, `01_47_mixer_goggles.png`)!
@@ -1072,7 +1248,8 @@ pub fn draw_storage_contents(
         let _ = light;
     }
 
-    // Also render items placed on Depots as clean 3D extruded item models!
+    // Also render items placed on Depots as crisp 3D extruded item models (BUG-05 fix: proper
+    // `0.855` top-surface seat, `0.50` scale, clean bright lighting)!
     for (&pos, held) in &storage.depots {
         if held.count == 0 {
             continue;
@@ -1085,7 +1262,7 @@ pub fn draw_storage_contents(
         }
         if models.item_models.contains_key(&held.item_id) {
             let light = sample_light(host, client_level, [pos[0], pos[1] + 1, pos[2]]);
-            let xf = item_flat_transform([0.5, 0.85, 0.5], 0.35, 0.0, 0.44);
+            let xf = item_flat_transform([0.5, 0.855, 0.5], 0.0, 0.0, 0.50);
             model_batches
                 .entry(held.item_id.clone())
                 .or_default()
@@ -1094,11 +1271,193 @@ pub fn draw_storage_contents(
             let col = item_color(&held.item_id);
             push_mini_box(
                 &mut quads,
-                [pos[0] as f64 + 0.5, pos[1] as f64 + 0.85, pos[2] as f64 + 0.5],
-                [0.12, 0.03, 0.08],
+                [pos[0] as f64 + 0.5, pos[1] as f64 + 0.855, pos[2] as f64 + 0.5],
+                [0.14, 0.035, 0.10],
                 col,
             );
         }
+    }
+
+    // Helper to push an animated terrain-atlas fluid cuboid into the right batch
+    let mut push_fluid_box = |pos: [i32; 3],
+                              fluid_id: &str,
+                              xf: [f32; 12],
+                              fl: LightCoords| {
+        let make_fluid = |color: u32, l: LightCoords| {
+            let mut inst = ModelInstance::new(
+                [pos[0] as f64, pos[1] as f64, pos[2] as f64],
+                xf,
+                color,
+                l,
+                Overlay::NONE,
+            );
+            inst.color = color;
+            inst
+        };
+        match fluid_id {
+            "minecraft:water" => {
+                if models.fluid_water.is_some() {
+                    fluid_water_insts.push(make_fluid(0xD43F_76E4, fl));
+                }
+            }
+            "minecraft:lava" => {
+                if models.fluid_lava.is_some() {
+                    fluid_lava_insts.push(make_fluid(0xFFFF_FFFF, LightCoords::FULL_BRIGHT));
+                }
+            }
+            "create:chocolate" => {
+                if models.fluid_chocolate.is_some() {
+                    fluid_choc_insts.push(make_fluid(0xFFFF_FFFF, fl));
+                }
+            }
+            "create:honey" => {
+                if models.fluid_honey.is_some() {
+                    fluid_honey_insts.push(make_fluid(0xE8FF_FFFF, fl));
+                }
+            }
+            _ => {
+                if models.fluid_water.is_some() {
+                    fluid_water_insts.push(make_fluid(0xD43F_76E4, fl));
+                }
+            }
+        }
+    };
+
+    // Render animated fluid recessed inside Item Drains (BUG-06!)
+    for (&pos, drain) in &storage.drains {
+        if let Some((fluid_id, amt)) = &drain.fluid {
+            if *amt > 0 {
+                let frac = (*amt as f32 / drain.capacity.max(1) as f32).clamp(0.05, 1.0);
+                let h = 0.56 * frac;
+                let xf = [
+                    0.96, 0.0, 0.0, 0.02,
+                    0.0,  h,   0.0, 0.14,
+                    0.0,  0.0, 0.96, 0.02,
+                ];
+                let fl = sample_light(host, client_level, [pos[0], pos[1] + 1, pos[2]]);
+                push_fluid_box(pos, fluid_id, xf, fl);
+            }
+        }
+    }
+
+    // Render animated fluid visible through Fluid Tank glass windows (BUG-08: supports multi-block
+    // stacked columns so liquid rises smoothly from bottom to top across merged glass walls!)
+    let mut visited_tanks = std::collections::HashSet::new();
+    for (&pos, tank) in &storage.fluid_tanks {
+        if visited_tanks.contains(&pos) {
+            continue;
+        }
+        // Creative Fluid Tanks render individually; normal Fluid Tanks merge vertically
+        if tank.creative {
+            visited_tanks.insert(pos);
+            if let Some((fluid_id, amt)) = &tank.fluid {
+                if *amt > 0 {
+                    let xf = [
+                        0.92, 0.0, 0.0, 0.04,
+                        0.0,  0.86, 0.0, 0.07,
+                        0.0,  0.0, 0.92, 0.04,
+                    ];
+                    let fl = sample_light(host, client_level, pos);
+                    push_fluid_box(pos, fluid_id, xf, fl);
+                }
+            }
+            continue;
+        }
+        // Walk down to the bottom of the vertical tank column
+        let mut bot = pos;
+        while let Some(below) = storage.fluid_tanks.get(&[bot[0], bot[1] - 1, bot[2]]) {
+            if below.creative {
+                break;
+            }
+            bot[1] -= 1;
+        }
+        let mut height = 0i32;
+        let mut total_mb = 0u32;
+        let mut col_fluid: Option<String> = None;
+        loop {
+            let p = [bot[0], bot[1] + height, bot[2]];
+            let Some(t) = storage.fluid_tanks.get(&p) else {
+                break;
+            };
+            if t.creative {
+                break;
+            }
+            visited_tanks.insert(p);
+            if let Some((fid, amt)) = &t.fluid {
+                if *amt > 0 {
+                    total_mb = total_mb.saturating_add(*amt);
+                    if col_fluid.is_none() {
+                        col_fluid = Some(fid.clone());
+                    }
+                }
+            }
+            height += 1;
+        }
+        if let Some(fluid_id) = col_fluid {
+            if total_mb > 0 && height > 0 {
+                let cap = (height as u32) * 8000;
+                let frac = (total_mb as f32 / cap as f32).clamp(0.04, 1.0);
+                let total_h = (height as f32 - 0.14) * frac;
+                let xf = [
+                    0.92, 0.0, 0.0, 0.04,
+                    0.0,  total_h, 0.0, 0.07,
+                    0.0,  0.0, 0.92, 0.04,
+                ];
+                let fl = sample_light(host, client_level, bot);
+                push_fluid_box(bot, &fluid_id, xf, fl);
+            }
+        }
+    }
+
+    // Render Spout fluid window, animated extending nozzle & liquid pouring stream (BUG-11!)
+    let mut spout_tops = Vec::new();
+    let mut spout_middles = Vec::new();
+    let mut spout_bottoms = Vec::new();
+    for (&pos, spout) in &storage.spouts {
+        let fl = sample_light(host, client_level, pos);
+        if let Some((fluid_id, amt)) = &spout.tank.fluid {
+            if *amt > 0 {
+                let frac = (*amt as f32 / spout.tank.capacity.max(1) as f32).clamp(0.05, 1.0);
+                let h = 0.36 * frac;
+                let xf = [
+                    0.78, 0.0, 0.0, 0.11,
+                    0.0,  h,   0.0, 0.38,
+                    0.0,  0.0, 0.78, 0.11,
+                ];
+                push_fluid_box(pos, fluid_id, xf, fl);
+                // Pouring liquid stream while `processing_ticks >= 5`!
+                if spout.processing_ticks >= 5 {
+                    let sxf = [
+                        0.18, 0.0, 0.0, 0.41,
+                        0.0,  1.25, 0.0, -1.15,
+                        0.0,  0.0, 0.18, 0.41,
+                    ];
+                    push_fluid_box(pos, fluid_id, sxf, fl);
+                }
+            }
+        }
+        // Exact 1:1 `SpoutRenderer.java:74-88`: telescope nozzle rings UPWARD when squeezing (zero gap!)
+        let squeeze = if spout.processing_ticks >= 0 {
+            let t = spout.processing_ticks as f32;
+            (1.0 - ((t - 10.0).abs() / 10.0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        spout_tops.push(make_instance(
+            pos,
+            world_spin_y(Dir::Up, 0.0, [0.0, 0.0, 0.0]),
+            fl,
+        ));
+        spout_middles.push(make_instance(
+            pos,
+            world_spin_y(Dir::Up, 0.0, [0.0, squeeze * (3.0 / 32.0), 0.0]),
+            fl,
+        ));
+        spout_bottoms.push(make_instance(
+            pos,
+            world_spin_y(Dir::Up, 0.0, [0.0, squeeze * (6.0 / 32.0), 0.0]),
+            fl,
+        ));
     }
 
     // Submit real animated textured fluid surfaces first, then crisp 3D items!
@@ -1113,6 +1472,9 @@ pub fn draw_storage_contents(
     submit(draw, models.fluid_lava, &fluid_lava_insts);
     submit(draw, models.fluid_chocolate, &fluid_choc_insts);
     submit(draw, models.fluid_honey, &fluid_honey_insts);
+    submit(draw, models.spout_top, &spout_tops);
+    submit(draw, models.spout_middle, &spout_middles);
+    submit(draw, models.spout_bottom, &spout_bottoms);
 
     for (item_id, instances) in model_batches {
         if let Some(&m) = models.item_models.get(&item_id) {

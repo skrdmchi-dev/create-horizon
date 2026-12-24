@@ -63,10 +63,16 @@ pub struct Panel {
     pub cursor_moved: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueBoxTarget {
+    Motor(Dir),
+    SpeedController(Axis),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct LastAimedMotor {
     pub pos: Pos,
-    pub motor_facing: Option<Dir>,
+    pub target: ValueBoxTarget,
     pub active_face: Option<Dir>,
     pub last_active_face: Option<Dir>,
     pub ticks_left: u8,
@@ -241,7 +247,7 @@ pub fn sync_hovered_from_screen(panel: &mut Panel, screen: &ScreenView<'_>, shif
 pub fn draw_hover_prompt(draw: &mut dyn DrawContext, is_controller: bool) {
     let [sw, sh] = draw.size();
     let title = if is_controller {
-        "Target Speed in RPM"
+        "Targeted Speed in RPM"
     } else {
         "Generated Speed in RPM"
     };
@@ -272,7 +278,7 @@ pub fn draw_screen(
     draw.fill([0.0, 0.0, sw, sh], dim_col);
 
     let title = if panel.is_controller {
-        "Target Speed in RPM"
+        "Targeted Speed in RPM"
     } else {
         "Generated Speed in RPM"
     };
@@ -411,13 +417,27 @@ pub fn motor_side_active(motor_facing: Dir, side: Dir) -> bool {
     side.axis() != motor_facing.axis() && !(motor_facing.axis() != Axis::Y && side == Dir::Down)
 }
 
-/// Exact 1:1 Creative Motor purple dial outer surface (`creative_motor/block.json` elements 10-11:
-/// `from:[3,5,4]..to:[13,11,10]` & `from:[5,7,4]..to:[11,13,10]` -> exactly `5.0/16` from center,
-/// shifted `-1.0/16` along `facing`!).
-pub fn value_box_center(pos: Pos, motor_facing: Option<Dir>, side: Dir) -> [f64; 3] {
+/// Exact 1:1 `SpeedControllerBlockEntity.ControllerValueBoxTransform.isSideActive`:
+/// ONLY the two horizontal brass side panels perpendicular to the controller's shaft axis!
+pub fn controller_side_active(shaft_axis: Axis, side: Dir) -> bool {
+    side.axis() != Axis::Y && side.axis() != shaft_axis
+}
+
+pub fn target_side_active(target: ValueBoxTarget, side: Dir) -> bool {
+    match target {
+        ValueBoxTarget::Motor(f) => motor_side_active(f, side),
+        ValueBoxTarget::SpeedController(ax) => controller_side_active(ax, side),
+    }
+}
+
+/// Exact 1:1 Value Box outer surface center:
+/// - Creative Motor: `5.0/16` from center along `side`, shifted `-1.0/16` along `facing`
+/// - Speed Controller (`SpeedControllerBlockEntity.java:133`): `VecHelper.voxelSpace(8, 11, 15.5)`
+///   -> horizontal center, `11/16` high, flush on the outer brass side panel at `7.5/16` from center!
+pub fn value_box_center(pos: Pos, target: ValueBoxTarget, side: Dir) -> [f64; 3] {
     let sv = side.vector();
-    match motor_facing {
-        Some(facing) => {
+    match target {
+        ValueBoxTarget::Motor(facing) => {
             let fv = facing.vector();
             [
                 pos[0] as f64 + 0.5 + sv[0] as f64 * (5.0 / 16.0) - fv[0] as f64 * (1.0 / 16.0),
@@ -425,9 +445,9 @@ pub fn value_box_center(pos: Pos, motor_facing: Option<Dir>, side: Dir) -> [f64;
                 pos[2] as f64 + 0.5 + sv[2] as f64 * (5.0 / 16.0) - fv[2] as f64 * (1.0 / 16.0),
             ]
         }
-        None => [
+        ValueBoxTarget::SpeedController(_) => [
             pos[0] as f64 + 0.5 + sv[0] as f64 * (8.0 / 16.0),
-            pos[1] as f64 + 0.5 + sv[1] as f64 * (8.0 / 16.0),
+            pos[1] as f64 + (11.0 / 16.0),
             pos[2] as f64 + 0.5 + sv[2] as f64 * (8.0 / 16.0),
         ],
     }
@@ -436,13 +456,11 @@ pub fn value_box_center(pos: Pos, motor_facing: Option<Dir>, side: Dir) -> [f64;
 /// Exact 1:1 Create `ValueBoxTransform.testHit`: returns true ONLY when the crosshair hit point
 /// lies on the compact recessed Value Box panel (so aiming elsewhere on a Creative Motor shows
 /// `Generator Stats:` Goggles instead of `Generated Speed in RPM`, matching `vid_actual` 00:05-00:13!).
-pub fn hit_value_box(pos: Pos, motor_facing: Option<Dir>, side: Dir, hit_point: [f64; 3]) -> bool {
-    if let Some(f) = motor_facing {
-        if !motor_side_active(f, side) {
-            return false;
-        }
+pub fn hit_value_box(pos: Pos, target: ValueBoxTarget, side: Dir, hit_point: [f64; 3]) -> bool {
+    if !target_side_active(target, side) {
+        return false;
     }
-    let c = value_box_center(pos, motor_facing, side);
+    let c = value_box_center(pos, target, side);
     let ax = side.axis().index();
     let mut tan_sq = 0.0f64;
     for i in 0..3 {
@@ -461,24 +479,21 @@ pub fn hit_value_box(pos: Pos, motor_facing: Option<Dir>, side: Dir, hit_point: 
 ///   L-shaped corner brackets** (`icons.png` tile `(2,8)`: outer bounds `±3/16`, thickness `1/16`,
 ///   arm length `2/16`, `2/16` center gap on all 4 sides, pure full-bright `0xFFFF_FFFF`)!
 /// - Draws bold pure-white outlined RPM text (`#EDEDED` with `#262626` dark 4-corner outline)
-///   flush inside the purple dial face (`4.5/16` perpendicular to shaft, `-1/16` away from shaft),
-///   with NO dark rectangle covering the motor's purple dial texture!
+///   flush inside the dial face with NO dark rectangle backing!
 pub fn draw_world_value_box(
     draw: &mut dyn WorldDrawContext,
     pos: Pos,
-    motor_facing: Option<Dir>,
+    target: ValueBoxTarget,
     face: Dir,
     rpm: f32,
     active: bool,
 ) {
-    if let Some(f) = motor_facing {
-        if !motor_side_active(f, face) {
-            return;
-        }
+    if !target_side_active(target, face) {
+        return;
     }
     let [fx, fy, fz] = face.vector();
-    let c = value_box_center(pos, motor_facing, face);
-    // Cleanly outside the `5.0/16` solid purple dial face (zero depth occlusion, well inside the `6/16` corner rails!)
+    let c = value_box_center(pos, target, face);
+    // Cleanly outside the dial face (zero depth occlusion, tight against surface!)
     let cx = c[0] + fx as f64 * 0.004;
     let cy = c[1] + fy as f64 * 0.004;
     let cz = c[2] + fz as f64 * 0.004;
@@ -500,11 +515,15 @@ pub fn draw_world_value_box(
 
     // Exact 1:1 Create `ValueBox.java` lines 86-97:
     // NO dark/black square behind the number! Only the 4 THICK BRIGHT-WHITE L-CORNERS (`icons.png`
-    // tile `(2,8)`) when `active`, drawn cleanly on top of the motor's own purple dial face!
+    // tile `(2,8)`) when `active`, drawn cleanly on top of the dial face!
     if active {
-        let px = 1.005 / 16.0;
+        let px = if matches!(target, ValueBoxTarget::SpeedController(_)) {
+            0.82 / 16.0
+        } else {
+            1.005 / 16.0
+        };
         let white = 0xFFFF_FFFF;
-        let cn = 0.008;
+        let cn = 0.006;
         let mut quads = Vec::with_capacity(16);
         let mut push_rect = |u0: f64, u1: f64, v0: f64, v1: f64| {
             let q0 = pt(u0 * px, v0 * px, cn);
@@ -530,12 +549,18 @@ pub fn draw_world_value_box(
     }
 
     // Exact Create ValueBox bold outlined white RPM number (`#FFFFFF` front + `#242424` dark outline),
-    // cleanly flush just in front of the 4 bright corners (`0.022` off the `5.0/16` face — zero float!).
+    // tightened flush (`0.011` / `0.009` off face — eliminates steep-angle parallax drift in BUG-04!).
     let label = format!("{}", rpm.round().abs() as i32);
-    let text_scale = if label.len() >= 3 { 0.46 } else { 0.56 };
-    let n_front = 0.024;
-    let n_back = 0.018;
-    let outline_d = 0.008;
+    let base_scale = if matches!(target, ValueBoxTarget::SpeedController(_)) {
+        if label.len() >= 3 { 0.36 } else { 0.44 }
+    } else if label.len() >= 3 {
+        0.46
+    } else {
+        0.56
+    };
+    let n_front = 0.011;
+    let n_back = 0.009;
+    let outline_d = 0.006;
     for &(du, dv) in &[
         (-outline_d, -outline_d),
         (outline_d, -outline_d),
@@ -543,7 +568,7 @@ pub fn draw_world_value_box(
         (outline_d, outline_d),
     ] {
         let shadow = WorldText::new(pt(du, dv, n_back), &label, 0xFF24_2424, WorldDepth::Tested)
-            .scale(text_scale);
+            .scale(base_scale);
         let _ = draw.text(&shadow);
     }
     let front = WorldText::new(
@@ -552,6 +577,6 @@ pub fn draw_world_value_box(
         if active { 0xFFFF_FFFF } else { 0xFFED_EDED },
         WorldDepth::Tested,
     )
-    .scale(text_scale);
+    .scale(base_scale);
     let _ = draw.text(&front);
 }

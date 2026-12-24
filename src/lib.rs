@@ -29,9 +29,11 @@ use mod_api::{
 
 use goggles_hud::GogglesHudState;
 use placement_helpers::{cog_size_of_id, cog_survives, compute_helper};
-use recipes::{HeldItem, MachineStorage};
+use recipes::{
+    DeployerState, FluidContainerState, HeldItem, MachineStorage, MillstoneState, SpoutState,
+};
 use render::{BurnerRecord, CreateModels, STANDALONE_MODEL_IDS};
-use value_settings::{Holding, LastAimedMotor, Panel, Setting, ValueUiState};
+use value_settings::{Holding, LastAimedMotor, Panel, Setting, ValueBoxTarget, ValueUiState};
 use world_kinetics::{KineticWorld, axis_from_str, axis_next, dir_from_str, is_kinetic_block};
 
 struct ScanJob {
@@ -45,6 +47,11 @@ struct CreateState {
     storage: MachineStorage,
     burners: HashMap<[i32; 3], BurnerRecord>,
     known_basins: HashSet<[i32; 3]>,
+    known_millstones: HashSet<[i32; 3]>,
+    drills: HashMap<[i32; 3], (i32, i32)>,
+    fan_item_timers: HashMap<[i32; 3], u32>,
+    piston_cooldowns: HashMap<[i32; 3], u32>,
+    pending_tank_sync: HashSet<[i32; 3]>,
     item_names: HashMap<ItemKey, String>,
     models: CreateModels,
     value_ui: ValueUiState,
@@ -57,13 +64,18 @@ struct CreateState {
     pending_scans: Vec<ScanJob>,
     /// Active Placement Helper directional arrow frame `0..16` in `placement_indicator.png`
     active_helper_arrow: Option<usize>,
-    /// Registered vanilla `minecraft:flame` & `minecraft:soul_fire_flame` keys for `add_particle`
+    /// Registered vanilla particle keys for `add_particle`
     flame_particle_key: Option<ParticleKey>,
     soul_flame_particle_key: Option<ParticleKey>,
+    splash_particle_key: Option<ParticleKey>,
+    cloud_particle_key: Option<ParticleKey>,
+    smoke_particle_key: Option<ParticleKey>,
     /// Queued 28-flame Blaze Burner fuel bursts `(pos, soul)` emitted on next client tick
     pending_flame_bursts: Vec<([i32; 3], bool)>,
     /// Queued radial item-crumb particle bursts `(origin, item_id, count, upward_vortex)`
     pending_item_particles: Vec<([f64; 3], String, u32, bool)>,
+    /// Queued directional fan / spout particles `(pos, vel, kind)` (`0`=cloud, `1`=splash, `2`=flame, `3`=smoke, `4`=soul_flame)
+    pending_env_particles: Vec<([f64; 3], [f64; 3], u8)>,
 }
 
 fn state() -> &'static Mutex<CreateState> {
@@ -150,6 +162,7 @@ struct ParsedState<'a> {
     bottom_shaft: Option<&'a str>,
     extension: Option<&'a str>,
     blaze: Option<&'a str>,
+    axis_along_first: Option<&'a str>,
 }
 
 fn parse_state_str(s: &str) -> ParsedState<'_> {
@@ -163,6 +176,7 @@ fn parse_state_str(s: &str) -> ParsedState<'_> {
             bottom_shaft: None,
             extension: None,
             blaze: None,
+            axis_along_first: None,
         };
     };
     let props = rest.trim_end_matches(']');
@@ -175,6 +189,7 @@ fn parse_state_str(s: &str) -> ParsedState<'_> {
         bottom_shaft: None,
         extension: None,
         blaze: None,
+        axis_along_first: None,
     };
     for pair in props.split(',') {
         if let Some((k, v)) = pair.split_once('=') {
@@ -186,6 +201,7 @@ fn parse_state_str(s: &str) -> ParsedState<'_> {
                 "bottom_shaft" => out.bottom_shaft = Some(v),
                 "extension" => out.extension = Some(v),
                 "blaze" => out.blaze = Some(v),
+                "axis_along_first" => out.axis_along_first = Some(v),
                 _ => {}
             }
         }
@@ -528,21 +544,26 @@ impl BlockPart for CreatePlacementPart {
     }
 }
 
-/// Returns `Some((is_controller, motor_facing, hit_dir))` when looking at an active Value Box face
-/// of a Creative Motor (exact `motor_value_world.rs` side rules!) or Rotational Speed Controller.
+/// Returns `Some((is_controller, target, hit_dir))` when looking at an active Value Box face
+/// of a Creative Motor (`motor_value_world.rs`) or Rotational Speed Controller (`SpeedControllerBlockEntity.java:136`).
 fn value_box_face(
     block_id: &str,
     facing_opt: Option<&str>,
+    axis_opt: Option<&str>,
     hit_face: [i32; 3],
-) -> Option<(bool, Option<Dir>, Dir)> {
+) -> Option<(bool, ValueBoxTarget, Dir)> {
     let dir = Dir::from_vector(hit_face)?;
     match block_id {
         "create:creative_motor" => {
             let motor_facing = facing_opt.map(dir_from_str).unwrap_or(Dir::North);
             value_settings::motor_side_active(motor_facing, dir)
-                .then_some((false, Some(motor_facing), dir))
+                .then_some((false, ValueBoxTarget::Motor(motor_facing), dir))
         }
-        "create:rotation_speed_controller" => Some((true, None, dir)),
+        "create:rotation_speed_controller" => {
+            let axis = axis_opt.map(axis_from_str).unwrap_or(Axis::X);
+            value_settings::controller_side_active(axis, dir)
+                .then_some((true, ValueBoxTarget::SpeedController(axis), dir))
+        }
         _ => None,
     }
 }
@@ -572,9 +593,15 @@ impl Hooks for CreateMod {
         }
         let flame_key = registrar.particle_key("minecraft:flame");
         let soul_key = registrar.particle_key("minecraft:soul_fire_flame");
+        let splash_key = registrar.particle_key("minecraft:splash");
+        let cloud_key = registrar.particle_key("minecraft:cloud");
+        let smoke_key = registrar.particle_key("minecraft:smoke");
         if let Ok(mut st) = state().lock() {
             st.flame_particle_key = Some(flame_key);
             st.soul_flame_particle_key = Some(soul_key);
+            st.splash_particle_key = Some(splash_key);
+            st.cloud_particle_key = Some(cloud_key);
+            st.smoke_particle_key = Some(smoke_key);
         }
     }
 
@@ -622,7 +649,14 @@ impl Hooks for CreateMod {
         ]);
 
         // 1. Render all spinning Create kinetic machines & shafts with REAL world lighting!
-        render::draw_kinetics(host, &st.models, &st.kinetics, event.view, event.draw);
+        render::draw_kinetics(
+            host,
+            &st.models,
+            &st.kinetics,
+            &st.storage,
+            event.view,
+            event.draw,
+        );
 
         // 2. Render animated Blazes, orbiting rods, and flames inside Blaze Burners!
         render::draw_burners(&st.models, &st.burners, event.view, event.draw);
@@ -671,16 +705,21 @@ impl Hooks for CreateMod {
                             );
                             st.kinetics.recompute();
                         }
-                        let motor_facing = if parsed.id == "create:creative_motor" {
-                            Some(parsed.facing.map(dir_from_str).unwrap_or(Dir::North))
+                        let vb_target = if parsed.id == "create:creative_motor" {
+                            ValueBoxTarget::Motor(
+                                parsed.facing.map(dir_from_str).unwrap_or(Dir::North),
+                            )
                         } else {
-                            None
+                            ValueBoxTarget::SpeedController(
+                                parsed.axis.map(axis_from_str).unwrap_or(Axis::X),
+                            )
                         };
-                        let active_face = value_box_face(parsed.id, parsed.facing, hit.face)
-                            .and_then(|(_, mf, face_dir)| {
-                                value_settings::hit_value_box(bpos, mf, face_dir, hit.point)
-                                    .then_some(face_dir)
-                            });
+                        let active_face =
+                            value_box_face(parsed.id, parsed.facing, parsed.axis, hit.face)
+                                .and_then(|(_, tgt, face_dir)| {
+                                    value_settings::hit_value_box(bpos, tgt, face_dir, hit.point)
+                                        .then_some(face_dir)
+                                });
                         let prev_active = st
                             .value_ui
                             .last_motor
@@ -688,7 +727,7 @@ impl Hooks for CreateMod {
                             .and_then(|lm| lm.last_active_face);
                         st.value_ui.last_motor = Some(LastAimedMotor {
                             pos: bpos,
-                            motor_facing,
+                            target: vb_target,
                             active_face,
                             last_active_face: active_face.or(prev_active),
                             ticks_left: 8,
@@ -779,12 +818,9 @@ impl Hooks for CreateMod {
                         // Aiming at motor rails/casing (e.g. Goggles check): pick single most camera-facing dial face
                         Dir::ALL
                             .into_iter()
-                            .filter(|&d| {
-                                lm.motor_facing
-                                    .is_none_or(|mf| value_settings::motor_side_active(mf, d))
-                            })
+                            .filter(|&d| value_settings::target_side_active(lm.target, d))
                             .filter_map(|d| {
-                                let c = value_settings::value_box_center(lm.pos, lm.motor_facing, d);
+                                let c = value_settings::value_box_center(lm.pos, lm.target, d);
                                 let fv = d.vector();
                                 let dot = (cam[0] - c[0]) * fv[0] as f64
                                     + (cam[1] - c[1]) * fv[1] as f64
@@ -802,7 +838,7 @@ impl Hooks for CreateMod {
                     value_settings::draw_world_value_box(
                         event.draw,
                         lm.pos,
-                        lm.motor_facing,
+                        lm.target,
                         face_dir,
                         rpm,
                         active,
@@ -880,9 +916,9 @@ impl Hooks for CreateMod {
                     let s = host.block_state_string(bs)?;
                     let parsed = parse_state_str(&s);
                     let bpos = [pos.x, pos.y, pos.z];
-                    let (is_controller, motor_facing, face_dir) =
-                        value_box_face(parsed.id, parsed.facing, hit.face)?;
-                    if !value_settings::hit_value_box(bpos, motor_facing, face_dir, hit.point) {
+                    let (is_controller, vb_target, face_dir) =
+                        value_box_face(parsed.id, parsed.facing, parsed.axis, hit.face)?;
+                    if !value_settings::hit_value_box(bpos, vb_target, face_dir, hit.point) {
                         return None;
                     }
                     Some((
@@ -905,13 +941,21 @@ impl Hooks for CreateMod {
         let mut open_screen = false;
         let mut close_screen = false;
         let mut flame_spawns: Vec<([f64; 3], [f64; 3], bool)> = Vec::new();
-        let mut flame_keys: (Option<ParticleKey>, Option<ParticleKey>) = (None, None);
+        let mut env_particles: Vec<([f64; 3], [f64; 3], u8)> = Vec::new();
+        let mut p_keys: [Option<ParticleKey>; 5] = [None; 5];
         let mut item_bursts: Vec<([f64; 3], String, u32, bool)> = Vec::new();
         let mut tick_seed: u64 = 0;
 
         if let Ok(mut st) = state().lock() {
             tick_seed = st.tick_counter;
-            flame_keys = (st.flame_particle_key, st.soul_flame_particle_key);
+            p_keys = [
+                st.cloud_particle_key,
+                st.splash_particle_key,
+                st.flame_particle_key,
+                st.smoke_particle_key,
+                st.soul_flame_particle_key,
+            ];
+            env_particles = std::mem::take(&mut st.pending_env_particles);
             if st.value_ui.close_requested {
                 st.value_ui.close_requested = false;
                 close_screen = true;
@@ -1061,12 +1105,20 @@ impl Hooks for CreateMod {
 
         // Emit real vanilla `minecraft:flame` / `minecraft:soul_fire_flame` particles via `add_particle`!
         for (pos, vel, soul) in flame_spawns {
-            let key_opt = if soul { flame_keys.1 } else { flame_keys.0 };
+            let key_opt = if soul { p_keys[4] } else { p_keys[2] };
             if let Some(key) = key_opt {
                 let opts = ParticleOptions::simple(key);
                 host.add_particle(&opts, pos, vel);
             } else {
                 host.flame_particle(pos, soul);
+            }
+        }
+
+        // Emit directional Encased Fan air/washing/blasting/smoking/haunting & Spout particles!
+        for (pos, vel, kind) in env_particles {
+            if let Some(key) = p_keys.get(kind as usize).copied().flatten() {
+                let opts = ParticleOptions::simple(key);
+                host.add_particle(&opts, pos, vel);
             }
         }
 
@@ -1240,12 +1292,12 @@ impl Hooks for CreateMod {
         }
 
         // 1. Exact 1:1 `vid_actual` 00:05-00:13: aiming right on the recessed Value Box ALWAYS
-        //    shows `Generated Speed in RPM / Click and hold to edit` and suppresses Goggles;
+        //    shows `Generated Speed in RPM` / `Targeted Speed in RPM` and suppresses Goggles;
         //    aiming elsewhere on the Creative Motor shows `Generator Stats:`!
-        if let Some((is_controller, motor_facing, face_dir)) =
-            value_box_face(parsed.id, parsed.facing, hit.face)
+        if let Some((is_controller, vb_target, face_dir)) =
+            value_box_face(parsed.id, parsed.facing, parsed.axis, hit.face)
         {
-            if value_settings::hit_value_box(bpos, motor_facing, face_dir, hit.point) {
+            if value_settings::hit_value_box(bpos, vb_target, face_dir, hit.point) {
                 value_settings::draw_hover_prompt(event.draw, is_controller);
                 if let Ok(mut st) = state().lock() {
                     st.goggles_hud.hover_frames = 0;
@@ -1274,11 +1326,96 @@ impl Hooks for CreateMod {
             return;
         }
 
-        // 3. Kinetic Blocks Goggles Tooltip (`Generator Stats:` / `Kinetic Stats:` / `Kinetic Network Stats:`)
+        // 2b. Fluid Containers Goggles Tooltip: Item Drain (1,500mB), Fluid Tank (8,000mB/block), Spout (1,000mB)!
+        if matches!(
+            parsed.id,
+            "create:item_drain" | "create:fluid_tank" | "create:creative_fluid_tank" | "create:spout"
+        ) {
+            if let Ok(mut st) = state().lock() {
+                let wear = st.wearing_goggles;
+                let container = match parsed.id {
+                    "create:item_drain" => st
+                        .storage
+                        .drains
+                        .get(&bpos)
+                        .cloned()
+                        .unwrap_or_else(|| FluidContainerState::new(1500)),
+                    "create:spout" => st
+                        .storage
+                        .spouts
+                        .get(&bpos)
+                        .map(|s| s.tank.clone())
+                        .unwrap_or_else(|| FluidContainerState::new(1000)),
+                    "create:creative_fluid_tank" => {
+                        let mut c = st
+                            .storage
+                            .fluid_tanks
+                            .get(&bpos)
+                            .cloned()
+                            .unwrap_or_else(|| FluidContainerState::new(8000));
+                        c.creative = true;
+                        c
+                    }
+                    _ => {
+                        // Aggregate contiguous vertical/2x2/3x3 fluid tank stack capacity & contents!
+                        let mut total_cap = 0u32;
+                        let mut total_amt = 0u32;
+                        let mut fluid_id: Option<String> = None;
+                        if let Some(lvl) = host.client_session().client_level() {
+                            let mut seen = HashSet::new();
+                            let mut stack = vec![bpos];
+                            while let Some(p) = stack.pop() {
+                                if !seen.insert(p) || seen.len() > 288 {
+                                    continue;
+                                }
+                                let is_tank = lvl
+                                    .block_state(host, p)
+                                    .and_then(|b| host.block_state_string(b))
+                                    .is_some_and(|s| s.starts_with("create:fluid_tank"));
+                                if !is_tank {
+                                    continue;
+                                }
+                                total_cap += 8000;
+                                if let Some(t) = st.storage.fluid_tanks.get(&p) {
+                                    if let Some((fid, amt)) = &t.fluid {
+                                        if *amt > 0 {
+                                            fluid_id.get_or_insert_with(|| fid.clone());
+                                            total_amt = total_amt.saturating_add(*amt);
+                                        }
+                                    }
+                                }
+                                for d in Dir::ALL {
+                                    let v = d.vector();
+                                    let np = [p[0] + v[0], p[1] + v[1], p[2] + v[2]];
+                                    if !seen.contains(&np) {
+                                        stack.push(np);
+                                    }
+                                }
+                            }
+                        }
+                        let mut c = FluidContainerState::new(total_cap.max(8000));
+                        if let Some(fid) = fluid_id {
+                            c.fluid = Some((fid, total_amt));
+                        }
+                        c
+                    }
+                };
+                goggles_hud::draw_fluid_container_goggles_overlay(
+                    &mut st.goggles_hud,
+                    event.draw,
+                    goggles_key,
+                    &container,
+                    wear,
+                );
+            }
+            return;
+        }
+
+        // 3. Kinetic Blocks Goggles Tooltip (specialized for Deployer, Millstone, Stressometer, Speedometer, Piston!)
         if is_kinetic_block(parsed.id) {
             if let Ok(mut st) = state().lock() {
                 if !st.kinetics.nodes.contains_key(&bpos) {
-                    st.kinetics.set_block_ext(
+                    st.kinetics.set_block_full(
                         bpos,
                         parsed.id,
                         parsed.axis,
@@ -1287,18 +1424,103 @@ impl Hooks for CreateMod {
                         parsed.top_shaft,
                         parsed.bottom_shaft,
                         parsed.extension,
+                        parsed.axis_along_first,
                     );
                     st.kinetics.recompute();
                 }
                 if let Some(rec) = st.kinetics.nodes.get(&bpos).cloned() {
                     let wear = st.wearing_goggles;
-                    goggles_hud::draw_goggles_overlay(
-                        &mut st.goggles_hud,
-                        event.draw,
-                        goggles_key,
-                        &rec,
-                        wear,
-                    );
+                    match parsed.id {
+                        "create:stressometer" | "create:speedometer" => {
+                            goggles_hud::draw_gauge_goggles_overlay(
+                                &mut st.goggles_hud,
+                                event.draw,
+                                goggles_key,
+                                &rec,
+                            );
+                        }
+                        "create:deployer" => {
+                            let dep = st.storage.deployers.get(&bpos).cloned().unwrap_or_default();
+                            goggles_hud::draw_deployer_goggles_overlay(
+                                &mut st.goggles_hud,
+                                event.draw,
+                                goggles_key,
+                                &dep,
+                                &rec,
+                                wear,
+                            );
+                        }
+                        "create:millstone" => {
+                            let mill = st.storage.millstones.get(&bpos).cloned().unwrap_or_default();
+                            goggles_hud::draw_millstone_goggles_overlay(
+                                &mut st.goggles_hud,
+                                event.draw,
+                                goggles_key,
+                                &mill,
+                                &rec,
+                                wear,
+                            );
+                        }
+                        "create:mechanical_piston" | "create:sticky_mechanical_piston" => {
+                            let mut poles = 0usize;
+                            if let Some(lvl) = host.client_session().client_level() {
+                                let bv = rec.facing.opposite().vector();
+                                let fv = rec.facing.vector();
+                                for step in 1..=64i32 {
+                                    let p = [
+                                        bpos[0] + bv[0] * step,
+                                        bpos[1] + bv[1] * step,
+                                        bpos[2] + bv[2] * step,
+                                    ];
+                                    let is_pole = lvl
+                                        .block_state(host, p)
+                                        .and_then(|b| host.block_state_string(b))
+                                        .is_some_and(|s| s.starts_with("create:piston_extension_pole"));
+                                    if is_pole {
+                                        poles += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                for step in 1..=64i32 {
+                                    let p = [
+                                        bpos[0] + fv[0] * step,
+                                        bpos[1] + fv[1] * step,
+                                        bpos[2] + fv[2] * step,
+                                    ];
+                                    let is_pole = lvl
+                                        .block_state(host, p)
+                                        .and_then(|b| host.block_state_string(b))
+                                        .is_some_and(|s| {
+                                            s.starts_with("create:piston_extension_pole")
+                                                || s.starts_with("create:mechanical_piston_head")
+                                        });
+                                    if is_pole {
+                                        poles += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            goggles_hud::draw_piston_goggles_overlay(
+                                &mut st.goggles_hud,
+                                event.draw,
+                                goggles_key,
+                                poles,
+                                &rec,
+                                wear,
+                            );
+                        }
+                        _ => {
+                            goggles_hud::draw_goggles_overlay(
+                                &mut st.goggles_hud,
+                                event.draw,
+                                goggles_key,
+                                &rec,
+                                wear,
+                            );
+                        }
+                    }
                 }
             }
         } else if let Ok(mut st) = state().lock() {
@@ -1335,8 +1557,10 @@ impl Hooks for CreateMod {
         let bottom_shaft = event.new.property(&meta, "bottom_shaft").ok().flatten();
         let extension = event.new.property(&meta, "extension").ok().flatten();
         let blaze = event.new.property(&meta, "blaze").ok().flatten();
+        let axis_along_first = event.new.property(&meta, "axis_along_first").ok().flatten();
+        let old_id = meta.name(event.old.block()).ok();
         if let Ok(mut st) = state().lock() {
-            st.kinetics.set_block_ext(
+            st.kinetics.set_block_full(
                 pos,
                 id,
                 axis,
@@ -1345,9 +1569,51 @@ impl Hooks for CreateMod {
                 top_shaft,
                 bottom_shaft,
                 extension,
+                axis_along_first,
             );
+            if id == "create:fluid_tank" || old_id == Some("create:fluid_tank") {
+                st.pending_tank_sync.insert(pos);
+                st.pending_tank_sync.insert([pos[0], pos[1] - 1, pos[2]]);
+                st.pending_tank_sync.insert([pos[0], pos[1] + 1, pos[2]]);
+            }
             if id != "create:depot" {
                 st.storage.depots.remove(&pos);
+            }
+            if id == "create:millstone" {
+                st.known_millstones.insert(pos);
+            } else {
+                st.known_millstones.remove(&pos);
+                st.storage.millstones.remove(&pos);
+            }
+            if id != "create:mechanical_drill" {
+                st.drills.remove(&pos);
+            }
+            if id != "create:item_drain" {
+                st.storage.drains.remove(&pos);
+            }
+            if id == "create:fluid_tank" {
+                st.storage
+                    .fluid_tanks
+                    .entry(pos)
+                    .or_insert_with(|| FluidContainerState::new(8000));
+            } else if id == "create:creative_fluid_tank" {
+                st.storage.fluid_tanks.entry(pos).or_insert_with(|| {
+                    let mut c = FluidContainerState::new(8000);
+                    c.creative = true;
+                    c
+                });
+            } else {
+                st.storage.fluid_tanks.remove(&pos);
+            }
+            if id == "create:spout" {
+                st.storage.spouts.entry(pos).or_default();
+            } else {
+                st.storage.spouts.remove(&pos);
+            }
+            if id == "create:deployer" {
+                st.storage.deployers.entry(pos).or_default();
+            } else {
+                st.storage.deployers.remove(&pos);
             }
             if id == "create:basin" {
                 st.known_basins.insert(pos);
@@ -1402,7 +1668,16 @@ impl Hooks for CreateMod {
                 .stack
                 .and_then(|s| resolve_item_id(client, s.item()));
 
-            if !sneaking && parsed.id == "create:basin" {
+            if !sneaking
+                && matches!(
+                    parsed.id,
+                    "create:basin"
+                        | "create:item_drain"
+                        | "create:fluid_tank"
+                        | "create:creative_fluid_tank"
+                        | "create:spout"
+                )
+            {
                 match held_id.as_deref() {
                     Some("minecraft:water_bucket" | "minecraft:lava_bucket" | "minecraft:bucket") => {
                         if let Ok(mut st) = state().lock() {
@@ -1412,19 +1687,20 @@ impl Hooks for CreateMod {
                         return Flow::Cancel;
                     }
                     Some(item_id)
-                        if !matches!(
-                            item_id,
-                            "create:wrench"
-                                | "create:basin"
-                                | "create:mechanical_mixer"
-                                | "create:mechanical_press"
-                                | "create:blaze_burner"
-                        ) =>
+                        if parsed.id == "create:basin"
+                            && !matches!(
+                                item_id,
+                                "create:wrench"
+                                    | "create:basin"
+                                    | "create:mechanical_mixer"
+                                    | "create:mechanical_press"
+                                    | "create:blaze_burner"
+                            ) =>
                     {
                         *event.cancellation_result = InteractionResult::Success;
                         return Flow::Cancel;
                     }
-                    None => {
+                    None if parsed.id == "create:basin" => {
                         let has_items = state()
                             .lock()
                             .ok()
@@ -1436,6 +1712,31 @@ impl Hooks for CreateMod {
                         }
                     }
                     _ => {}
+                }
+            }
+            if !sneaking && parsed.id == "create:deployer" {
+                if held_id.as_deref() == Some("create:wrench")
+                    || held_id.is_none()
+                    || !matches!(held_id.as_deref(), Some("create:deployer"))
+                {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
+            }
+            if !sneaking && parsed.id == "create:millstone" && held_id.is_none() {
+                let has_out = state()
+                    .lock()
+                    .ok()
+                    .and_then(|st| {
+                        st.storage
+                            .millstones
+                            .get(&event.click.pos)
+                            .map(|m| !m.outputs.is_empty())
+                    })
+                    .unwrap_or(false);
+                if has_out {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
                 }
             }
             if !sneaking && parsed.id == "create:blaze_burner" {
@@ -1562,7 +1863,23 @@ impl Hooks for CreateMod {
             }
         }
 
-        // 1. Wrench rotates any kinetic block
+        // 1. Wrench: toggles Deployer Mode (Use <-> Attack, BUG-09!) or rotates any kinetic block
+        if held_id.as_deref() == Some("create:wrench") && block_id == "create:deployer" && !sneaking {
+            if let Ok(mut st) = state().lock() {
+                let dep = st.storage.deployers.entry(pos).or_default();
+                dep.attack_mode = !dep.attack_mode;
+            }
+            let _ = level.play_sound(
+                server,
+                "minecraft:block.lever.click",
+                [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5],
+                SoundSource::Blocks,
+                0.5,
+                1.2,
+            );
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
+        }
         if held_id.as_deref() == Some("create:wrench") && is_kinetic_block(&block_id) {
             let new_str = if let Some(axis_val) = axis_owned.as_deref() {
                 let next_axis = axis_next(axis_from_str(axis_val)).name();
@@ -1729,23 +2046,36 @@ impl Hooks for CreateMod {
             return Flow::Cancel;
         }
 
-        // 4. Depot: place or take item (for Mechanical Press)
-        if block_id == "create:depot" {
+        // 4. Depot: place, swap, or take item cleanly (BUG-05: always cancel, clean pickup sound, no break specks!)
+        if block_id == "create:depot" && !sneaking {
             if let Ok(mut st) = state().lock() {
                 if let Some(item_id) = held_id.clone() {
-                    if !st.storage.depots.contains_key(&pos) {
-                        st.storage.depots.insert(
-                            pos,
-                            HeldItem {
-                                item_id: item_id.clone(),
-                                count: 1,
-                            },
-                        );
-                        drop(st);
-                        consume_held_in_survival(server, event.click.player, &item_id);
-                        *event.cancellation_result = InteractionResult::Success;
-                        return Flow::Cancel;
+                    let prev = st.storage.depots.insert(
+                        pos,
+                        HeldItem {
+                            item_id: item_id.clone(),
+                            count: 1,
+                        },
+                    );
+                    drop(st);
+                    consume_held_in_survival(server, event.click.player, &item_id);
+                    if let Some(old) = prev {
+                        if let (Some(p), Some(stack)) =
+                            (player, make_stack(server, &old.item_id, old.count))
+                        {
+                            let _ = p.give_stack(server, stack);
+                        }
                     }
+                    let _ = level.play_sound(
+                        server,
+                        "minecraft:entity.item.pickup",
+                        [pos[0] as f64 + 0.5, pos[1] as f64 + 0.9, pos[2] as f64 + 0.5],
+                        SoundSource::Blocks,
+                        0.3,
+                        1.1,
+                    );
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
                 } else if let Some(held) = st.storage.depots.remove(&pos) {
                     drop(st);
                     if let (Some(p), Some(stack)) =
@@ -1753,8 +2083,192 @@ impl Hooks for CreateMod {
                     {
                         let _ = p.give_stack(server, stack);
                     }
+                    let _ = level.play_sound(
+                        server,
+                        "minecraft:entity.item.pickup",
+                        [pos[0] as f64 + 0.5, pos[1] as f64 + 0.9, pos[2] as f64 + 0.5],
+                        SoundSource::Blocks,
+                        0.35,
+                        1.35,
+                    );
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
+                }
+            }
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
+        }
+
+        // 4b. Deployer: give or take held item (BUG-09!)
+        if block_id == "create:deployer" && !sneaking {
+            if let Ok(mut st) = state().lock() {
+                let dep = st.storage.deployers.entry(pos).or_default();
+                if let Some(item_id) = held_id.clone() {
+                    if !matches!(item_id.as_str(), "create:wrench" | "create:deployer") {
+                        let prev = dep.held_item.replace(HeldItem {
+                            item_id: item_id.clone(),
+                            count: 1,
+                        });
+                        dep.filter_item = Some(item_id.clone());
+                        drop(st);
+                        consume_held_in_survival(server, event.click.player, &item_id);
+                        if let Some(old) = prev {
+                            if let (Some(p), Some(stack)) =
+                                (player, make_stack(server, &old.item_id, old.count))
+                            {
+                                let _ = p.give_stack(server, stack);
+                            }
+                        }
+                        *event.cancellation_result = InteractionResult::Success;
+                        return Flow::Cancel;
+                    }
+                } else if let Some(old) = dep.held_item.take() {
+                    drop(st);
+                    if let (Some(p), Some(stack)) =
+                        (player, make_stack(server, &old.item_id, old.count))
+                    {
+                        let _ = p.give_stack(server, stack);
+                    }
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
+            }
+        }
+
+        // 4c. Item Drain (1,500mB, BUG-06!), Fluid Tank / Creative Fluid Tank (8,000mB, BUG-08!), Spout (1,000mB) bucket pouring
+        if matches!(
+            block_id.as_str(),
+            "create:item_drain"
+                | "create:fluid_tank"
+                | "create:creative_fluid_tank"
+                | "create:spout"
+        ) && !sneaking
+        {
+            if matches!(
+                held_id.as_deref(),
+                Some("minecraft:water_bucket" | "minecraft:lava_bucket" | "minecraft:bucket")
+            ) {
+                if let Ok(mut st) = state().lock() {
+                    st.last_basin_bucket_tick = st.tick_counter;
+                    let is_drain = block_id == "create:item_drain";
+                    let is_spout = block_id == "create:spout";
+                    let is_creative_tank = block_id == "create:creative_fluid_tank";
+                    let container = if is_drain {
+                        st.storage
+                            .drains
+                            .entry(pos)
+                            .or_insert_with(|| FluidContainerState::new(1500))
+                    } else if is_spout {
+                        &mut st.storage.spouts.entry(pos).or_default().tank
+                    } else {
+                        let c = st
+                            .storage
+                            .fluid_tanks
+                            .entry(pos)
+                            .or_insert_with(|| FluidContainerState::new(8000));
+                        if is_creative_tank {
+                            c.creative = true;
+                        }
+                        c
+                    };
+                    match held_id.as_deref() {
+                        Some("minecraft:water_bucket") => {
+                            let added = container.add_fluid("minecraft:water", 1000);
+                            drop(st);
+                            if added {
+                                let _ = level.play_sound(
+                                    server,
+                                    "minecraft:item.bucket.empty",
+                                    [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5],
+                                    SoundSource::Blocks,
+                                    1.0,
+                                    1.0,
+                                );
+                                if let Some(p) = player.as_ref() {
+                                    if !p.is_creative(server).unwrap_or(false) {
+                                        consume_held_in_survival(
+                                            server,
+                                            event.click.player,
+                                            "minecraft:water_bucket",
+                                        );
+                                        if let Some(empty) =
+                                            make_stack(server, "minecraft:bucket", 1)
+                                        {
+                                            let _ = p.give_stack(server, empty);
+                                        }
+                                    }
+                                }
+                            }
+                            *event.cancellation_result = InteractionResult::Success;
+                            return Flow::Cancel;
+                        }
+                        Some("minecraft:lava_bucket") => {
+                            let added = container.add_fluid("minecraft:lava", 1000);
+                            drop(st);
+                            if added {
+                                let _ = level.play_sound(
+                                    server,
+                                    "minecraft:item.bucket.empty_lava",
+                                    [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5],
+                                    SoundSource::Blocks,
+                                    1.0,
+                                    1.0,
+                                );
+                                if let Some(p) = player.as_ref() {
+                                    if !p.is_creative(server).unwrap_or(false) {
+                                        consume_held_in_survival(
+                                            server,
+                                            event.click.player,
+                                            "minecraft:lava_bucket",
+                                        );
+                                        if let Some(empty) =
+                                            make_stack(server, "minecraft:bucket", 1)
+                                        {
+                                            let _ = p.give_stack(server, empty);
+                                        }
+                                    }
+                                }
+                            }
+                            *event.cancellation_result = InteractionResult::Success;
+                            return Flow::Cancel;
+                        }
+                        Some("minecraft:bucket") => {
+                            let taken = container.take_fluid(1000);
+                            drop(st);
+                            if let Some(fid) = taken {
+                                let (bucket_id, snd) = match fid.as_str() {
+                                    "minecraft:lava" => (
+                                        "minecraft:lava_bucket",
+                                        "minecraft:item.bucket.fill_lava",
+                                    ),
+                                    _ => ("minecraft:water_bucket", "minecraft:item.bucket.fill"),
+                                };
+                                let _ = level.play_sound(
+                                    server,
+                                    snd,
+                                    [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5],
+                                    SoundSource::Blocks,
+                                    1.0,
+                                    1.0,
+                                );
+                                if let Some(p) = player.as_ref() {
+                                    if !p.is_creative(server).unwrap_or(false) {
+                                        consume_held_in_survival(
+                                            server,
+                                            event.click.player,
+                                            "minecraft:bucket",
+                                        );
+                                    }
+                                    if let Some(filled) = make_stack(server, bucket_id, 1) {
+                                        let _ = p.give_stack(server, filled);
+                                    }
+                                }
+                            }
+                            *event.cancellation_result = InteractionResult::Success;
+                            return Flow::Cancel;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -1967,24 +2481,66 @@ impl Hooks for CreateMod {
             }
         }
 
-        // 7. Millstone: mill held item while spinning
-        if block_id == "create:millstone" {
+        // 7. Millstone: insert millable held item OR empty-hand extract outputs (BUG-03!)
+        if block_id == "create:millstone" && !sneaking {
             if let Some(item_id) = held_id.as_deref() {
-                let rpm = state()
-                    .lock()
-                    .ok()
-                    .and_then(|st| st.kinetics.nodes.get(&pos).map(|n| n.rpm.abs()))
-                    .unwrap_or(0.0);
-                if rpm > 0.1 {
-                    if let Some((out_id, out_count)) = recipes::milling_result(item_id) {
-                        if let (Some(p), Some(stack)) =
-                            (player, make_stack(server, out_id, out_count))
-                        {
-                            let _ = p.give_stack(server, stack);
+                if recipes::milling_result(item_id).is_some() {
+                    let inserted = if let Ok(mut st) = state().lock() {
+                        st.known_millstones.insert(pos);
+                        let mill = st.storage.millstones.entry(pos).or_default();
+                        match &mut mill.input {
+                            Some(h) if h.item_id == item_id && h.count < 64 => {
+                                h.count += 1;
+                                true
+                            }
+                            None => {
+                                mill.input = Some(HeldItem {
+                                    item_id: item_id.to_owned(),
+                                    count: 1,
+                                });
+                                mill.timer = 100;
+                                true
+                            }
+                            _ => false,
                         }
+                    } else {
+                        false
+                    };
+                    if inserted {
+                        consume_held_in_survival(server, event.click.player, item_id);
                         *event.cancellation_result = InteractionResult::Success;
                         return Flow::Cancel;
                     }
+                }
+            } else {
+                let extracted: Vec<HeldItem> = state()
+                    .lock()
+                    .ok()
+                    .and_then(|mut st| {
+                        st.storage
+                            .millstones
+                            .get_mut(&pos)
+                            .map(|m| std::mem::take(&mut m.outputs))
+                    })
+                    .unwrap_or_default();
+                if !extracted.is_empty() {
+                    if let Some(p) = player.as_ref() {
+                        for h in extracted {
+                            if let Some(stack) = make_stack(server, &h.item_id, h.count) {
+                                let _ = p.give_stack(server, stack);
+                            }
+                        }
+                    }
+                    let _ = level.play_sound(
+                        server,
+                        "minecraft:entity.item.pickup",
+                        [pos[0] as f64 + 0.5, pos[1] as f64 + 0.8, pos[2] as f64 + 0.5],
+                        SoundSource::Blocks,
+                        0.35,
+                        1.3,
+                    );
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
                 }
             }
         }
@@ -1992,8 +2548,8 @@ impl Hooks for CreateMod {
         Flow::Continue
     }
 
-    /// Suppress vanilla `BucketItem.use()` when pouring into or filling from a `create:basin`
-    /// so zero vanilla water/lava ever spills outside the Basin!
+    /// Suppress vanilla `BucketItem.use()` when pouring into or filling from a Basin, Item Drain,
+    /// or Fluid Tank so zero vanilla water/lava EVER spills outside!
     fn right_click_item(
         &self,
         host: HostSide,
@@ -2001,16 +2557,21 @@ impl Hooks for CreateMod {
     ) -> Flow {
         let held_id = match host {
             HostSide::Client(client) => {
-                // Also check if crosshair is directly on a create:basin!
-                let looking_at_basin = matches!(
+                let looking_at_fluid_block = matches!(
                     client.crosshair_target(),
                     Some(CrosshairTarget::Block { state: bs, .. })
                         if client
                             .block_state_string(bs)
-                            .is_some_and(|s| s.starts_with("create:basin"))
+                            .is_some_and(|s| {
+                                s.starts_with("create:basin")
+                                    || s.starts_with("create:item_drain")
+                                    || s.starts_with("create:fluid_tank")
+                                    || s.starts_with("create:creative_fluid_tank")
+                                    || s.starts_with("create:spout")
+                            })
                 );
                 let id = resolve_item_id(client, event.click.stack.item());
-                if looking_at_basin
+                if looking_at_fluid_block
                     && matches!(
                         id.as_deref(),
                         Some("minecraft:water_bucket" | "minecraft:lava_bucket" | "minecraft:bucket")
@@ -2047,6 +2608,8 @@ impl Hooks for CreateMod {
 
         let mut breaks: Vec<[i32; 3]> = Vec::new();
         let mut burner_state_updates: Vec<([i32; 3], Heat)> = Vec::new();
+        let mut block_state_writes: Vec<([i32; 3], String)> = Vec::new();
+        let mut tank_sync_positions: Vec<[i32; 3]> = Vec::new();
         let mut spawns: Vec<([f64; 3], &'static str, u32, [f64; 3])> = Vec::new();
         let mut sounds: Vec<(&'static str, [f64; 3], f32, f32)> = Vec::new();
         let mut discards: Vec<mod_api::EntityRef> = Vec::new();
@@ -2092,7 +2655,7 @@ impl Hooks for CreateMod {
                                     if s.starts_with("create:") {
                                         let p = parse_state_str(&s);
                                         if is_kinetic_block(p.id) {
-                                            st.kinetics.set_block_ext(
+                                            st.kinetics.set_block_full(
                                                 pos,
                                                 p.id,
                                                 p.axis,
@@ -2101,10 +2664,34 @@ impl Hooks for CreateMod {
                                                 p.top_shaft,
                                                 p.bottom_shaft,
                                                 p.extension,
+                                                p.axis_along_first,
                                             );
                                         }
                                         if p.id == "create:basin" {
                                             st.known_basins.insert(pos);
+                                        } else if p.id == "create:millstone" {
+                                            st.known_millstones.insert(pos);
+                                        } else if p.id == "create:fluid_tank" {
+                                            st.storage
+                                                .fluid_tanks
+                                                .entry(pos)
+                                                .or_insert_with(|| FluidContainerState::new(8000));
+                                            st.pending_tank_sync.insert(pos);
+                                        } else if p.id == "create:creative_fluid_tank" {
+                                            st.storage.fluid_tanks.entry(pos).or_insert_with(|| {
+                                                let mut c = FluidContainerState::new(8000);
+                                                c.creative = true;
+                                                c
+                                            });
+                                        } else if p.id == "create:spout" {
+                                            st.storage.spouts.entry(pos).or_default();
+                                        } else if p.id == "create:item_drain" {
+                                            st.storage
+                                                .drains
+                                                .entry(pos)
+                                                .or_insert_with(|| FluidContainerState::new(1500));
+                                        } else if p.id == "create:deployer" {
+                                            st.storage.deployers.entry(pos).or_default();
                                         } else if p.id == "create:blaze_burner" {
                                             let above = overworld
                                                 .block_state(host, [pos[0], pos[1] + 1, pos[2]])
@@ -2498,9 +3085,983 @@ impl Hooks for CreateMod {
                     }
                 }
             }
+
+            // 8. Mechanical Drills: Exact `BlockBreakingKineticBlockEntity` block mining (BUG-02!)
+            let active_drills: Vec<([i32; 3], Dir, f32)> = st
+                .kinetics
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.block_id == "create:mechanical_drill" && n.rpm.abs() > 0.1)
+                .map(|(&p, n)| (p, n.facing, n.rpm.abs()))
+                .collect();
+            for (dpos, facing, rpm) in active_drills {
+                let fv = facing.vector();
+                let target = [dpos[0] + fv[0], dpos[1] + fv[1], dpos[2] + fv[2]];
+                let target_str = overworld
+                    .block_state(host, target)
+                    .and_then(|bs| host.block_state_string(bs));
+                let breakable = target_str.as_deref().is_some_and(|s| {
+                    !s.starts_with("minecraft:air")
+                        && !s.starts_with("minecraft:cave_air")
+                        && !s.starts_with("minecraft:void_air")
+                        && !s.starts_with("minecraft:water")
+                        && !s.starts_with("minecraft:lava")
+                        && !s.starts_with("minecraft:bedrock")
+                        && !s.starts_with("minecraft:barrier")
+                });
+                if !breakable {
+                    st.drills.remove(&dpos);
+                    continue;
+                }
+                let entry = st.drills.entry(dpos).or_insert((0, 0));
+                if entry.1 > 0 {
+                    entry.1 -= 1;
+                    continue;
+                }
+                let break_speed = (rpm / 100.0).max(0.05);
+                let hardness = 1.5f32;
+                let step_inc = ((break_speed / hardness) as i32).clamp(1, 10 - entry.0);
+                entry.0 += step_inc;
+                sounds.push((
+                    "minecraft:block.stone.hit",
+                    [target[0] as f64 + 0.5, target[1] as f64 + 0.5, target[2] as f64 + 0.5],
+                    0.25,
+                    1.0,
+                ));
+                if entry.0 >= 10 {
+                    breaks.push(target);
+                    st.drills.remove(&dpos);
+                } else {
+                    entry.1 = ((hardness / break_speed) as i32).max(1);
+                }
+            }
+
+            // 9. Millstones: Absorb dropped items on top & mill at exact `clamp(|rpm/16|, 1, 512)` (BUG-03!)
+            for (idx, (ent, stack, epos)) in world_items.iter().enumerate() {
+                if absorbed_indices.contains(&idx) {
+                    continue;
+                }
+                let mx = epos[0].floor() as i32;
+                let my = (epos[1] - 0.12).floor() as i32;
+                let mz = epos[2].floor() as i32;
+                for mpos in [[mx, my, mz], [mx, epos[1].floor() as i32, mz]] {
+                    let is_mill = st.known_millstones.contains(&mpos)
+                        || st
+                            .kinetics
+                            .nodes
+                            .get(&mpos)
+                            .is_some_and(|n| n.block_id == "create:millstone");
+                    if !is_mill {
+                        continue;
+                    }
+                    let fy = epos[1] - mpos[1] as f64;
+                    if !(0.45..=1.55).contains(&fy) {
+                        continue;
+                    }
+                    if let Some(item_id) = resolve_item_with_state(host, &mut st, stack.item()) {
+                        if recipes::milling_result(&item_id).is_some() {
+                            st.known_millstones.insert(mpos);
+                            let mill = st.storage.millstones.entry(mpos).or_default();
+                            let ok = match &mut mill.input {
+                                Some(h) if h.item_id == item_id && h.count < 64 => {
+                                    h.count = h.count.saturating_add(stack.count()).min(64);
+                                    true
+                                }
+                                None => {
+                                    mill.input = Some(HeldItem {
+                                        item_id: item_id.clone(),
+                                        count: stack.count(),
+                                    });
+                                    mill.timer = 100;
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if ok {
+                                discards.push(*ent);
+                                absorbed_indices.insert(idx);
+                                sounds.push((
+                                    "minecraft:entity.item.pickup",
+                                    [mpos[0] as f64 + 0.5, mpos[1] as f64 + 1.0, mpos[2] as f64 + 0.5],
+                                    0.25,
+                                    1.3,
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let active_mills: Vec<([i32; 3], f32)> = st
+                .kinetics
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.block_id == "create:millstone" && n.rpm.abs() > 0.1)
+                .map(|(&p, n)| (p, n.rpm.abs()))
+                .collect();
+            for (mpos, rpm) in active_mills {
+                let speed = ((rpm / 16.0).floor() as i32).clamp(1, 512);
+                let cur_tick = st.tick_counter;
+                let mut completed_in: Option<String> = None;
+                let mut particle_in: Option<String> = None;
+                if let Some(mill) = st.storage.millstones.get_mut(&mpos) {
+                    if let Some(inp) = mill.input.as_mut() {
+                        if inp.count > 0 {
+                            if mill.timer <= 0 {
+                                mill.timer = 100;
+                            }
+                            mill.timer -= speed;
+                            if cur_tick % 3 == 0 {
+                                particle_in = Some(inp.item_id.clone());
+                            }
+                            if mill.timer <= 0 {
+                                completed_in = Some(inp.item_id.clone());
+                                inp.count -= 1;
+                                if inp.count == 0 {
+                                    mill.input = None;
+                                } else {
+                                    mill.timer = 100;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(pid) = particle_in {
+                    st.pending_item_particles.push((
+                        [mpos[0] as f64 + 0.5, mpos[1] as f64 + 0.72, mpos[2] as f64 + 0.5],
+                        pid,
+                        3,
+                        false,
+                    ));
+                }
+                if let Some(in_id) = completed_in {
+                    if let Some((out_id, out_count)) = recipes::milling_result(&in_id) {
+                        if let Some(mill) = st.storage.millstones.get_mut(&mpos) {
+                            mill.add_output(out_id, out_count);
+                            if in_id == "minecraft:wheat" && cur_tick % 4 == 0 {
+                                mill.add_output("minecraft:wheat_seeds", 1);
+                            }
+                        }
+                        sounds.push((
+                            "minecraft:block.grindstone.use",
+                            [mpos[0] as f64 + 0.5, mpos[1] as f64 + 0.6, mpos[2] as f64 + 0.5],
+                            0.22,
+                            1.15,
+                        ));
+                    }
+                }
+            }
+
+            // 10. Deployers: Exact `WAITING (500) -> EXPANDING (1000) -> RETRACTING (1000)` animation (BUG-09!)
+            let active_deployers: Vec<([i32; 3], f32)> = st
+                .kinetics
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.block_id == "create:deployer" && n.rpm.abs() > 0.1)
+                .map(|(&p, n)| (p, n.rpm.abs()))
+                .collect();
+            for (dpos, rpm) in active_deployers {
+                let step = ((rpm * 2.0) as i32).clamp(8, 512);
+                let dep = st.storage.deployers.entry(dpos).or_default();
+                dep.timer -= step;
+                if dep.timer <= 0 {
+                    match dep.phase {
+                        0 => {
+                            dep.phase = 1;
+                            dep.timer = 1000;
+                        }
+                        1 => {
+                            dep.phase = 2;
+                            dep.timer = 1000;
+                            sounds.push((
+                                "minecraft:block.piston.extend",
+                                [dpos[0] as f64 + 0.5, dpos[1] as f64 + 0.5, dpos[2] as f64 + 0.5],
+                                0.12,
+                                1.6,
+                            ));
+                        }
+                        _ => {
+                            dep.phase = 0;
+                            dep.timer = 500;
+                        }
+                    }
+                }
+                dep.extension = match dep.phase {
+                    1 => ((1000 - dep.timer).clamp(0, 1000) as f32 / 1000.0) * 0.85,
+                    2 => (dep.timer.clamp(0, 1000) as f32 / 1000.0) * 0.85,
+                    _ => 0.0,
+                };
+            }
+
+            // 11. Encased Fans: Directional Air/Water/Lava/Fire/Soul particles + Bulk Processing (BUG-10!)
+            let active_fans: Vec<([i32; 3], Dir, f32)> = st
+                .kinetics
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.block_id == "create:encased_fan" && n.rpm.abs() > 0.1)
+                .map(|(&p, n)| (p, n.facing, n.rpm))
+                .collect();
+            for (fpos, facing, rpm) in active_fans {
+                let range = ((rpm.abs() / 16.0).ceil() as i32 + 3).clamp(4, 16);
+                let fv = facing.vector();
+                let mut catalyst: Option<&'static str> = None;
+                let mut max_reach = 0i32;
+                for dist in 1..=range {
+                    let cp = [fpos[0] + fv[0] * dist, fpos[1] + fv[1] * dist, fpos[2] + fv[2] * dist];
+                    let Some(bs_str) = overworld
+                        .block_state(host, cp)
+                        .and_then(|b| host.block_state_string(b))
+                    else {
+                        break;
+                    };
+                    if bs_str.starts_with("minecraft:water") {
+                        catalyst = Some("water");
+                    } else if bs_str.starts_with("minecraft:lava") {
+                        catalyst = Some("lava");
+                    } else if bs_str.starts_with("minecraft:soul_fire")
+                        || bs_str.starts_with("minecraft:soul_campfire")
+                    {
+                        catalyst = Some("soul_fire");
+                    } else if bs_str.starts_with("minecraft:fire")
+                        || bs_str.starts_with("minecraft:campfire")
+                    {
+                        catalyst = Some("fire");
+                    } else if !is_replaceable_state(&bs_str)
+                        && !bs_str.starts_with("create:depot")
+                        && !bs_str.starts_with("create:belt")
+                    {
+                        break;
+                    }
+                    max_reach = dist;
+                }
+                if max_reach > 0 && st.tick_counter % 2 == 0 {
+                    let pkind: u8 = match catalyst {
+                        Some("water") => 1,
+                        Some("lava") => 2,
+                        Some("fire") => 3,
+                        Some("soul_fire") => 4,
+                        _ => 0,
+                    };
+                    let phase = (st.tick_counter as f64 * 1.7 + fpos[0] as f64) % 1.0;
+                    let start_d = 0.75 + phase * (max_reach as f64 - 0.5).max(0.5);
+                    let px = fpos[0] as f64 + 0.5 + fv[0] as f64 * start_d;
+                    let py = fpos[1] as f64 + 0.5 + fv[1] as f64 * start_d;
+                    let pz = fpos[2] as f64 + 0.5 + fv[2] as f64 * start_d;
+                    let v = 0.16;
+                    st.pending_env_particles.push((
+                        [px, py, pz],
+                        [fv[0] as f64 * v, fv[1] as f64 * v, fv[2] as f64 * v],
+                        pkind,
+                    ));
+                    if pkind != 0 {
+                        st.pending_env_particles.push((
+                            [px, py + 0.1, pz],
+                            [fv[0] as f64 * 0.12, fv[1] as f64 * 0.12, fv[2] as f64 * 0.12],
+                            0,
+                        ));
+                    }
+                }
+                if let Some(cat) = catalyst {
+                    // Bulk process items on Depots AND ground ItemEntities in the airstream!
+                    for dist in 1..=max_reach {
+                        let cp = [fpos[0] + fv[0] * dist, fpos[1] + fv[1] * dist, fpos[2] + fv[2] * dist];
+                        let depot_out = st
+                            .storage
+                            .depots
+                            .get(&cp)
+                            .and_then(|h| recipes::fan_processing_result(&h.item_id, cat))
+                            .map(|(oid, oc)| (oid, oc));
+                        if let Some((oid, oc)) = depot_out {
+                            let t = st.fan_item_timers.entry(cp).or_insert(0);
+                            *t += 1;
+                            if *t >= 40 {
+                                *t = 0;
+                                if let Some(h) = st.storage.depots.get_mut(&cp) {
+                                    h.item_id = oid.to_owned();
+                                    h.count = h.count.saturating_mul(oc).min(64);
+                                }
+                            }
+                        }
+                    }
+                    for (idx, (ent, stack, epos)) in world_items.iter().enumerate() {
+                        if absorbed_indices.contains(&idx) {
+                            continue;
+                        }
+                        let ipos = [
+                            epos[0].floor() as i32,
+                            epos[1].floor() as i32,
+                            epos[2].floor() as i32,
+                        ];
+                        let dx = ipos[0] - fpos[0];
+                        let dy = ipos[1] - fpos[1];
+                        let dz = ipos[2] - fpos[2];
+                        let along = dx * fv[0] + dy * fv[1] + dz * fv[2];
+                        let off_axis = (dx - fv[0] * along).abs()
+                            + (dy - fv[1] * along).abs()
+                            + (dz - fv[2] * along).abs();
+                        if along >= 1 && along <= max_reach && off_axis == 0 {
+                            if let Some(in_id) = resolve_item_with_state(host, &mut st, stack.item()) {
+                                if let Some((oid, oc)) = recipes::fan_processing_result(&in_id, cat) {
+                                    let t = st.fan_item_timers.entry(ipos).or_insert(0);
+                                    *t += 1;
+                                    if *t >= 40 {
+                                        *t = 0;
+                                        discards.push(*ent);
+                                        absorbed_indices.insert(idx);
+                                        spawns.push((
+                                            *epos,
+                                            oid,
+                                            stack.count().saturating_mul(oc).min(64),
+                                            [0.0, 0.08, 0.0],
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 12. Spouts: Auto-pull fluid from Tank/Drain above & pour onto Depot 2 blocks below (BUG-11!)
+            let spout_positions: Vec<[i32; 3]> = st.storage.spouts.keys().copied().collect();
+            for spos in spout_positions {
+                // Pull fluid from Tank/Creative Tank/Drain directly above (y+1) or through a pipe (y+2)
+                for dy in [1i32, 2i32] {
+                    let src_pos = [spos[0], spos[1] + dy, spos[2]];
+                    let avail = st
+                        .storage
+                        .fluid_tanks
+                        .get(&src_pos)
+                        .or_else(|| st.storage.drains.get(&src_pos))
+                        .and_then(|c| c.fluid.as_ref().map(|(f, a)| (f.clone(), *a, c.creative)));
+                    if let Some((fid, amt, creative)) = avail {
+                        if amt > 0 || creative {
+                            let need = st
+                                .storage
+                                .spouts
+                                .get(&spos)
+                                .map_or(0, |sp| sp.tank.capacity.saturating_sub(sp.tank.amount()));
+                            let xfer = need.min(if creative { 250 } else { amt.min(250) });
+                            if xfer > 0 {
+                                let ok = st
+                                    .storage
+                                    .spouts
+                                    .get_mut(&spos)
+                                    .is_some_and(|sp| sp.tank.add_fluid(&fid, xfer));
+                                if ok && !creative {
+                                    if let Some(t) = st.storage.fluid_tanks.get_mut(&src_pos) {
+                                        let _ = t.take_fluid(xfer);
+                                    } else if let Some(d) = st.storage.drains.get_mut(&src_pos) {
+                                        let _ = d.take_fluid(xfer);
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                let depot_pos = [spos[0], spos[1] - 2, spos[2]];
+                let recipe_opt = st.storage.depots.get(&depot_pos).and_then(|held| {
+                    let sp = st.storage.spouts.get(&spos)?;
+                    let (fid, amt) = sp.tank.fluid.as_ref()?;
+                    let (out_id, cost) = recipes::spouting_result(&held.item_id, fid)?;
+                    (*amt >= cost).then_some((out_id, cost, fid.clone()))
+                });
+                if let Some((out_id, cost, fid)) = recipe_opt {
+                    let mut fire_now = false;
+                    let mut drip_now = false;
+                    if let Some(sp) = st.storage.spouts.get_mut(&spos) {
+                        if sp.processing_ticks < 0 {
+                            sp.processing_ticks = 20;
+                            sounds.push((
+                                "minecraft:item.bucket.empty",
+                                [spos[0] as f64 + 0.5, spos[1] as f64 - 0.5, spos[2] as f64 + 0.5],
+                                0.55,
+                                1.1,
+                            ));
+                        } else {
+                            sp.processing_ticks -= 1;
+                            if sp.processing_ticks >= 8 {
+                                drip_now = true;
+                            }
+                            if sp.processing_ticks == 5 {
+                                fire_now = true;
+                                let _ = sp.tank.take_fluid(cost);
+                            }
+                        }
+                    }
+                    if drip_now {
+                        let pk = if fid == "minecraft:lava" { 2 } else { 1 };
+                        st.pending_env_particles.push((
+                            [spos[0] as f64 + 0.5, spos[1] as f64 - 0.25, spos[2] as f64 + 0.5],
+                            [0.0, -0.14, 0.0],
+                            pk,
+                        ));
+                    }
+                    if fire_now {
+                        if let Some(h) = st.storage.depots.get_mut(&depot_pos) {
+                            h.item_id = out_id.to_owned();
+                            h.count = 1;
+                        }
+                        let pk = if fid == "minecraft:lava" { 2 } else { 1 };
+                        for i in 0..10 {
+                            let a = i as f64 * 0.628;
+                            st.pending_env_particles.push((
+                                [spos[0] as f64 + 0.5, spos[1] as f64 - 1.15, spos[2] as f64 + 0.5],
+                                [a.cos() * 0.08, 0.12, a.sin() * 0.08],
+                                pk,
+                            ));
+                        }
+                    }
+                } else if let Some(sp) = st.storage.spouts.get_mut(&spos) {
+                    if sp.processing_ticks >= 0 {
+                        sp.processing_ticks -= 1;
+                    }
+                }
+            }
+
+            // 13. Crushing Wheels: Exact 1-block gap pair + strict inward-spin crushing rule (BUG-13!)
+            let crushers: Vec<([i32; 3], Axis, f32)> = st
+                .kinetics
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.block_id == "create:crushing_wheel" && n.rpm.abs() > 0.1)
+                .map(|(&p, n)| (p, n.axis, n.rpm))
+                .collect();
+            for &(wpos, waxis, wrpm) in &crushers {
+                // Check partner +2 blocks away along X or Z (perpendicular to wheel axis)
+                let pair_off = match waxis {
+                    Axis::Z => [2, 0, 0],
+                    Axis::X => [0, 0, 2],
+                    Axis::Y => continue,
+                };
+                let partner = [wpos[0] + pair_off[0], wpos[1], wpos[2] + pair_off[2]];
+                let Some(prec) = st.kinetics.nodes.get(&partner) else {
+                    continue;
+                };
+                if prec.block_id != "create:crushing_wheel"
+                    || prec.axis != waxis
+                    || prec.rpm.abs() < 0.1
+                {
+                    continue;
+                }
+                // Opposite signs required for inward/outward pair!
+                if wrpm.signum() == prec.rpm.signum() {
+                    continue;
+                }
+                let gap = [wpos[0] + pair_off[0] / 2, wpos[1], wpos[2] + pair_off[2] / 2];
+                // Exact inward-spin check (`CrushingWheelBlock.updateControllers`):
+                // For Axis::Z pair along +X: left wheel (`wpos`) must spin CW (`< 0` or `> 0`) inward;
+                // right wheel (`partner`) opposite!
+                let inward = match waxis {
+                    Axis::Z => wrpm > 0.0 && prec.rpm < 0.0,
+                    Axis::X => wrpm < 0.0 && prec.rpm > 0.0,
+                    Axis::Y => false,
+                };
+                for (idx, (ent, stack, epos)) in world_items.iter().enumerate() {
+                    if absorbed_indices.contains(&idx) {
+                        continue;
+                    }
+                    let gx = (epos[0] - (gap[0] as f64 + 0.5)).abs();
+                    let gy = (epos[1] - (gap[1] as f64 + 0.5)).abs();
+                    let gz = (epos[2] - (gap[2] as f64 + 0.5)).abs();
+                    if gx <= 0.65 && gz <= 0.65 && gy <= 0.85 {
+                        if !inward {
+                            // Outward spin rejects items upward!
+                            if let Some(in_id) = resolve_item_with_state(host, &mut st, stack.item()) {
+                                let _ = in_id;
+                            }
+                            continue;
+                        }
+                        if let Some(in_id) = resolve_item_with_state(host, &mut st, stack.item()) {
+                            if let Some((out_id, out_count)) = recipes::milling_result(&in_id) {
+                                discards.push(*ent);
+                                absorbed_indices.insert(idx);
+                                st.pending_item_particles.push((
+                                    [gap[0] as f64 + 0.5, gap[1] as f64 + 0.5, gap[2] as f64 + 0.5],
+                                    in_id.clone(),
+                                    10,
+                                    false,
+                                ));
+                                spawns.push((
+                                    [gap[0] as f64 + 0.5, gap[1] as f64 - 0.55, gap[2] as f64 + 0.5],
+                                    out_id,
+                                    stack.count().saturating_mul(out_count).min(64),
+                                    [0.0, -0.1, 0.0],
+                                ));
+                                sounds.push((
+                                    "minecraft:block.grindstone.use",
+                                    [gap[0] as f64 + 0.5, gap[1] as f64 + 0.5, gap[2] as f64 + 0.5],
+                                    0.35,
+                                    0.9,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 14. Drain queued Fluid Tank vertical merge updates (BUG-08!)
+            if !st.pending_tank_sync.is_empty() {
+                tank_sync_positions = st.pending_tank_sync.drain().collect();
+            }
+
+            // 15. Mechanical Piston discrete extension & retraction (BUG-07!)
+            let pistons: Vec<([i32; 3], Dir, f32, bool)> = st
+                .kinetics
+                .nodes
+                .iter()
+                .filter(|(_, n)| {
+                    matches!(
+                        n.block_id.as_str(),
+                        "create:mechanical_piston" | "create:sticky_mechanical_piston"
+                    ) && n.rpm.abs() > 0.1
+                })
+                .map(|(&p, n)| (p, n.facing, n.rpm, n.block_id == "create:sticky_mechanical_piston"))
+                .collect();
+            for (ppos, pdir, prpm, is_sticky) in pistons {
+                let cd = st.piston_cooldowns.entry(ppos).or_insert(0);
+                if *cd > 0 {
+                    *cd -= 1;
+                    continue;
+                }
+                let step_ticks = ((24.0 / (prpm.abs() / 16.0).clamp(0.5, 8.0)) as u32).clamp(4, 24);
+                let fv = pdir.vector();
+                let bv = pdir.opposite().vector();
+                let dir_str = match pdir {
+                    Dir::Up => "up",
+                    Dir::Down => "down",
+                    Dir::North => "north",
+                    Dir::South => "south",
+                    Dir::East => "east",
+                    Dir::West => "west",
+                };
+                // Count poles behind
+                let mut back_poles = 0i32;
+                for s in 1..=32i32 {
+                    let bp = [ppos[0] + bv[0] * s, ppos[1] + bv[1] * s, ppos[2] + bv[2] * s];
+                    let ok = overworld
+                        .block_state(host, bp)
+                        .and_then(|b| host.block_state_string(b))
+                        .is_some_and(|st_s| st_s.starts_with("create:piston_extension_pole"));
+                    if ok {
+                        back_poles += 1;
+                    } else {
+                        break;
+                    }
+                }
+                // Count already-extended front poles & locate piston head
+                let mut front_poles = 0i32;
+                let mut head_dist: Option<i32> = None;
+                for s in 1..=33i32 {
+                    let fp = [ppos[0] + fv[0] * s, ppos[1] + fv[1] * s, ppos[2] + fv[2] * s];
+                    let bs_s = overworld
+                        .block_state(host, fp)
+                        .and_then(|b| host.block_state_string(b));
+                    match bs_s.as_deref() {
+                        Some(st_s) if st_s.starts_with("create:piston_extension_pole") => {
+                            front_poles += 1;
+                        }
+                        Some(st_s) if st_s.starts_with("create:mechanical_piston_head") => {
+                            head_dist = Some(s);
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                if prpm > 0.1 && back_poles > 0 {
+                    // Extend forward by 1 block!
+                    let next_head_dist = head_dist.map_or(1, |d| d + 1);
+                    let push_start = next_head_dist;
+                    // Collect up to 8 pushable solid blocks ahead of head
+                    let mut push_chain: Vec<([i32; 3], String)> = Vec::new();
+                    let mut blocked = false;
+                    for k in 0..=8i32 {
+                        let d = push_start + k;
+                        let cp = [ppos[0] + fv[0] * d, ppos[1] + fv[1] * d, ppos[2] + fv[2] * d];
+                        let cs = overworld
+                            .block_state(host, cp)
+                            .and_then(|b| host.block_state_string(b))
+                            .unwrap_or_else(|| "minecraft:air".to_owned());
+                        if cs.starts_with("minecraft:air")
+                            || cs.starts_with("minecraft:cave_air")
+                            || cs.starts_with("minecraft:short_grass")
+                            || cs.starts_with("minecraft:tall_grass")
+                        {
+                            break;
+                        }
+                        if k == 8
+                            || cs.starts_with("minecraft:obsidian")
+                            || cs.starts_with("minecraft:bedrock")
+                        {
+                            blocked = true;
+                            break;
+                        }
+                        push_chain.push((cp, cs));
+                    }
+                    if !blocked {
+                        // Move pushed blocks from farthest to nearest
+                        for (cp, cs) in push_chain.into_iter().rev() {
+                            let dst = [cp[0] + fv[0], cp[1] + fv[1], cp[2] + fv[2]];
+                            block_state_writes.push((dst, cs));
+                        }
+                        // Place head at `next_head_dist`, pole behind head if extending past 1
+                        let head_pos = [
+                            ppos[0] + fv[0] * next_head_dist,
+                            ppos[1] + fv[1] * next_head_dist,
+                            ppos[2] + fv[2] * next_head_dist,
+                        ];
+                        let htype = if is_sticky { "sticky" } else { "normal" };
+                        block_state_writes.push((
+                            head_pos,
+                            format!("create:mechanical_piston_head[facing={dir_str},type={htype}]"),
+                        ));
+                        if let Some(old_hd) = head_dist {
+                            let old_hp = [
+                                ppos[0] + fv[0] * old_hd,
+                                ppos[1] + fv[1] * old_hd,
+                                ppos[2] + fv[2] * old_hd,
+                            ];
+                            block_state_writes.push((
+                                old_hp,
+                                format!("create:piston_extension_pole[facing={dir_str}]"),
+                            ));
+                        } else if let Some(cur_s) = overworld
+                            .block_state(host, ppos)
+                            .and_then(|b| host.block_state_string(b))
+                        {
+                            block_state_writes.push((
+                                ppos,
+                                replace_prop_in_state_str(&cur_s, "state", "extended"),
+                            ));
+                        }
+                        // Consume farthest back pole
+                        let far_back = [
+                            ppos[0] + bv[0] * back_poles,
+                            ppos[1] + bv[1] * back_poles,
+                            ppos[2] + bv[2] * back_poles,
+                        ];
+                        block_state_writes.push((far_back, "minecraft:air".to_owned()));
+                        sounds.push((
+                            "minecraft:block.piston.extend",
+                            [ppos[0] as f64 + 0.5, ppos[1] as f64 + 0.5, ppos[2] as f64 + 0.5],
+                            0.45,
+                            1.0,
+                        ));
+                        *cd = step_ticks;
+                    }
+                } else if prpm < -0.1 {
+                    if let Some(hd) = head_dist {
+                        // Retract by 1 block!
+                        let old_hp = [
+                            ppos[0] + fv[0] * hd,
+                            ppos[1] + fv[1] * hd,
+                            ppos[2] + fv[2] * hd,
+                        ];
+                        // If sticky, pull the block directly in front of the head!
+                        let pulled = if is_sticky {
+                            let ap = [old_hp[0] + fv[0], old_hp[1] + fv[1], old_hp[2] + fv[2]];
+                            overworld
+                                .block_state(host, ap)
+                                .and_then(|b| host.block_state_string(b))
+                                .filter(|s| {
+                                    !s.starts_with("minecraft:air")
+                                        && !s.starts_with("minecraft:cave_air")
+                                        && !s.starts_with("minecraft:bedrock")
+                                        && !s.starts_with("minecraft:obsidian")
+                                })
+                                .map(|s| (ap, s))
+                        } else {
+                            None
+                        };
+                        if hd == 1 {
+                            block_state_writes.push((old_hp, "minecraft:air".to_owned()));
+                            if let Some(cur_s) = overworld
+                                .block_state(host, ppos)
+                                .and_then(|b| host.block_state_string(b))
+                            {
+                                block_state_writes.push((
+                                    ppos,
+                                    replace_prop_in_state_str(&cur_s, "state", "retracted"),
+                                ));
+                            }
+                        } else {
+                            let new_hp = [
+                                ppos[0] + fv[0] * (hd - 1),
+                                ppos[1] + fv[1] * (hd - 1),
+                                ppos[2] + fv[2] * (hd - 1),
+                            ];
+                            let htype = if is_sticky { "sticky" } else { "normal" };
+                            block_state_writes.push((old_hp, "minecraft:air".to_owned()));
+                            block_state_writes.push((
+                                new_hp,
+                                format!("create:mechanical_piston_head[facing={dir_str},type={htype}]"),
+                            ));
+                        }
+                        if let Some((ap, s)) = pulled {
+                            block_state_writes.push((old_hp, s));
+                            block_state_writes.push((ap, "minecraft:air".to_owned()));
+                        }
+                        // Restore 1 pole at back_poles + 1
+                        let restore_back = [
+                            ppos[0] + bv[0] * (back_poles + 1),
+                            ppos[1] + bv[1] * (back_poles + 1),
+                            ppos[2] + bv[2] * (back_poles + 1),
+                        ];
+                        let back_air = overworld
+                            .block_state(host, restore_back)
+                            .and_then(|b| host.block_state_string(b))
+                            .is_some_and(|s| s.starts_with("minecraft:air"));
+                        if back_air {
+                            block_state_writes.push((
+                                restore_back,
+                                format!("create:piston_extension_pole[facing={dir_str}]"),
+                            ));
+                        }
+                        let _ = front_poles;
+                        sounds.push((
+                            "minecraft:block.piston.contract",
+                            [ppos[0] as f64 + 0.5, ppos[1] as f64 + 0.5, ppos[2] as f64 + 0.5],
+                            0.45,
+                            1.0,
+                        ));
+                        *cd = step_ticks;
+                    }
+                }
+            }
+
+            // 16. Mechanical Pump + Fluid Pipe transfer (every 4 ticks!)
+            if st.tick_counter % 4 == 0 {
+                let pumps: Vec<([i32; 3], Dir, f32)> = st
+                    .kinetics
+                    .nodes
+                    .iter()
+                    .filter(|(_, n)| n.block_id == "create:mechanical_pump" && n.rpm.abs() > 0.1)
+                    .map(|(&p, n)| (p, n.facing, n.rpm))
+                    .collect();
+                for (pump_pos, pdir, prpm) in pumps {
+                    let in_dir = if prpm >= 0.0 { pdir.opposite() } else { pdir };
+                    let out_dir = if prpm >= 0.0 { pdir } else { pdir.opposite() };
+                    let bfs_pipe_endpoint = |start_dir: Dir, want_source: bool| -> Option<([i32; 3], u8, Option<String>)> {
+                        // kind: 0=tank, 1=drain, 2=basin, 3=spout, 4=world_water, 5=world_lava
+                        let v = start_dir.vector();
+                        let first = [pump_pos[0] + v[0], pump_pos[1] + v[1], pump_pos[2] + v[2]];
+                        let mut queue = std::collections::VecDeque::new();
+                        let mut seen = HashSet::new();
+                        seen.insert(pump_pos);
+                        seen.insert(first);
+                        queue.push_back((first, 0u8));
+                        while let Some((cur, dist)) = queue.pop_front() {
+                            if dist > 16 {
+                                continue;
+                            }
+                            if st.storage.fluid_tanks.contains_key(&cur) {
+                                return Some((cur, 0, None));
+                            }
+                            if st.storage.drains.contains_key(&cur) {
+                                return Some((cur, 1, None));
+                            }
+                            if st.known_basins.contains(&cur) {
+                                return Some((cur, 2, None));
+                            }
+                            if !want_source && st.storage.spouts.contains_key(&cur) {
+                                return Some((cur, 3, None));
+                            }
+                            let cur_s = overworld
+                                .block_state(host, cur)
+                                .and_then(|b| host.block_state_string(b))
+                                .unwrap_or_default();
+                            if want_source {
+                                if cur_s.starts_with("minecraft:water") {
+                                    return Some((cur, 4, Some("minecraft:water".to_owned())));
+                                }
+                                if cur_s.starts_with("minecraft:lava") {
+                                    return Some((cur, 5, Some("minecraft:lava".to_owned())));
+                                }
+                            }
+                            if cur_s.starts_with("create:fluid_pipe")
+                                || cur_s.starts_with("create:glass_fluid_pipe")
+                                || cur_s.starts_with("create:encased_fluid_pipe")
+                                || cur_s.starts_with("create:fluid_valve")
+                            {
+                                for d in Dir::ALL {
+                                    let dv = d.vector();
+                                    let nxt = [cur[0] + dv[0], cur[1] + dv[1], cur[2] + dv[2]];
+                                    if seen.insert(nxt) {
+                                        queue.push_back((nxt, dist + 1));
+                                    }
+                                }
+                            }
+                        }
+                        None
+                    };
+                    if let (Some((src_p, src_k, src_world_f)), Some((dst_p, dst_k, _))) = (
+                        bfs_pipe_endpoint(in_dir, true),
+                        bfs_pipe_endpoint(out_dir, false),
+                    ) {
+                        if src_p != dst_p {
+                            let rate = ((prpm.abs() * 3.0).clamp(25.0, 500.0)) as u32;
+                            let pulled: Option<(String, u32, bool)> = match src_k {
+                                0 => st.storage.fluid_tanks.get(&src_p).and_then(|c| {
+                                    c.fluid.as_ref().map(|(f, a)| (f.clone(), if c.creative { rate } else { (*a).min(rate) }, c.creative))
+                                }),
+                                1 => st.storage.drains.get(&src_p).and_then(|c| {
+                                    c.fluid.as_ref().map(|(f, a)| (f.clone(), (*a).min(rate), false))
+                                }),
+                                2 => st.storage.basins.get(&src_p).and_then(|b| {
+                                    b.fluid.as_ref().map(|(f, a)| (f.clone(), (*a).min(rate), false))
+                                }),
+                                4 | 5 => src_world_f.map(|f| (f, rate, true)),
+                                _ => None,
+                            };
+                            if let Some((fid, amt, infinite)) = pulled {
+                                if amt > 0 {
+                                    let pushed = match dst_k {
+                                        0 => st.storage.fluid_tanks.get_mut(&dst_p).is_some_and(|c| c.add_fluid(&fid, amt)),
+                                        1 => st.storage.drains.get_mut(&dst_p).is_some_and(|c| c.add_fluid(&fid, amt)),
+                                        2 => st.storage.basins.entry(dst_p).or_default().add_fluid(&fid, amt),
+                                        3 => st.storage.spouts.get_mut(&dst_p).is_some_and(|sp| sp.tank.add_fluid(&fid, amt)),
+                                        _ => false,
+                                    };
+                                    if pushed && !infinite {
+                                        match src_k {
+                                            0 => {
+                                                if let Some(c) = st.storage.fluid_tanks.get_mut(&src_p) {
+                                                    let _ = c.take_fluid(amt);
+                                                }
+                                            }
+                                            1 => {
+                                                if let Some(c) = st.storage.drains.get_mut(&src_p) {
+                                                    let _ = c.take_fluid(amt);
+                                                }
+                                            }
+                                            2 => {
+                                                if let Some(b) = st.storage.basins.get_mut(&src_p) {
+                                                    let _ = b.take_fluid(amt);
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 17. Steam Engine + Boiler power generation (every 10 ticks!)
+            if st.tick_counter % 10 == 0 {
+                let engines: Vec<[i32; 3]> = st
+                    .kinetics
+                    .nodes
+                    .iter()
+                    .filter(|(_, n)| n.block_id == "create:steam_engine")
+                    .map(|(&p, _)| p)
+                    .collect();
+                for epos in engines {
+                    let mut target_rpm = 0.0f32;
+                    for d in Dir::ALL {
+                        let dv = d.vector();
+                        let tpos = [epos[0] + dv[0], epos[1] + dv[1], epos[2] + dv[2]];
+                        if !st.storage.fluid_tanks.contains_key(&tpos) {
+                            continue;
+                        }
+                        // Walk down to bottom of tank column
+                        let mut bot = tpos;
+                        let mut has_water = false;
+                        while let Some(t) = st.storage.fluid_tanks.get(&[bot[0], bot[1] - 1, bot[2]]) {
+                            if t.fluid.as_ref().is_some_and(|(f, a)| f == "minecraft:water" && *a > 0) {
+                                has_water = true;
+                            }
+                            bot[1] -= 1;
+                        }
+                        let mut cur = bot;
+                        while let Some(t) = st.storage.fluid_tanks.get(&cur) {
+                            if t.fluid.as_ref().is_some_and(|(f, a)| f == "minecraft:water" && *a > 0) {
+                                has_water = true;
+                            }
+                            cur[1] += 1;
+                        }
+                        if !has_water {
+                            continue;
+                        }
+                        let under = [bot[0], bot[1] - 1, bot[2]];
+                        if let Some(b) = st.burners.get(&under) {
+                            if b.burner.heat >= Heat::Kindled {
+                                target_rpm = 64.0;
+                                break;
+                            } else if b.burner.heat >= Heat::Smouldering {
+                                target_rpm = target_rpm.max(16.0);
+                            }
+                        } else if let Some(us) = overworld
+                            .block_state(host, under)
+                            .and_then(|b| host.block_state_string(b))
+                        {
+                            if us.starts_with("minecraft:campfire")
+                                || us.starts_with("minecraft:soul_campfire")
+                                || us.starts_with("minecraft:lava")
+                                || us.starts_with("minecraft:magma_block")
+                            {
+                                target_rpm = target_rpm.max(16.0);
+                            }
+                        }
+                    }
+                    if let Some(rec) = st.kinetics.nodes.get_mut(&epos) {
+                        if (rec.source_rpm - target_rpm).abs() > 0.01 {
+                            rec.source_rpm = target_rpm;
+                            st.kinetics.dirty = true;
+                        }
+                    }
+                }
+            }
         }
 
         // Execute world writes cleanly outside the mutex lock!
+        for tpos in tank_sync_positions {
+            if let Some(bs) = overworld.block_state(host, tpos) {
+                if let Some(s) = host.block_state_string(bs) {
+                    if s.starts_with("create:fluid_tank") {
+                        let has_above = overworld
+                            .block_state(host, [tpos[0], tpos[1] + 1, tpos[2]])
+                            .and_then(|b| host.block_state_string(b))
+                            .is_some_and(|st_s| st_s.starts_with("create:fluid_tank"));
+                        let has_below = overworld
+                            .block_state(host, [tpos[0], tpos[1] - 1, tpos[2]])
+                            .and_then(|b| host.block_state_string(b))
+                            .is_some_and(|st_s| st_s.starts_with("create:fluid_tank"));
+                        let want_top = if has_above { "false" } else { "true" };
+                        let want_bot = if has_below { "false" } else { "true" };
+                        let ns = replace_prop_in_state_str(
+                            &replace_prop_in_state_str(&s, "top", want_top),
+                            "bottom",
+                            want_bot,
+                        );
+                        if ns != s {
+                            if let Some(new_state) = host.block_state_id(&ns) {
+                                let _ = overworld.set_block(
+                                    host,
+                                    tpos,
+                                    new_state,
+                                    BlockUpdateFlags::CLIENTS,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (wpos, state_str) in block_state_writes {
+            if let Some(new_state) = host.block_state_id(&state_str) {
+                let _ = overworld.set_block(
+                    host,
+                    wpos,
+                    new_state,
+                    BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
+                );
+            }
+        }
         for bpos in breaks {
             let _ = overworld.destroy_block(host, bpos, true, None, false);
             let _ = overworld.play_sound(
