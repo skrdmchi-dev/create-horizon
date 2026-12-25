@@ -1458,12 +1458,19 @@ fn item_tooltip_lines(host: &dyn ClientHost, d: &Disp, extra: &[Text]) -> Vec<Te
             }
         }
     }
+    // Our own tooltip hook already named the mod: it goes last here, after `extra`.
+    let own = mod_name_of(host, d.key);
+    if lines.len() > 1 && lines.last().and_then(|t| host.text_string(t).ok()).is_some_and(|t| t == own) {
+        lines.pop();
+    }
     if lines.is_empty() {
         let name = stack.as_ref().map(|s| host.hover_name(s)).unwrap_or_default();
         lines.push(Text::literal(name));
     }
     lines.extend_from_slice(extra);
-    lines.push(styled(mod_name_of(host, d.key), "blue", true));
+    // Every potion is Create's one potion fluid.
+    let name = if fluid.is_some() { index::mod_name(&MOD_NAMES.lock().ok().and_then(|g| g.clone()).unwrap_or_default(), "create") } else { own };
+    lines.push(styled(name, "blue", true));
     lines
 }
 
