@@ -5,13 +5,13 @@
 param(
     [Parameter(Mandatory)][string]$Build,
     [string]$Tag = "after",
-    [ValidateSet("", "wheel", "row", "extra", "restart", "depot")][string]$Part = "",
+    [ValidateSet("", "wheel", "row", "extra", "restart", "depot", "recipes", "feed", "wall")][string]$Part = "",
     [string]$Version = "nightly-2026-12-20-c666da0"
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "crafter-verify\$Tag"
-$parts = "wheel", "row", "extra", "restart", "depot"
+$parts = "wheel", "row", "extra", "restart", "depot", "recipes", "feed", "wall"
 if (-not $Part) {
     $children = foreach ($p in $parts) {
         Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $Build -Tag $Tag -Part $p"
@@ -49,6 +49,11 @@ function Ctl {
 function Do-Ctl { Ctl @args | Out-Null }
 function Shot($name) {
     $reply = Ctl screenshot (Join-Path $out "$name.png")
+    # A covered window draws nothing: lift it over the others, without taking the focus.
+    foreach ($try in 1..6) {
+        if ($reply -notmatch "suspended") { break }
+        Set-Window -1; $reply = Ctl screenshot (Join-Path $out "$name.png"); Set-Window -2
+    }
     if ($reply -match "error") { throw "no picture of ${name}: $($reply.Trim())" }
     Note "shot $name"
 }
@@ -63,12 +68,19 @@ function Stand($x, $y, $z) {
 
 Add-Type -Namespace Win32 -Name Window -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int cx, int cy, uint flags);'
 # Games open on top of each other, and a fully covered one draws nothing: each part gets its own place.
+function Game-Window {
+    Get-CimInstance Win32_Process -Filter "Name='horizon-client.exe'" | Where-Object { $_.CommandLine -like "*$run*" } |
+        ForEach-Object { (Get-Process -Id $_.ProcessId).MainWindowHandle } | Where-Object { $_ -ne 0 }
+}
 function Place-Window {
     $n = [math]::Max(0, [array]::IndexOf($parts, $Part)) + 0
-    Get-CimInstance Win32_Process -Filter "Name='horizon-client.exe'" | Where-Object { $_.CommandLine -like "*$run*" } | ForEach-Object {
-        $window = (Get-Process -Id $_.ProcessId).MainWindowHandle
-        if ($window -ne 0) { [Win32.Window]::SetWindowPos($window, 0, 90 * $n, 45 * $n, 0, 0, 0x15) | Out-Null }
-    }
+    Game-Window | ForEach-Object { [Win32.Window]::SetWindowPos($_, 0, 90 * $n, 45 * $n, 0, 0, 0x15) | Out-Null }
+}
+# -1 puts it above all other windows, -2 lets them cover it again.
+function Set-Window([int]$place) {
+    $done = Game-Window | ForEach-Object { [Win32.Window]::SetWindowPos($_, $place, 0, 0, 0, 0, 0x13) }
+    Add-Content $log "window ${place}: $done"
+    Start-Sleep -Milliseconds 300
 }
 
 try {
@@ -193,6 +205,83 @@ try {
         Stand 18.5 120 2.5; Do-Ctl look-at block 14 120 0 east; Start-Sleep -Milliseconds 300; Do-Ctl mouse right click; Do-Ctl wait 4
         Note ("placed: " + (Block 14 120 0) + (Block 14 121 0) + (Block 15 120 0))
         Hold "create:wrench" 1; Click 14.5 121.5 1.0; Note ("wrenched: " + (Block 14 121 0)); Shot "07_placed"
+    }
+    # The other three recipes. Blank cells have no crafter; `$ways` is where each one points.
+    if ($Part -eq "recipes") {
+        $x0 = 0
+        $all = @(
+            @{ name = "extendo_grip"; rows = " L ", " R ", "SSS", "SSS", " H "; ways = " D ", " D ", "RDL", "RDL", " D "
+               key = @{ L = "create:brass_ingot"; R = "create:precision_mechanism"; S = "minecraft:stick"; H = "create:brass_hand" } },
+            @{ name = "wand_of_symmetry"; rows = " G ", "GEG", " P ", " B ", " O "; ways = " D ", "RDL", " D ", " D ", " D "
+               key = @{ G = "minecraft:glass"; E = "minecraft:ender_pearl"; P = "create:precision_mechanism"; B = "create:brass_ingot"; O = "minecraft:obsidian" } },
+            # Drawn the other way round, which Create accepts for this one.
+            @{ name = "potato_cannon"; rows = "SSSRL", "   CC"; ways = "RRRRD", "   RD"
+               key = @{ L = "create:andesite_alloy"; R = "create:precision_mechanism"; S = "create:fluid_pipe"; C = "minecraft:copper_ingot" } }
+        )
+        $long = @{ D = "down"; R = "right"; L = "left" }
+        foreach ($r in $all) {
+            $h = $r.rows.Count
+            for ($y = 0; $y -lt $h; $y++) { for ($x = 0; $x -lt $r.rows[$y].Length; $x++) {
+                if ($r.rows[$y][$x] -ne ' ') { Crafter ($x0 + $x) (120 + $h - $y) $long["$($r.ways[$y][$x])"] }
+            } }
+            $end = $x0 + $r.ways[$h - 1].LastIndexOf("D")
+            Do-Ctl setblock $end 120 0 minecraft:chest
+            # A motor behind the last crafter's cog line: a cog under or beside a bottom crafter.
+            Drive ($end + 1) 121
+            foreach ($kind in $r.key.Keys) {
+                Hold $r.key[$kind] 16
+                for ($y = 0; $y -lt $h; $y++) { for ($x = 0; $x -lt $r.rows[$y].Length; $x++) {
+                    if ("$($r.rows[$y][$x])" -ceq $kind) {
+                        Stand ($x0 + $x + 0.5) (120 + $h - $y) 3.5; Click ($x0 + $x + 0.5) (120.5 + $h - $y) 1.0
+                    }
+                } }
+            }
+            Do-Ctl select 9
+            Stand ($x0 + 2) 122 6.5; Do-Ctl look-at ($x0 + 2) 123 0.5; Start-Sleep -Milliseconds 300; Shot "01_$($r.name)"
+            $r.end = $end; $x0 += 7
+        }
+        # Until the last chest has something, at most forty seconds.
+        foreach ($n in 1..10) { Do-Ctl wait 80; if ((Ctl container $all[2].end 120 0) -match "item") { break } }
+        foreach ($r in $all) { Holds $r.name "create:$($r.name)" $r.end 120 0 }
+    }
+    if ($Part -eq "feed") {
+        # A funnel lying on top, a vanilla hopper, and a pulse that starts a row with a gap.
+        Drive -1 122; Crafter 0 122 "right"; Do-Ctl setblock 1 122 0 minecraft:chest
+        Do-Ctl setblock 0 123 0 "create:andesite_funnel[facing=up,extracting=false]"
+        Do-Ctl command "summon minecraft:item 0.5 124 0.5 {Item:{id:'minecraft:oak_log',count:1}}"
+        Drive 4 122; Crafter 5 122 "right"; Do-Ctl setblock 6 122 0 minecraft:chest
+        Do-Ctl setblock 5 123 0 "minecraft:hopper[facing=down]"
+        Do-Ctl command "item replace block 5 123 0 container.0 with minecraft:birch_log 1"
+        Drive 9 122; foreach ($x in 10..12) { Crafter $x 122 "right" }; Do-Ctl setblock 13 122 0 minecraft:chest
+        Stand 10.5 122 3.5; Hold "minecraft:spruce_log" 1; Click 10.5 122.5 1.0; Do-Ctl select 9
+        Do-Ctl wait 200
+        Holds "planks through a funnel" "oak_planks" 1 122 0
+        Holds "planks through a hopper" "birch_planks" 6 122 0
+        $early = (Ctl container 13 122 0)
+        Note ("{0} the row with a gap waits" -f $(if ($early -notmatch "planks") { "PASS" } else { "FAIL" }))
+        # Hoppers on other machines: out of a Depot above, and sideways into a Depot.
+        Do-Ctl setblock 16 121 0 minecraft:chest; Do-Ctl setblock 16 122 0 "minecraft:hopper[facing=down]"; Do-Ctl setblock 16 123 0 create:depot
+        Stand 16.5 124 2.5; Hold "minecraft:apple" 3; Click 16.5 123.8 0.5; Do-Ctl select 9
+        Do-Ctl setblock 19 121 0 create:depot; Do-Ctl setblock 18 121 0 "minecraft:hopper[facing=east]"
+        Do-Ctl command "item replace block 18 121 0 container.0 with minecraft:carrot 2"
+        Do-Ctl setblock 10 121 0 minecraft:redstone_block; Do-Ctl wait 260
+        Holds "three apples off a Depot" 'count":3,"item":"minecraft:apple' 16 121 0
+        Holds "one carrot stays while the Depot is full" 'count":1,"item":"minecraft:carrot' 18 121 0
+        Stand 11.5 122 4.5; Do-Ctl look-at 11.5 122 0.5; Start-Sleep -Milliseconds 300; Shot "01_redstone"
+        Holds "planks after a redstone pulse" "spruce_planks" 13 122 0
+    }
+    if ($Part -eq "wall") {
+        # Three by three, joined from behind: across the middle row, then up and down.
+        foreach ($y in 120..122) { foreach ($x in 0..2) { Crafter $x $y "right" } }
+        Drive -1 120
+        Hold "create:wrench" 1
+        foreach ($y in 120..122) { foreach ($x in 0, 1) { Stand ($x + 1.0) $y -3.0; Click ($x + 0.95) ($y + 0.5) 0.0 } }
+        foreach ($y in 120, 121) { Stand 1.5 $y -3.0; Click 1.5 ($y + 0.95) 0.0 }
+        Do-Ctl select 9
+        Stand 3.5 122 4.0; Do-Ctl look-at 1.5 121.5 0.5; Start-Sleep -Milliseconds 300; Shot "01_front"
+        Stand 4.0 123 -3.0; Do-Ctl look-at 1.5 121.5 0.5; Start-Sleep -Milliseconds 300; Shot "02_back"
+        Stand 1.5 121 4.0; Hold "minecraft:dirt" 9; Do-Ctl command "gamemode survival"; Click 0.5 122.5 1.0
+        Has "one click filled all nine" "entity @s[nbt=!{Inventory:[{id:'minecraft:dirt'}]}]"; Shot "03_filled"
     }
     if ($Part -eq "restart") {
         foreach ($x in 0..2) { Crafter $x 122 "right" }
