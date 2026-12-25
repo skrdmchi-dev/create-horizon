@@ -502,6 +502,9 @@ def write_fluid_models(assets_root: str) -> None:
                     {"resource": "create:fluid/chocolate_still", "type": "single"},
                     {"resource": "create:fluid/tea_still", "type": "single"},
                     {"resource": "create:fluid/milk_still", "type": "single"},
+                    {"resource": "create:fluid/potion_still", "type": "single"},
+                    {"resource": "create:block/blaze_burner_flame_scroll", "type": "single"},
+                    {"resource": "create:block/blaze_burner_flame_superheated_scroll", "type": "single"},
                 ]
             },
             f,
@@ -555,6 +558,33 @@ def generate_item_models(_create_assets):
     return models.generate()
 
 
+def import_jei(repo_root):
+    """JEI's textures and texts (MIT, kept in third_party/jei) where the game looks for them."""
+    for part in ("textures", "lang"):
+        shutil.copytree(
+            os.path.join(repo_root, "third_party", "jei", part),
+            os.path.join(repo_root, "assets", "create_jei", part),
+            dirs_exist_ok=True,
+        )
+
+
+def import_jei_pages(repo_root, source=None):
+    """The textures Create's recipe pages draw, from `source` (an `assets/create` folder)."""
+    textures = os.path.join(repo_root, "assets", "create", "textures")
+    source = os.path.join(source, "textures") if source else textures
+    for name, target in (
+        ("gui/jei/widgets.png", "gui/sprites/gui/jei_widgets.png"),
+        ("gui/icons.png", "gui/sprites/gui/icons.png"),
+        ("fluid/potion_still.png", "fluid/potion_still.png"),
+        ("fluid/potion_still.png.mcmeta", "fluid/potion_still.png.mcmeta"),
+    ):
+        src, dst = os.path.join(source, name), os.path.join(textures, target)
+        if os.path.abspath(src) != os.path.abspath(dst) and os.path.isfile(src):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+    write_fluid_models(os.path.join(repo_root, "assets"))
+
+
 def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if "--belt-frames" in sys.argv[1:]:
@@ -573,6 +603,13 @@ def main():
     if "--items" in sys.argv[1:]:
         n = generate_item_models(os.path.join(repo_root, "assets", "create"))
         print(f"Generated {n} extruded item models")
+        return
+    if "--jei" in sys.argv[1:]:
+        # `--jei [Create source]`
+        import_jei(repo_root)
+        rest = sys.argv[sys.argv.index("--jei") + 1 :]
+        import_jei_pages(repo_root, os.path.join(rest[0], "src/main/resources/assets/create") if rest else None)
+        print("Copied JEI's textures and texts into assets/create_jei")
         return
     if "--air" in sys.argv[1:]:
         n = write_air_spawn_values(os.path.join(repo_root, "assets", "create"))
@@ -622,6 +659,8 @@ def main():
                 ponder_bytes = zf.read(info)
     print(f"  Extracted {extracted} files into assets/create/")
     write_air_spawn_values(create_assets)
+    import_jei(repo_root)
+    import_jei_pages(repo_root)
 
     # Extract placement_indicator.png from embedded Ponder JAR
     gui_dir = os.path.join(create_assets, "textures", "gui")

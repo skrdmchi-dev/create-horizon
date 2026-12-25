@@ -6,6 +6,7 @@ authors = ["create-horizon contributors"]
 license = "GPL-3.0-only"
 api = "0.2"
 side = "both"
+namespaces = ["create_jei"]
 capabilities = ["registries"]
 
 [native]

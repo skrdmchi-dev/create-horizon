@@ -27,6 +27,7 @@ mod placement_helpers;
 mod hopper_hooks;
 mod item_models;
 mod real_items;
+mod jei;
 mod recipes;
 mod recipes_data;
 mod render;
@@ -1304,7 +1305,8 @@ pub struct CreateMod;
 
 #[mod_api::horizon_mod]
 impl Hooks for CreateMod {
-    fn register(&self, registrar: &mut dyn Registrar, _context: &RegistrationContext) {
+    fn register(&self, registrar: &mut dyn Registrar, context: &RegistrationContext) {
+        jei::register(registrar, context);
         let part: Arc<dyn BlockPart> = Arc::new(CreatePlacementPart);
         for &id in PLACEMENT_BLOCKS {
             let key = registrar.block_key(id);
@@ -1386,8 +1388,9 @@ impl Hooks for CreateMod {
     fn client_resources_reloaded(
         &self,
         host: &mut dyn ClientHost,
-        _event: &mut ClientResourcesReloadedEvent,
+        event: &mut ClientResourcesReloadedEvent,
     ) {
+        jei::client_resources_reloaded(host, event);
         if let Ok(mut st) = state().lock() {
             st.models.resolve(host);
         }
@@ -1719,7 +1722,44 @@ impl Hooks for CreateMod {
         Flow::Continue
     }
 
-    fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
+    fn screen_render_foreground(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenRenderForegroundEvent<'_>) {
+        jei::screen_render_foreground(host, event);
+    }
+
+    fn screen_exclusion_areas(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenExclusionAreasEvent<'_>) {
+        jei::screen_exclusion_areas(host, event);
+    }
+
+    fn screen_key_pressed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenKeyPressedPreEvent<'_>) -> Flow {
+        jei::screen_key_pressed_pre(host, event)
+    }
+
+    fn screen_char_typed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenCharTypedPreEvent<'_>) -> Flow {
+        jei::screen_char_typed_pre(host, event)
+    }
+
+    fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
+        jei::screen_mouse_button_pressed_pre(host, event)
+    }
+
+    fn screen_mouse_dragged_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenMouseDraggedPreEvent<'_>) -> Flow {
+        jei::screen_mouse_dragged_pre(host, event)
+    }
+
+    fn recipes_received(&self, host: &mut dyn ClientHost, event: &mut mod_api::RecipesReceivedEvent<'_>) {
+        jei::recipes_received(host, event);
+    }
+
+    fn client_player_logging_out(&self, host: &mut dyn ClientHost, event: &mut mod_api::ClientPlayerLoggingOutEvent) {
+        jei::client_player_logging_out(host, event);
+    }
+
+    fn item_tooltip(&self, host: &dyn ClientHost, event: &mut mod_api::ItemTooltipEvent<'_>) {
+        jei::item_tooltip(host, event);
+    }
+
+    fn client_tick_post(&self, host: &mut dyn ClientHost, event: &mut ClientTickPostEvent) {
+        jei::client_tick_post(host, event);
         belt_hooks::carry_local_player(host);
         fan_hooks::push_local_player(host);
         fan_hooks::emit_particles(host);
@@ -2091,6 +2131,7 @@ impl Hooks for CreateMod {
     }
 
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+        jei::screen_render_post(host, event);
         if host.mod_screen() != Some("create") {
             return;
         }
@@ -2111,7 +2152,7 @@ impl Hooks for CreateMod {
         event: &mut ScreenMouseButtonReleasedPreEvent<'_>,
     ) -> Flow {
         if host.mod_screen() != Some("create") || event.button != 1 {
-            return Flow::Continue;
+            return jei::screen_mouse_button_released_pre(host, event);
         }
         let shift = host.is_key_down("key.keyboard.left.shift")
             || host.is_key_down("key.keyboard.right.shift");
@@ -2140,7 +2181,7 @@ impl Hooks for CreateMod {
         event: &mut ScreenMouseScrolledPreEvent<'_>,
     ) -> Flow {
         if host.mod_screen() != Some("create") {
-            return Flow::Continue;
+            return jei::screen_mouse_scrolled_pre(host, event);
         }
         let dy = event.scroll[1];
         if dy.abs() < 1e-4 {
@@ -2182,7 +2223,8 @@ impl Hooks for CreateMod {
         }
     }
 
-    fn screen_closing(&self, host: &dyn ClientHost, _event: &mut ScreenClosingEvent<'_>) {
+    fn screen_closing(&self, host: &dyn ClientHost, event: &mut ScreenClosingEvent<'_>) {
+        jei::screen_closing(host, event);
         if host.mod_screen() == Some("create") {
             if let Ok(mut st) = state().lock() {
                 st.value_ui.panel = None;
