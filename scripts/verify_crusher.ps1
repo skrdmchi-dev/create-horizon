@@ -149,7 +149,7 @@ try {
         foreach ($n in 1..6) { Shot "01_belt_$n"; Do-Ctl wait 80 }
         Stand 1.5 122 14.5; Do-Ctl look-at 1.5 121.6 10.5; Start-Sleep -Milliseconds 300; Shot "02_depot"
         Note ("lying about: " + (Ctl entities).Trim())
-        Do-Ctl look-at 1.5 121.8 10.5; Stand 1.5 121 13.0; Do-Ctl look-at 1.5 121.7 10.8; Start-Sleep -Milliseconds 300
+        Do-Ctl look-at 1.5 121.8 10.5; Stand 1.5 121 13.0; Do-Ctl look-at 1.5 121.82 10.5; Start-Sleep -Milliseconds 300
         Do-Ctl mouse right click; Do-Ctl wait 5
         Note ("taken from the depot: " + (Ctl inventory).Trim())
     }

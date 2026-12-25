@@ -170,6 +170,9 @@ pub struct MachineStorage {
     pub depot_outputs: HashMap<BlockKey3, Vec<HeldItem>>,
     /// The item a fan is processing on a depot, and how far it got.
     pub depot_fans: HashMap<BlockKey3, (String, crate::engine::fan::Processing)>,
+    pub depot_slides: HashMap<BlockKey3, crate::depots::Slide>,
+    /// Items that just landed on a depot, and the side they came from.
+    pub depot_sounds: Vec<(BlockKey3, Option<crate::engine::placement::Direction>)>,
     pub basins: HashMap<BlockKey3, BasinState>,
     pub millstones: HashMap<BlockKey3, MillstoneState>,
     pub drains: HashMap<BlockKey3, FluidContainerState>,

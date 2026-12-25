@@ -655,6 +655,11 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
             put_text(&mut c, "FanProcessingType", kind.id());
             put_int(&mut c, "FanProcessingTime", fan.time);
         }
+        if let Some(slide) = storage.depot_slides.get(&pos) {
+            put_float(&mut c, "Pos", slide.at);
+            put_int(&mut c, "Angle", slide.angle);
+            put_int(&mut c, "InDirection", slide.from.unwrap_or(Dir::Up) as i32);
+        }
         if let Some(outputs) = storage.depot_outputs.get(&pos) {
             put(&mut c, "OutputBuffer", list(outputs.iter().map(write_held)));
         }
@@ -828,6 +833,10 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
                 let outputs: Vec<HeldItem> = children(d, "OutputBuffer").filter_map(read_held).collect();
                 if !outputs.is_empty() {
                     st.storage.depot_outputs.insert(pos, outputs);
+                }
+                if let (Some(at), Some(angle)) = (float(d, "Pos"), int(d, "Angle")) {
+                    let from = side(d, "InDirection").filter(|s| s.axis() != crate::kinetics::Axis::Y);
+                    st.storage.depot_slides.insert(pos, crate::depots::Slide::new(from, at, angle));
                 }
                 st.storage.depots.insert(pos, held);
             }

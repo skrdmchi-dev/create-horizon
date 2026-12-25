@@ -2,6 +2,7 @@ mod belt_hooks;
 mod belts;
 mod chute_hooks;
 mod chutes;
+mod depots;
 mod crusher;
 mod crushing_recipes;
 mod engine;
@@ -514,6 +515,74 @@ fn sync_burner_record(
     // Sync external heat transitions (e.g., /setblock) without clobbering active fuel countdown
     if entry.burner.fuel == Fuel::None && !entry.burner.creative {
         entry.burner.heat = heat;
+    }
+}
+
+/// A machine turned one item of a Depot's stack into `count` of `id`. Returns what found no room.
+fn convert_on_depot(host: &dyn Host, st: &mut CreateState, pos: [i32; 3], id: &str, count: u32) -> u32 {
+    let maximum = make_stack(host, id, 1)
+        .and_then(|s| host.max_stack_size(s.item()))
+        .unwrap_or(64);
+    let angle = st.belt_random.next(360) as i32;
+    st.storage.convert_one(pos, HeldItem { item_id: id.to_owned(), count }, maximum, angle)
+}
+
+/// Whether `SharedDepotBlockMethods.onUse` takes the click: only the top, and as with any block not
+/// while sneaking with an item.
+fn depot_click(block: &str, held: Option<&str>, sneaking: bool, face: Dir) -> bool {
+    block == "create:depot" && face == Dir::Up && !(sneaking && held.is_some())
+}
+
+/// `SharedDepotBlockMethods.onUse`.
+fn use_depot(server: &mut dyn ServerHost, level: mod_api::LevelRef, pos: [i32; 3], player: u128, empty_handed: bool) {
+    let Some(p) = server.player(player) else { return };
+    let (top, outputs) = {
+        let Ok(mut st) = state().lock() else { return };
+        let top = st.storage.depots.remove(&pos).filter(|h| h.count > 0);
+        (top, st.storage.depot_outputs.remove(&pos).unwrap_or_default())
+    };
+    let center = pos.map(|v| f64::from(v) + 0.5);
+    let took = top.is_some();
+    let mut left_over = Vec::new();
+    for old in top.into_iter().chain(outputs) {
+        let Some(stack) = make_stack(server, &old.item_id, old.count) else { continue };
+        let item = stack.item();
+        let carried = |server: &dyn ServerHost| -> u32 {
+            let slots = p.inventory_slots(server).unwrap_or_default();
+            slots.iter().filter(|(_, s)| s.item() == item).map(|(_, s)| s.count()).sum()
+        };
+        let before = carried(server);
+        let _ = p.give_stack(server, stack);
+        let fitted = carried(server).saturating_sub(before);
+        if fitted < old.count {
+            left_over.push(HeldItem { count: old.count - fitted, ..old });
+        }
+    }
+    // Read after that: what came back may have joined the held stack.
+    let slot = p.selected_slot(server).map(|s| s as u32);
+    // An empty hand puts nothing down, even when an item just landed in it.
+    let held = slot.filter(|_| !empty_handed).and_then(|slot| {
+        let slots = p.inventory_slots(server).unwrap_or_default();
+        slots.into_iter().find(|(s, _)| *s == slot).map(|(_, stack)| stack)
+    });
+    let held = held
+        .and_then(|stack| Some((resolve_item_id(server, stack.item())?, stack.count())))
+        .filter(|(id, count)| *count > 0 && id != "create:mechanical_arm");
+    let facing = p.entity().rotation(server).map_or(Dir::North, |r| horizontal_from_yaw(r[0]));
+    if let (Some(slot), Some(_)) = (slot, &held) {
+        let _ = p.set_inventory_slot(server, slot, None);
+    }
+    if took {
+        let _ = level.play_sound(server, "minecraft:entity.item.pickup", center, SoundSource::Players, 0.2, 1.5);
+    }
+    let Ok(mut st) = state().lock() else { return };
+    let st = &mut *st;
+    st.dropped_items.extend(left_over.into_iter().map(|h| (pos, h)));
+    if let Some((item_id, count)) = held {
+        let angle = st.belt_random.next(360) as i32;
+        st.storage.put_on_depot(pos, HeldItem { item_id, count }, Some(facing), angle);
+        // A hand lays it down halfway in.
+        st.storage.depot_slides.insert(pos, depots::Slide::new(Some(facing), 0.25, angle));
     }
 }
 
@@ -1283,6 +1352,11 @@ impl Hooks for CreateMod {
             partial,
             event.draw,
         );
+
+        {
+            let CreateState { models, storage, .. } = &mut *st;
+            render::draw_depot_items(host, models, storage, view, partial, event.draw);
+        }
 
         // 3b. Render smoothly-sliding Mechanical Piston contraptions (head + poles + pushed blocks!)
         render::draw_moving_pistons(host, &st.models, &st.moving_pistons, partial, event.draw);
@@ -2551,7 +2625,7 @@ impl Hooks for CreateMod {
                 }
             }
             if (parsed.id == "create:hand_crank" && !(sneaking && held_id.is_some()))
-                || parsed.id == "create:depot"
+                || depot_click(parsed.id, held_id.as_deref(), sneaking, click_face)
             {
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
@@ -2923,58 +2997,9 @@ impl Hooks for CreateMod {
             return Flow::Cancel;
         }
 
-        // 4. Depot: place, swap, or take item cleanly (BUG-05: always cancel, clean pickup sound, no break specks!)
-        if block_id == "create:depot" && !sneaking {
-            if let Ok(mut st) = state().lock() {
-                let outputs = st.storage.depot_outputs.remove(&pos).unwrap_or_default();
-                if let Some(item_id) = held_id.clone() {
-                    let prev = st.storage.depots.insert(
-                        pos,
-                        HeldItem {
-                            item_id: item_id.clone(),
-                            count: 1,
-                        },
-                    );
-                    drop(st);
-                    consume_held_in_survival(server, event.click.player, &item_id);
-                    for old in prev.into_iter().chain(outputs) {
-                        if let (Some(p), Some(stack)) =
-                            (player, make_stack(server, &old.item_id, old.count))
-                        {
-                            let _ = p.give_stack(server, stack);
-                        }
-                    }
-                    let _ = level.play_sound(
-                        server,
-                        "minecraft:entity.item.pickup",
-                        [pos[0] as f64 + 0.5, pos[1] as f64 + 0.9, pos[2] as f64 + 0.5],
-                        SoundSource::Blocks,
-                        0.3,
-                        1.1,
-                    );
-                    *event.cancellation_result = InteractionResult::Success;
-                    return Flow::Cancel;
-                } else if let Some(held) = st.storage.depots.remove(&pos) {
-                    drop(st);
-                    for held in std::iter::once(held).chain(outputs) {
-                        if let (Some(p), Some(stack)) =
-                            (player, make_stack(server, &held.item_id, held.count))
-                        {
-                            let _ = p.give_stack(server, stack);
-                        }
-                    }
-                    let _ = level.play_sound(
-                        server,
-                        "minecraft:entity.item.pickup",
-                        [pos[0] as f64 + 0.5, pos[1] as f64 + 0.9, pos[2] as f64 + 0.5],
-                        SoundSource::Blocks,
-                        0.35,
-                        1.35,
-                    );
-                    *event.cancellation_result = InteractionResult::Success;
-                    return Flow::Cancel;
-                }
-            }
+        // 4. Depot: hand over what lies on it, then put the whole held stack down.
+        if depot_click(&block_id, held_id.as_deref(), sneaking, click_face) {
+            use_depot(server, level, pos, event.click.player, held_id.is_none());
             *event.cancellation_result = InteractionResult::Success;
             return Flow::Cancel;
         }
@@ -3581,6 +3606,7 @@ impl CreateMod {
         let mut tank_sync_positions: Vec<[i32; 3]> = Vec::new();
         let mut spawns: Vec<([f64; 3], &'static str, u32, [f64; 3])> = Vec::new();
         let mut sounds: Vec<(&'static str, [f64; 3], f32, f32)> = Vec::new();
+        let mut depot_sounds = Vec::new();
         let mut discards: Vec<mod_api::EntityRef> = Vec::new();
         let mut stack_updates: Vec<(mod_api::EntityRef, ItemStack)> = Vec::new();
         let mut belt_writes = belt_hooks::BeltWrites::default();
@@ -3758,6 +3784,10 @@ impl CreateMod {
             }
 
             // 6. Mechanical Presses: BOTH Depots AND Dropped Ground Item Entities (`vid_actual` 01:20-01:25!)
+            {
+                let CreateState { storage, belt_random, .. } = &mut *st;
+                storage.tick_depots(belt_random);
+            }
             let presses: Vec<([i32; 3], f32)> = st
                 .kinetics
                 .nodes
@@ -3772,6 +3802,7 @@ impl CreateMod {
                     .storage
                     .depots
                     .get(&depot_pos)
+                    .filter(|_| st.storage.depot_ready(depot_pos))
                     .and_then(|h| recipes::pressing_result(&h.item_id))
                     .is_some();
 
@@ -3830,30 +3861,20 @@ impl CreateMod {
                         pitch,
                     ));
                     if has_depot_recipe {
-                        if let Some(held) = st.storage.depots.remove(&depot_pos) {
+                        if let Some(held) = st.storage.depots.get(&depot_pos).cloned() {
+                            let center = depot_pos.map(|v| f64::from(v) + 0.5);
                             st.pending_item_particles.push((
-                                [
-                                    depot_pos[0] as f64 + 0.5,
-                                    depot_pos[1] as f64 + 0.92,
-                                    depot_pos[2] as f64 + 0.5,
-                                ],
+                                [center[0], center[1] + 0.42, center[2]],
                                 held.item_id.clone(),
                                 12,
                                 false,
                             ));
-                            if let Some((out_id, out_count)) =
-                                recipes::pressing_result(&held.item_id)
-                            {
-                                spawns.push((
-                                    [
-                                        depot_pos[0] as f64 + 0.5,
-                                        depot_pos[1] as f64 + 0.95,
-                                        depot_pos[2] as f64 + 0.5,
-                                    ],
-                                    out_id,
-                                    out_count,
-                                    [0.0, 0.08, 0.0],
-                                ));
+                            if let Some((id, count)) = recipes::pressing_result(&held.item_id) {
+                                let over = convert_on_depot(host, &mut st, depot_pos, id, count);
+                                if over > 0 {
+                                    let at = [center[0], center[1] + 0.5, center[2]];
+                                    spawns.push((at, id, over, [0.0; 3]));
+                                }
                             }
                         }
                     } else if let Some((idx, out_id, out_count)) = ground_match {
@@ -3922,6 +3943,7 @@ impl CreateMod {
                 &mut absorbed_indices,
                 &mut chute_writes,
             );
+            depot_sounds = std::mem::take(&mut st.storage.depot_sounds);
             for (pos, item) in std::mem::take(&mut st.dropped_items) {
                 saw_writes.drop_at(pos, item);
             }
@@ -4347,6 +4369,9 @@ impl CreateMod {
                 }
                 let depot_pos = [spos[0], spos[1] - 2, spos[2]];
                 let recipe_opt = st.storage.depots.get(&depot_pos).and_then(|held| {
+                    if !st.storage.depot_ready(depot_pos) {
+                        return None;
+                    }
                     let sp = st.storage.spouts.get(&spos)?;
                     let (fid, amt) = sp.tank.fluid.as_ref()?;
                     let (out_id, cost) = recipes::spouting_result(&held.item_id, fid)?;
@@ -4384,9 +4409,10 @@ impl CreateMod {
                         ));
                     }
                     if fire_now {
-                        if let Some(h) = st.storage.depots.get_mut(&depot_pos) {
-                            h.item_id = out_id.to_owned();
-                            h.count = 1;
+                        let over = convert_on_depot(host, &mut st, depot_pos, out_id, 1);
+                        if over > 0 {
+                            let [x, y, z] = depot_pos.map(f64::from);
+                            spawns.push(([x + 0.5, y + 1.0, z + 0.5], out_id, over, [0.0; 3]));
                         }
                         let pk = if fid == "minecraft:lava" { 2 } else { 1 };
                         for i in 0..10 {
@@ -5033,6 +5059,10 @@ impl CreateMod {
             }
         }
 
+        for (pos, from) in depot_sounds {
+            let (sound, volume, pitch) = depots::insert_sound(from);
+            sounds.push((sound, pos.map(|v| f64::from(v) + 0.5), volume, pitch));
+        }
         for (snd, pos, vol, pitch) in sounds {
             let _ = overworld.play_sound(host, snd, pos, SoundSource::Blocks, vol, pitch);
         }

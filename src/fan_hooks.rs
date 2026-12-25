@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use crate::depots::add_to_slots;
 use crate::belt_hooks::{BeltRandom, block_string, to_item, to_stack};
 use crate::engine::fan::{
     self, Config, Medium, Processing, ProcessingType, Segment, TransportedContext,
@@ -486,14 +487,6 @@ pub fn tick(
         }
         tick_handlers(host, level, st, pos, &flow, writes);
     }
-    // Create's Depot hands out its output slots directly. Ours move up once the top is free.
-    let depots = &mut st.storage.depots;
-    st.storage.depot_outputs.retain(|pos, outputs| {
-        if depots.get(pos).is_none_or(|h| h.count == 0) && !outputs.is_empty() {
-            depots.insert(*pos, outputs.remove(0));
-        }
-        !outputs.is_empty()
-    });
 }
 
 /// `AirCurrent.tickAffectedEntities`. Returns those still in the current.
@@ -644,22 +637,6 @@ fn tick_handlers(
 
 fn output_id(stack: &Stack<ItemStack>, host: &dyn Host) -> String {
     stack.payload.item().id(host)
-}
-
-/// `ItemHandlerHelper.insertItemStacked` into the eight output slots. Returns what is left over.
-fn add_to_slots(slots: &mut Vec<HeldItem>, item: HeldItem, maximum: u32) -> u32 {
-    let mut left = item.count;
-    for slot in slots.iter_mut().filter(|s| s.item_id == item.item_id) {
-        let moved = left.min(maximum.saturating_sub(slot.count));
-        slot.count += moved;
-        left -= moved;
-    }
-    while left > 0 && slots.len() < 8 {
-        let moved = left.min(maximum.max(1));
-        slots.push(HeldItem { item_id: item.item_id.clone(), count: moved });
-        left -= moved;
-    }
-    left
 }
 
 pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: FanWrites) {

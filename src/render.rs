@@ -1476,48 +1476,6 @@ pub fn draw_storage_contents(
         let _ = light;
     }
 
-    // Also render items placed on Depots as crisp 3D extruded item models (BUG-05 fix: proper
-    // `0.855` top-surface seat, `0.50` scale, clean bright lighting)!
-    // `DepotRenderer`: outputs lie in a ring around the main item.
-    let ring = storage.depot_outputs.iter().flat_map(|(pos, items)| {
-        items.iter().enumerate().map(move |(i, item)| {
-            let (sin, cos) = (i as f32 * 45.0).to_radians().sin_cos();
-            (pos, item, [cos * 0.35, -sin * 0.35], 40.0 + 77.0 * i as f32)
-        })
-    });
-    let on_top = storage.depots.iter().map(|(pos, item)| (pos, item, [0.0; 2], 0.0));
-    for (&pos, held, [ox, oz], turn) in on_top.chain(ring) {
-        if held.count == 0 {
-            continue;
-        }
-        let dx = pos[0] as f64 + 0.5 - view.camera[0];
-        let dy = pos[1] as f64 + 0.5 - view.camera[1];
-        let dz = pos[2] as f64 + 0.5 - view.camera[2];
-        if dx * dx + dy * dy + dz * dz > 64.0 * 64.0 {
-            continue;
-        }
-        if models.item_models.contains_key(&held.item_id) {
-            let light = sample_light(host, client_level, [pos[0], pos[1] + 1, pos[2]]);
-            let xf = item_flat_transform([0.5 + ox, 0.855, 0.5 + oz], turn, 0.0, 0.50);
-            model_batches
-                .entry(held.item_id.clone())
-                .or_default()
-                .push(make_instance(pos, xf, light));
-        } else {
-            let col = item_color(&held.item_id);
-            push_mini_box(
-                &mut quads,
-                [
-                    pos[0] as f64 + 0.5 + f64::from(ox),
-                    pos[1] as f64 + 0.855,
-                    pos[2] as f64 + 0.5 + f64::from(oz),
-                ],
-                [0.14, 0.035, 0.10],
-                col,
-            );
-        }
-    }
-
     // Helper to push an animated terrain-atlas fluid cuboid into the right batch
     let mut push_fluid_box = |pos: [i32; 3],
                               fluid_id: &str,
@@ -2146,6 +2104,83 @@ pub fn draw_belts(
         if !pulleys.is_empty() {
             let _ = draw.draw_model_instances(m, &pulleys);
         }
+    }
+}
+
+/// `DepotRenderer.renderItemsOf`: the stack on top, and the outputs in a ring around it.
+pub fn draw_depot_items(
+    host: &dyn ClientHost,
+    models: &mut CreateModels,
+    storage: &MachineStorage,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    let level = host.client_session().client_level();
+    let mut batches: HashMap<String, Vec<ModelInstance>> = HashMap::new();
+    let mut quads = Vec::new();
+    let mut items = Vec::new();
+    for (pos, held) in &storage.depots {
+        let slide = storage.depot_slides.get(pos);
+        let [x, z] = slide.map_or([0.0; 2], |s| s.offset(partial));
+        let pose = Pose::IDENTITY.translate([0.5 + x, 15.0 / 16.0, 0.5 + z]);
+        items.push((*pos, held, pose, slide.map_or(180, |s| s.angle), JavaRandom::new(0)));
+    }
+    for (pos, outputs) in &storage.depot_outputs {
+        for (i, held) in outputs.iter().enumerate() {
+            let mut random = JavaRandom::new(i as i64 + 1);
+            let angle = (360.0 * random.next_float()) as i32;
+            let pose = Pose::IDENTITY
+                .translate([0.5, 15.0 / 16.0, 0.5])
+                .rotate(Axis::Y, 45.0 * i as f32)
+                .translate([0.35, 0.0, 0.0]);
+            items.push((*pos, held, pose, angle, random));
+        }
+    }
+    for (pos, held, mut pose, angle, mut random) in items {
+        let away: f64 = (0..3).map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).sum();
+        if held.count == 0 || away > 64.0 * 64.0 {
+            continue;
+        }
+        let light = sample_light(host, level, [pos[0], pos[1] + 1, pos[2]]);
+        let (flat, model) = models.item_model(host, &held.item_id);
+        if model.is_none() {
+            push_mini_box(
+                &mut quads,
+                std::array::from_fn(|i| f64::from(pos[i]) + f64::from(pose.t[i]) - if i == 1 { 0.09 } else { 0.0 }),
+                [0.14, 0.035, 0.10],
+                item_color(&held.item_id),
+            );
+            continue;
+        }
+        pose = pose.rotate(Axis::Y, angle as f32);
+        for i in 0..=held.count.ilog2() / 2 {
+            // As on belts: `item_3d` models already lie flat, blocks get their FIXED display scale.
+            let one = if flat {
+                pose.translate([0.0, -0.09375, 0.0]).scale(0.5)
+            } else {
+                let x = random.next_float() * 0.0625 * i as f32;
+                let z = random.next_float() * 0.0625 * i as f32;
+                pose.translate([x, 0.0, z]).scale(0.25)
+            };
+            batches
+                .entry(held.item_id.clone())
+                .or_default()
+                .push(make_instance(pos, one.translate([-0.5; 3]).transform(), light));
+            pose = if flat {
+                pose.rotate(Axis::Y, 10.0).translate([0.0, 1.0 / 16.0, 0.0])
+            } else {
+                pose.translate([0.0, 1.0 / 64.0, 0.0])
+            };
+        }
+    }
+    for (id, instances) in batches {
+        if let Some(m) = models.item_model(host, &id).1 {
+            let _ = draw.draw_model_instances(m, &instances);
+        }
+    }
+    if !quads.is_empty() {
+        let _ = draw.quads(&quads);
     }
 }
 

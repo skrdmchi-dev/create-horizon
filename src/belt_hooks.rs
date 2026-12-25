@@ -471,7 +471,7 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
             "create:depot" => {
                 if self.storage.depots.get(&pos).is_none_or(|h| h.count == 0) {
                     if !simulate {
-                        self.storage.depots.insert(pos, held);
+                        self.storage.put_on_depot(pos, held, (side.axis() != Axis::Y).then_some(side), item.angle);
                     }
                     left.count = 0;
                 }

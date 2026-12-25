@@ -574,12 +574,11 @@ impl Slots<ItemStack> for Target<'_> {
                 };
                 let n = stack.count.min(stack.maximum);
                 if !simulate {
-                    self.storage.depots.insert(
+                    self.storage.put_on_depot(
                         self.pos,
-                        HeldItem {
-                            item_id: id,
-                            count: n,
-                        },
+                        HeldItem { item_id: id, count: n },
+                        None,
+                        self.angle,
                     );
                 }
                 n
@@ -932,18 +931,32 @@ fn empty_depot(
     writes: &mut FunnelWrites,
 ) {
     let depot = below(pos);
-    let Some(held) = storage.depots.get(&depot).filter(|h| h.count > 0).cloned() else {
+    if !storage.depot_ready(depot) {
         return;
-    };
-    let Some(stack) = make_stack(host, &held.item_id, held.count).and_then(|s| to_stack(host, &s))
-    else {
+    }
+    // The output slots first, then the stack on top.
+    let outputs = storage.depot_outputs.get(&depot).cloned().unwrap_or_default();
+    let held = storage.depots.get(&depot).cloned();
+    for (slot, held) in outputs.into_iter().map(Some).chain([held]).enumerate() {
+        let Some(held) = held.filter(|h| h.count > 0) else { continue };
+        let Some(stack) =
+            make_stack(host, &held.item_id, held.count).and_then(|s| to_stack(host, &s))
+        else {
+            continue;
+        };
+        let left =
+            try_insert(host, level, storage, belts, names, random, funnels, pos, &stack, writes).count;
+        if left == held.count {
+            continue;
+        }
+        let outputs = storage.depot_outputs.entry(depot).or_default();
+        if let Some(output) = outputs.get_mut(slot) {
+            output.count = left;
+            outputs.retain(|h| h.count > 0);
+        } else if let Some(top) = storage.depots.get_mut(&depot) {
+            top.count = left;
+        }
         return;
-    };
-    let left = try_insert(host, level, storage, belts, names, random, funnels, pos, &stack, writes);
-    if left.count == 0 {
-        storage.depots.remove(&depot);
-    } else if let Some(held) = storage.depots.get_mut(&depot) {
-        held.count = left.count;
     }
 }
 
@@ -1021,12 +1034,11 @@ fn push_to_belt(
         if on_saw {
             return storage.saws.entry(under).or_default().insert(id);
         }
-        storage.depots.insert(
+        storage.put_on_depot(
             under,
-            HeldItem {
-                item_id: id.clone(),
-                count: stack.count,
-            },
+            HeldItem { item_id: id.clone(), count: stack.count },
+            Some(facing),
+            angle,
         );
     }
     true
