@@ -310,7 +310,7 @@ try {
     Ctl setblock 5 127 2 minecraft:air | Out-Null
     View 5.5 126 5.5 5.5 127.6 2.5
     Start-Sleep -Milliseconds 1200
-    foreach ($n in 1..4) { Shot "13_air_$n" }
+    foreach ($n in 1..10) { Shot "13_air_$n" }
     View 5.5 124 6.5 5.5 126 2.5
     Ctl setblock 5 127 2 minecraft:air | Out-Null
     Item 6.7 125.4 2.5 "minecraft:cobblestone" 3

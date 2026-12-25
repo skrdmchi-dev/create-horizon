@@ -522,12 +522,32 @@ def import_tunnels(jar_path: str, create_assets: str) -> int:
     return count
 
 
+def write_air_spawn_values(create_assets: str) -> int:
+    """Gives `AirParticle` and `AirFlowParticle` their opacity and size from the moment they
+    spawn. The mod can only set them on a particle's first tick, and a frame drawn before
+    that would show it as a solid white puff."""
+    for name in ("air", "air_flow"):
+        path = os.path.join(create_assets, "particles", f"{name}.json")
+        with open(path, encoding="utf-8") as f:
+            body = json.load(f)
+        # Each is a range. The game logs "Invalid particle behaviour" and ignores a bad section.
+        # quadSize is 0.1 * (0.5 to 1) * 2, and both classes multiply it by 0.75.
+        body["horizon:behaviour"] = {"alpha": [0.25, 0.25], "size": [0.075, 0.15], "animation": "first"}
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(body, f, indent=2)
+    return 2
+
+
 def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if "--belt-frames" in sys.argv[1:]:
         # Only needs an `assets/` folder that was already imported, not the JAR.
         n = generate_belt_frames(os.path.join(repo_root, "assets", "create"))
         print(f"Generated {n} belt scroll models in assets/create/models/block/belt_scroll/")
+        return
+    if "--air" in sys.argv[1:]:
+        n = write_air_spawn_values(os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote spawn values for {n} air particles")
         return
     jar_path = find_create_jar(repo_root)
     if "--funnels" in sys.argv[1:]:
@@ -558,6 +578,7 @@ def main():
             elif name.startswith("META-INF/jarjar/ponder-") and name.endswith(".jar"):
                 ponder_bytes = zf.read(info)
     print(f"  Extracted {extracted} files into assets/create/")
+    write_air_spawn_values(create_assets)
 
     # Extract placement_indicator.png from embedded Ponder JAR
     gui_dir = os.path.join(create_assets, "textures", "gui")
