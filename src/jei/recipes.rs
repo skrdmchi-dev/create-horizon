@@ -631,7 +631,7 @@ mod tests {
         for i in 0..r.len() {
             let c = r.get(i);
             let (w, h) = c.size();
-            assert!(w <= layout::FRAME_W - 12.0, "{} too wide", c.uid());
+            assert!(w <= super::super::recipe_gui::MIN_WIDTH - 12.0, "{} too wide", c.uid());
             let l = c.layout(&Shape { inputs: 9, outputs: 1, shapeless: true, cooking_ticks: Some(200), experience: Some(0.1), value: Some(1600.0), text: Some("k".into()) });
             for s in l.inputs.iter().chain(&l.outputs) {
                 let side = if s.big { 26.0 } else { 18.0 };

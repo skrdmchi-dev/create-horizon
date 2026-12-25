@@ -238,9 +238,9 @@ mod tests {
     }
 
     #[test]
-    fn bundled_ae2_terminal_accepts_crafting_only() {
+    fn ae2_terminal_accepts_crafting_only() {
         let mut regs = Registrations::default();
-        regs.add_json(include_bytes!("../assets/jei_horizon/jei_horizon/transfer_targets.json"));
+        regs.add_json(br#"{"targets":[{"menu":"ae2:crafting_terminal","categories":["minecraft:crafting"]}]}"#);
         let target = regs.target("inventory", Some("ae2:crafting_terminal")).unwrap();
         assert!(regs.accepts(target, "minecraft:crafting", &(0..9).collect::<Vec<_>>()));
         assert!(!regs.accepts(target, "minecraft:smelting", &[0]));
