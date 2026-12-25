@@ -64,6 +64,11 @@ pub struct CreateModels {
     pub arm_parts: [Option<ModelRef>; 8],
     /// In `SelectionMode::ALL` order.
     pub arm_modes: [Option<ModelRef>; 3],
+    rotation_modes: [Option<ModelRef>; 2],
+    wooden_top: Option<ModelRef>,
+    /// The frame and the white sail, for the next one to place.
+    sails: [Option<ModelRef>; 2],
+    diode_indicator: Option<ModelRef>,
     pub crafter_lid: Option<ModelRef>,
     pub crafter_arrow: Option<ModelRef>,
     pub crafter_belt_frame: Option<ModelRef>,
@@ -145,6 +150,14 @@ const ARM_PARTS: [&str; 8] = [
     "create:block/mechanical_arm/upper_claw_grip",
     "create:block/mechanical_arm/lower_claw_grip",
 ];
+const WINDMILL_MODELS: [&str; 5] = [
+    "create:block/rotation_mode/clockwise",
+    "create:block/rotation_mode/counter_clockwise",
+    "create:block/bearing/top_wooden",
+    "create:block/sail_frame",
+    "create:block/white_sail",
+];
+const DIODE_INDICATOR: &str = "create:block/diodes/indicator";
 const ARM_MODES: [&str; 3] = [
     "create:block/arm_mode/round_robin",
     "create:block/arm_mode/forced_round_robin",
@@ -154,7 +167,7 @@ const ARM_MODES: [&str; 3] = [
 /// Every belt model to register: the still originals, then the generated scroll steps.
 pub fn belt_model_ids() -> Vec<String> {
     let mut ids = vec!["create:block/belt_pulley".to_owned()];
-    ids.extend(ARM_PARTS.iter().chain(&ARM_MODES).map(|id| (*id).to_owned()));
+    ids.extend(ARM_PARTS.iter().chain(&ARM_MODES).chain(&WINDMILL_MODELS).chain(&[DIODE_INDICATOR]).map(|id| (*id).to_owned()));
     for part in BELT_PARTS {
         ids.push(format!("create:block/belt/{part}"));
         ids.extend((0..BELT_SCROLL_FRAMES).map(|f| format!("create:block/belt_scroll/{part}/{f}")));
@@ -403,6 +416,10 @@ impl CreateModels {
             .collect();
         self.arm_parts = ARM_PARTS.map(get);
         self.arm_modes = ARM_MODES.map(get);
+        self.rotation_modes = [get(WINDMILL_MODELS[0]), get(WINDMILL_MODELS[1])];
+        self.wooden_top = get(WINDMILL_MODELS[2]);
+        self.diode_indicator = get(DIODE_INDICATOR);
+        self.sails = [get(WINDMILL_MODELS[3]), get(WINDMILL_MODELS[4])];
         self.crafter_lid = get("create:block/mechanical_crafter/lid");
         self.crafter_arrow = get("create:block/mechanical_crafter/arrow");
         self.crafter_belt_frame = get("create:block/mechanical_crafter/belt");
@@ -904,6 +921,14 @@ pub fn draw_kinetics(
                     pos,
                     world_spin_z(rec.facing.opposite(), fan_deg, [0.0; 3]),
                     fl_front,
+                ));
+            }
+            crate::windmills::ID => {
+                let back = rec.facing.opposite();
+                half_shafts.push(make_instance(
+                    pos,
+                    world_spin_z(back, shaft_deg, [0.0; 3]),
+                    sample_face_light(host, client_level, pos, back),
                 ));
             }
             "create:millstone" => {
@@ -2523,6 +2548,81 @@ pub fn draw_arms(
     }
 }
 
+/// `LevelRenderer.getLightCoords`, as block entities take it.
+pub fn packed_light(host: &dyn ClientHost, level: Option<LevelRef>, pos: [i32; 3]) -> u32 {
+    let light = sample_light(host, level, pos);
+    16 * u32::from(light.sky) | 16 * u32::from(light.block) << 8
+}
+
+/// `BearingRenderer`'s wooden top, the direction slot, and where a sail in hand would go. The
+/// turning blocks are drawn by the bearing's block entity.
+pub fn draw_windmills(
+    host: &dyn ClientHost,
+    models: &CreateModels,
+    names: &HashMap<mod_api::ItemKey, String>,
+    storage: &MachineStorage,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    let level = host.client_session().client_level();
+    let mut tops = Vec::new();
+    for (&pos, bearing) in &storage.windmills {
+        let away: f64 = (0..3).map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).sum();
+        if away > 256.0 * 256.0 {
+            continue;
+        }
+        let light = sample_face_light(host, level, pos, bearing.facing);
+        let mut pose = Pose::IDENTITY
+            .translate([0.5; 3])
+            .rotate(bearing.facing.axis(), bearing.angle(partial));
+        if bearing.facing.axis() != Axis::Y {
+            pose = pose.rotate(Axis::Y, crate::funnels::horizontal_angle(bearing.facing.opposite()));
+        }
+        let tilt = match bearing.facing {
+            Dir::Up => 0.0,
+            Dir::Down => -180.0,
+            _ => -90.0,
+        };
+        pose = pose.rotate(Axis::X, tilt).translate([-0.5; 3]);
+        tops.push(make_instance(pos, pose.transform(), light));
+    }
+    submit_parts(draw, models.wooden_top, &tops);
+
+    if host.current_screen().is_some() || host.is_key_down("key.keyboard.left.shift") {
+        return;
+    }
+    if let Some((pos, facing, side)) = crate::windmills::aimed_slot(host)
+        && let (Some(bearing), Some(slot)) = (storage.windmills.get(&pos), crate::windmills::slot(facing, side))
+    {
+        let slot = slot_pose(slot);
+        let icon = slot.translate([-0.25, -0.25, -5.0 / 64.0]).scale(0.5);
+        let icon = make_instance(pos, icon.transform(), LightCoords::FULL_BRIGHT);
+        submit_parts(draw, models.rotation_modes[bearing.direction as usize], &[icon]);
+        let mut quads = Vec::new();
+        push_slot_corners(&mut quads, pos, slot.translate([0.0, 0.0, -0.01]), true);
+        let _ = draw.quads(&quads);
+    }
+
+    let held = host.local_held_stack(mod_api::Hand::Main).and_then(|s| names.get(&s.item()));
+    let model = match held.map(String::as_str) {
+        Some(crate::engine::sail::FRAME) => models.sails[0],
+        Some(crate::engine::sail::WHITE) => models.sails[1],
+        _ => return,
+    };
+    let Some(mod_api::CrosshairTarget::Block { pos, hit, state, .. }) = host.crosshair_target() else {
+        return;
+    };
+    let next = host.block_state_string(state).zip(level).and_then(|(text, level)| {
+        crate::windmills::next_sail(host, level, &text, [pos.x, pos.y, pos.z], hit.point)
+    });
+    if let Some((at, facing)) = next {
+        let transform = affine_centered(orient_y(facing), [0.0; 3]);
+        let ghost = make_instance(at, transform, LightCoords::FULL_BRIGHT).with_color(0x82FF_C860);
+        submit_parts(draw, model, &[ghost]);
+    }
+}
+
 /// `AABBOutline` with lines a sixteenth of a block wide.
 fn push_outline(quads: &mut Vec<WorldQuad>, low: [f64; 3], high: [f64; 3], color: u32) {
     let half = 1.0 / 32.0;
@@ -2536,6 +2636,99 @@ fn push_outline(quads: &mut Vec<WorldQuad>, low: [f64; 3], high: [f64; 3], color
             centre[v] = if corner & 2 == 0 { low[v] } else { high[v] };
             push_mini_box(quads, centre, size, color);
         }
+    }
+}
+
+/// `BrassDiodeRenderer`, the items of `LinkRenderer`, and what the crosshair is on.
+pub fn draw_redstone(
+    host: &dyn ClientHost,
+    models: &mut CreateModels,
+    names: &HashMap<mod_api::ItemKey, String>,
+    view: &WorldRenderView,
+    draw: &mut dyn WorldDrawContext,
+) {
+    use crate::redstone::{Aimed, LINK_SCALE, aimed, link_slot, redstone};
+    let level = host.client_session().client_level();
+    let away = |pos: &[i32; 3]| -> f64 {
+        (0..3).map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).sum()
+    };
+    let (diodes, links): (Vec<_>, Vec<_>) = {
+        let r = redstone();
+        (
+            r.diodes.iter().filter(|(p, _)| away(p) < 64.0 * 64.0).map(|(p, d)| (*p, *d)).collect(),
+            r.links.iter().filter(|(p, _)| away(p) <= 100.0).map(|(p, l)| (*p, l.clone())).collect(),
+        )
+    };
+    let indicators: Vec<_> = diodes
+        .iter()
+        .map(|(pos, diode)| {
+            let mix = |a: u32, b: u32| (a as f32 + (b as f32 - a as f32) * diode.progress()) as u32;
+            let color = 0xFF00_0000 | mix(0x2C, 0xCD) << 16 | mix(0x03, 0) << 8;
+            make_instance(*pos, Pose::IDENTITY.transform(), sample_light(host, level, *pos)).with_color(color)
+        })
+        .collect();
+    submit_parts(draw, models.diode_indicator, &indicators);
+
+    let link_pose = |facing, first| slot_pose(link_slot(facing, first)).scale(LINK_SCALE / 0.5);
+    let mut quads = Vec::new();
+    for (pos, link) in &links {
+        let light = sample_light(host, level, *pos);
+        for (i, item) in link.items.iter().enumerate() {
+            let Some(id) = item.as_ref().and_then(|s| names.get(&s.item())) else { continue };
+            let pose = link_pose(link.facing, i == 0);
+            match models.item_look(id) {
+                Some(look) => {
+                    let named = (id.as_str(), item.as_ref());
+                    if let Some(copy) = filter_copy(host, models, &look, named, *pos, pose, light) {
+                        submit_parts(draw, Some(look.model), &[copy]);
+                    }
+                }
+                None => push_filter_box(&mut quads, *pos, pose, id),
+            }
+        }
+    }
+    if host.current_screen().is_none() {
+        // `ScrollValueRenderer.addBox` shows the interval of any pulse block that is looked at.
+        if let Some(mod_api::CrosshairTarget::Block { pos, .. }) = host.crosshair_target()
+            && let Some((pos, diode)) = diodes.iter().find(|(p, _)| *p == [pos.x, pos.y, pos.z])
+        {
+            push_value_text(&mut quads, *pos, slot_pose(diode.slot()), &diode.label(), 0xFF59_2424);
+        }
+        match aimed(host) {
+            Some(Aimed::Tone(pos, facing, i)) => {
+                let set = links.iter().any(|(p, l)| *p == pos && l.items[i].is_some());
+                push_slot_corners(&mut quads, pos, link_pose(facing, i == 0), set);
+            }
+            Some(Aimed::Interval(pos)) => {
+                if let Some((_, diode)) = diodes.iter().find(|(p, _)| *p == pos) {
+                    push_slot_corners(&mut quads, pos, slot_pose(diode.slot()), true);
+                }
+            }
+            None => {}
+        }
+    }
+    if !quads.is_empty() {
+        let _ = draw.quads(&quads);
+    }
+}
+
+/// `ValueBox.TextValueBox.renderContents`, for two characters or more.
+fn push_value_text(quads: &mut Vec<WorldQuad>, pos: [i32; 3], pose: Pose, text: &str, color: u32) {
+    let advance = |c: char| if c == 't' { 4 } else { 6 };
+    let width: i32 = text.chars().map(advance).sum();
+    let scale = 9.0 / width as f32;
+    let margin = (width - 9) as f32 / 2.0;
+    let x = |v: i32| -3.0 * (-4.0 + scale * v as f32) / 64.0;
+    let y = |v: i32| -3.0 * (-3.75 + scale * (v as f32 + margin)) / 64.0;
+    let mut left = 0;
+    for ch in text.chars() {
+        for (row, bits) in crate::value_settings::glyph_5x7(ch).into_iter().enumerate() {
+            for bit in (0..5).filter(|bit| bits >> (4 - bit) & 1 == 1) {
+                let (cx, cy) = (left + bit, row as i32);
+                push_slot_rect(quads, pos, pose, [x(cx), y(cy), x(cx + 1), y(cy + 1)], -5.0 / 64.0, color);
+            }
+        }
+        left += advance(ch);
     }
 }
 

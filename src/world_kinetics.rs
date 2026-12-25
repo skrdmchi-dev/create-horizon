@@ -72,6 +72,7 @@ pub fn is_kinetic_block(id: &str) -> bool {
             | "create:mechanical_piston"
             | "create:sticky_mechanical_piston"
             | "create:steam_engine"
+            | "create:windmill_bearing"
     )
 }
 
@@ -195,6 +196,7 @@ impl KineticRecord {
                 | "create:water_wheel"
                 | "create:large_water_wheel"
                 | "create:steam_engine"
+                | "create:windmill_bearing"
         )
     }
 
@@ -226,6 +228,11 @@ impl KineticRecord {
                     0.0
                 },
                 capacity: 8.0,
+            },
+            "create:windmill_bearing" => Kind::Motor {
+                facing: self.facing.opposite().vector(),
+                rpm: self.source_rpm,
+                capacity: crate::engine::contraption::windmill::CAPACITY_PER_RPM,
             },
             "create:water_wheel" => Kind::WaterWheel {
                 rpm: self.source_rpm,
@@ -533,6 +540,14 @@ impl KineticWorld {
         rec.source_rpm = -rec.source_rpm;
         self.dirty = true;
         Some(rec.source_rpm)
+    }
+
+    /// `WindmillBearingBlockEntity.updateGeneratedRotation`
+    pub fn set_windmill_rpm(&mut self, pos: Pos, rpm: f32) {
+        if let Some(rec) = self.nodes.get_mut(&pos).filter(|r| r.source_rpm != rpm) {
+            rec.source_rpm = rpm;
+            self.dirty = true;
+        }
     }
 
     /// Set Water Wheel / Large Water Wheel RPM using exact Create `waterwheel::rpm(score, large)`.

@@ -29,11 +29,13 @@ mod item_models;
 mod real_items;
 mod recipes;
 mod recipes_data;
+mod redstone;
 mod render;
 mod saw;
 mod saw_recipes;
 mod value_settings;
 mod vault_hooks;
+mod windmills;
 mod vaults;
 mod world_kinetics;
 pub use engine::*;
@@ -128,6 +130,8 @@ struct CreateState {
     changed_blocks: Vec<[i32; 3]>,
     /// Stacks that broken brass tunnels were distributing.
     placing_vaults: Vec<vault_hooks::Placing>,
+    /// The blocks of windmills that just stopped or lost their bearing.
+    windmill_landings: Vec<windmills::Landing>,
     dropped_stacks: Vec<([i32; 3], engine::transport::Stack<ItemStack>)>,
     /// What a broken machine held.
     dropped_items: Vec<([i32; 3], HeldItem)>,
@@ -166,6 +170,7 @@ impl CreateState {
         self.fan_puffs.clear();
         fan_hooks::forget_world();
         vault_hooks::forget_world();
+        redstone::forget_world();
         self.placing_vaults.clear();
         crusher::forget_world();
         self.piston_cooldowns.clear();
@@ -214,6 +219,12 @@ impl CreateState {
         } else if panel.board == value_settings::Board::Arm {
             let mode = engine::mechanical_arm::SelectionMode::from_index(panel.hovered.value);
             self.pending_filters.push((panel.pos, funnel_hooks::FilterChange::ArmMode(mode)));
+        } else if panel.board == value_settings::Board::Windmill {
+            let change = funnel_hooks::FilterChange::WindmillDirection(panel.hovered.value);
+            self.pending_filters.push((panel.pos, change));
+        } else if panel.board == value_settings::Board::Interval {
+            let change = funnel_hooks::FilterChange::Interval(panel.hovered.row, panel.hovered.value);
+            self.pending_filters.push((panel.pos, change));
         } else {
             self.kinetics.set_motor_rpm(panel.pos, panel.hovered.to_rpm());
             self.kinetics.recompute();
@@ -724,6 +735,24 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     crafter_hooks::ID,
     arm_hooks::ID,
     vaults::ID,
+    windmills::ID,
+    "create:sail_frame",
+    "create:white_sail",
+    "create:orange_sail",
+    "create:magenta_sail",
+    "create:light_blue_sail",
+    "create:yellow_sail",
+    "create:lime_sail",
+    "create:pink_sail",
+    "create:gray_sail",
+    "create:light_gray_sail",
+    "create:cyan_sail",
+    "create:purple_sail",
+    "create:blue_sail",
+    "create:brown_sail",
+    "create:green_sail",
+    "create:red_sail",
+    "create:black_sail",
 ];
 
 /// Exact 1:1 Create 6.0.10 block placement backed by `create_engine::placement`
@@ -872,6 +901,7 @@ impl BlockPart for CreatePlacementPart {
             }
             "create:water_wheel"
             | "create:mechanical_drill"
+            | windmills::ID
             | "create:encased_fan" => {
                 let by_chute = (block == "create:encased_fan")
                     .then(|| chute_hooks::fan_facing(level, dest, face))
@@ -1013,6 +1043,12 @@ impl BlockPart for CreatePlacementPart {
                     s = ns;
                 }
             }
+            sail if engine::sail::material(sail).is_some() => {
+                // `SailBlock.getStateForPlacement`
+                if let Ok(ns) = s.with(&meta, "facing", look.opposite().name()) {
+                    s = ns;
+                }
+            }
             "create:mechanical_pump" => {
                 let facing = if sneaking { look } else { look.opposite() };
                 if let Ok(ns) = s.with(&meta, "facing", facing.name()) {
@@ -1083,6 +1119,11 @@ fn apply_block_change(
     let blaze = new.property(meta, "blaze").ok().flatten();
     let axis_along_first = new.property(meta, "axis_along_first").ok().flatten();
     let old_id = meta.name(old.block()).ok();
+    if dimension == LevelDimension::Overworld && (redstone::follows(id) || old_id.is_some_and(redstone::follows)) {
+        let receiver = new.property(meta, "receiver").ok().flatten() == Some("true");
+        let text = format!("{id}[facing={},receiver={receiver}]", facing.unwrap_or("north"));
+        redstone::set_state(pos, Some(&text));
+    }
     // The rest of the mod only simulates the first level, so belts do too.
     let belt = if id == "create:belt" {
         belts::BeltSegment::from_props(|key| new.property(meta, key).ok().flatten())
@@ -1104,6 +1145,8 @@ fn apply_block_change(
             if st.storage.crafters.set_state(pos, crafter) {
                 st.dropped_items.push((pos, HeldItem::new("create:crafter_slot_cover", 1)));
             }
+            let bearing = (id == windmills::ID).then(|| dir_from_str(facing.as_deref().unwrap_or("north")));
+            windmills::set_state(&mut st, pos, bearing);
             let vault = (id == vaults::ID).then(|| axis_from_str(axis.as_deref().unwrap_or("z")));
             let held = st.storage.vaults.set_state(pos, vault);
             st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
@@ -1241,6 +1284,10 @@ fn adopt_block(
                 if p.id == arm_hooks::ID {
                     let _ = arm_hooks::set_state(st, pos, Some(s.contains("ceiling=true")));
                 }
+                redstone::set_state(pos, Some(&s));
+                if p.id == windmills::ID {
+                    windmills::set_state(st, pos, p.facing.map(dir_from_str));
+                }
                 if let Some(axis) = vaults::axis_of(&s) {
                     st.storage.vaults.set_state(pos, Some(axis));
                 }
@@ -1286,6 +1333,7 @@ fn adopt_block(
                 if st.kinetics.nodes.remove(&pos).is_some() {
                     st.kinetics.dirty = true;
                 }
+                redstone::set_state(pos, None);
                 st.known_basins.remove(&pos);
                 st.burners.remove(&pos);
                 st.funnels.set_state(pos, None);
@@ -1316,6 +1364,8 @@ impl Hooks for CreateMod {
             registrar.attach_block_part(key, "create_funnel", Arc::clone(&funnel));
         }
         real_items::register(registrar);
+        windmills::register(registrar);
+        redstone::register(registrar);
         let tunnel: Arc<dyn BlockPart> = Arc::new(tunnel_hooks::TunnelPart);
         for id in tunnel_hooks::TUNNEL_BLOCKS {
             let key = registrar.block_key(id);
@@ -1455,6 +1505,8 @@ impl Hooks for CreateMod {
             render::draw_deployer_items(host, models, item_names, kinetics, storage, view, partial, event.draw);
             render::draw_crafters(host, models, item_names, kinetics, storage, view, partial, event.draw);
             render::draw_arms(host, models, item_names, kinetics, storage, arm_selection, view, partial, event.draw);
+            render::draw_windmills(host, models, item_names, storage, view, partial, event.draw);
+            render::draw_redstone(host, models, item_names, view, event.draw);
         }
         {
             let CreateState {
@@ -1789,6 +1841,11 @@ impl Hooks for CreateMod {
                 .map(|(pos, _)| pos)
                 .or_else(|| aimed_chute_slot(host))
                 .or_else(|| arm_hooks::aimed_slot(host).map(|(pos, ..)| pos))
+                .or_else(|| windmills::aimed_slot(host).map(|(pos, ..)| pos))
+                .or_else(|| match redstone::aimed(host)? {
+                    redstone::Aimed::Interval(pos) => Some(pos),
+                    redstone::Aimed::Tone(..) => None,
+                })
                 .or_else(|| {
                     aimed_tunnel_slot(host)
                         .filter(|(_, slot)| *slot == tunnel_hooks::TunnelClick::Mode)
@@ -1917,13 +1974,25 @@ impl Hooks for CreateMod {
                     let mode = st
                         .tunnels
                         .get(pos)
-                        .map(|t| (value_settings::Board::Tunnel, t.mode as i32))
+                        .map(|t| (value_settings::Board::Tunnel, 0, t.mode as i32))
                         .or_else(|| {
                             let arm = st.storage.arms.get(&pos)?;
-                            Some((value_settings::Board::Arm, arm.mode as i32))
+                            Some((value_settings::Board::Arm, 0, arm.mode as i32))
+                        })
+                        .or_else(|| {
+                            let mill = st.storage.windmills.get(&pos)?;
+                            Some((value_settings::Board::Windmill, 0, mill.direction as i32))
+                        })
+                        .or_else(|| {
+                            let (row, value) = redstone::redstone().diodes.get(&pos)?.setting();
+                            Some((value_settings::Board::Interval, row, value))
                         });
                     if !use_down {
-                        if mode.is_some() {
+                        if let Some((value_settings::Board::Interval, ..)) = mode {
+                            if let Some(player) = host.local_player() {
+                                redstone::redstone().clicked.push((pos, player.uuid()));
+                            }
+                        } else if mode.is_some() {
                             // `ScrollValueBehaviour` has no short interaction.
                         } else if let Some(player) = host.local_player() {
                             let change = funnel_hooks::FilterChange::Item {
@@ -1933,16 +2002,13 @@ impl Hooks for CreateMod {
                         }
                     } else if held_ticks < 5 {
                         st.value_ui.filter_hold = Some((pos, held_ticks + 1));
-                    } else if let Some((board, value)) = mode {
+                    } else if let Some((board, row, value)) = mode {
                         st.value_ui.panel = Some(Panel {
                             pos,
                             board,
                             label_width: 10.0,
                             ticks: 0,
-                            hovered: Setting {
-                                row: 0,
-                                value,
-                            },
+                            hovered: Setting { row, value },
                             sound_cooldown: 0,
                             saw_use_down: false,
                             initial_mouse: None,
@@ -2156,6 +2222,8 @@ impl Hooks for CreateMod {
                 value_settings::Board::Filter { .. }
                     | value_settings::Board::Tunnel
                     | value_settings::Board::Arm
+                    | value_settings::Board::Windmill
+                    | value_settings::Board::Interval
             ) {
                 panel.hovered = panel.board.scrolled(panel.hovered, dy > 0.0, shift);
                 panel.cursor_moved = false;
@@ -2302,6 +2370,26 @@ impl Hooks for CreateMod {
             && arm_hooks::aimed_slot(host).is_some()
         {
             value_settings::draw_hover_tip(event.draw, &["Distribution Method", "Click and hold to edit"]);
+        }
+
+        if s.starts_with(windmills::ID)
+            && !host.is_key_down("key.keyboard.left.shift")
+            && windmills::aimed_slot(host).is_some()
+        {
+            value_settings::draw_hover_tip(event.draw, &["Rotation Direction", "Click and hold to edit"]);
+        }
+
+        // `LinkRenderer` and `ScrollValueRenderer`
+        match redstone::aimed(host) {
+            Some(redstone::Aimed::Tone(pos, _, i)) => {
+                let set = redstone::redstone().links.get(&pos).is_some_and(|l| l.items[i].is_some());
+                let tip = if set { "Click with item to replace" } else { "Click with item to set" };
+                value_settings::draw_hover_tip(event.draw, &[["Frequency #1", "Frequency #2"][i], tip]);
+            }
+            Some(redstone::Aimed::Interval(_)) => {
+                value_settings::draw_hover_tip(event.draw, &["Redstone Interval", "Click and hold to edit"]);
+            }
+            None => {}
         }
 
         // `EdgeInteractionRenderer`: a wrench on the edge between two crafters.
@@ -2611,13 +2699,32 @@ impl Hooks for CreateMod {
                                 a.inputs.is_empty() && a.outputs.is_empty()
                             });
                             let sneaking = host.is_key_down("key.keyboard.left.shift");
+                            let mut hints: Vec<(&str, &str)> = Vec::new();
+                            if lost && !sneaking {
+                                hints.push(goggles_hud::ARM_HINT);
+                            }
+                            let mill = st.storage.windmills.get(&bpos);
+                            let error = mill.and_then(|m| m.error.clone());
+                            if let Some(mill) = mill.filter(|m| !sneaking && !m.mill.running()) {
+                                let ahead = tunnels::add(bpos, mill.facing.vector());
+                                let attached = host
+                                    .client_session()
+                                    .client_level()
+                                    .is_some_and(|l| !windmills::is_free(host, l, ahead));
+                                if attached {
+                                    hints.push(windmills::HINT);
+                                }
+                            }
+                            if let Some(error) = &error {
+                                hints.push((windmills::ERROR_TITLE, error));
+                            }
                             goggles_hud::draw_goggles_overlay(
                                 &mut st.goggles_hud,
                                 event.draw,
                                 goggles_key,
                                 &rec,
                                 wear,
-                                (lost && !sneaking).then_some(goggles_hud::ARM_HINT),
+                                &hints,
                             );
                         }
                     }
@@ -2744,6 +2851,28 @@ impl Hooks for CreateMod {
                     } else {
                         InteractionResult::Success
                     };
+                    return Flow::Cancel;
+                }
+                if let Some(click) = windmills::classify(
+                    &state_str, event.click.pos, held_id.as_deref(), sneaking, click_face, click_point,
+                ) {
+                    if click == windmills::Click::Direction
+                        && let Ok(mut st) = state().lock()
+                    {
+                        st.value_ui.filter_hold.get_or_insert((event.click.pos, 0));
+                    }
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
+                if let Some(click) = redstone::classify(
+                    &state_str, event.click.pos, held_id.as_deref(), sneaking, click_face, click_point,
+                ) {
+                    if click == redstone::Click::Interval
+                        && let Ok(mut st) = state().lock()
+                    {
+                        st.value_ui.filter_hold.get_or_insert((event.click.pos, 0));
+                    }
+                    *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
                 if vault_hooks::classify(&state_str, held_id.as_deref(), sneaking, Dir::from_vector(event.click.hit.face)).is_some() {
@@ -2972,6 +3101,23 @@ impl Hooks for CreateMod {
                 } else {
                     InteractionResult::Success
                 };
+                return Flow::Cancel;
+            }
+            if let Some(click) = windmills::classify(
+                &state_str, pos, held_id.as_deref(), sneaking, click_face, click_point,
+            ) {
+                let player = event.click.player;
+                windmills::click_server(
+                    server, level, pos, &state_str, held_id.as_deref(), click_point, player, click,
+                );
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if let Some(click) = redstone::classify(
+                &state_str, pos, held_id.as_deref(), sneaking, click_face, click_point,
+            ) {
+                redstone::click_server(server, level, pos, &state_str, event.click.player, click);
+                *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
             let vault_face = Dir::from_vector(event.click.hit.face);
@@ -3674,6 +3820,9 @@ impl Hooks for CreateMod {
         if event.level.dimension() != mod_api::DimensionKey::OVERWORLD {
             return;
         }
+        if state().lock().is_ok_and(|st| st.world_running) {
+            redstone::tick(host, event.level);
+        }
         if let Ok(mut st) = state().lock() {
             persistence::store(host, event.level, &mut st);
         }
@@ -3731,6 +3880,7 @@ impl CreateMod {
         let mut crafter_writes = crafter_hooks::CrafterWrites::default();
         let mut arm_writes = arm_hooks::ArmWrites::default();
         let mut vault_writes = vault_hooks::VaultWrites::default();
+        let mut windmill_writes = windmills::Writes::default();
         let mut fan_writes = fan_hooks::FanWrites::default();
         let mut crusher_writes = crusher::CrusherWrites::default();
         let mut basin_writes = basin_hooks::BasinWrites::default();
@@ -4078,6 +4228,7 @@ impl CreateMod {
             arm_hooks::tick(host, overworld, &mut st, &mut arm_writes, &mut funnel_writes);
             hopper_hooks::tick(host, overworld, &mut st);
             vault_hooks::tick(&mut st, &mut vault_writes);
+            windmills::tick(host, overworld, &mut st, &mut windmill_writes);
 
             // 11. Encased Fans.
             fan_hooks::tick(
@@ -4757,6 +4908,7 @@ impl CreateMod {
         crafter_hooks::apply_writes(host, overworld, crafter_writes);
         arm_hooks::apply_writes(host, overworld, arm_writes);
         vault_hooks::apply_writes(host, overworld, vault_writes);
+        windmills::apply_writes(host, overworld, windmill_writes);
         fan_hooks::apply_writes(host, overworld, fan_writes);
         crusher::apply_writes(host, overworld, crusher_writes);
         basin_hooks::apply_writes(host, overworld, basin_writes);

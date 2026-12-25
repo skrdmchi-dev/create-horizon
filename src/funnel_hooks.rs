@@ -1315,6 +1315,9 @@ pub enum FilterChange {
     TunnelItem { player: u128, side: Dir },
     TunnelMode(tunnels::Mode),
     ArmMode(crate::engine::mechanical_arm::SelectionMode),
+    WindmillDirection(i32),
+    /// Row and value of a pulse block's board.
+    Interval(i32, i32),
 }
 
 fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut FunnelWrites) {
@@ -1397,6 +1400,21 @@ fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut Funne
             FilterChange::ArmMode(mode) => {
                 if let Some(arm) = st.storage.arms.get_mut(&pos).filter(|a| a.mode != mode) {
                     arm.mode = mode;
+                    writes.amount_sounds.push(pos);
+                }
+            }
+            FilterChange::WindmillDirection(index) => {
+                if st.storage.windmills.get_mut(&pos).is_some_and(|m| m.set_direction(index)) {
+                    writes.amount_sounds.push(pos);
+                }
+            }
+            FilterChange::Interval(row, value) => {
+                let interval = crate::redstone::interval_of(row, value);
+                let changed = crate::redstone::redstone()
+                    .diodes
+                    .get_mut(&pos)
+                    .is_some_and(|d| d.set_interval(interval));
+                if changed {
                     writes.amount_sounds.push(pos);
                 }
             }

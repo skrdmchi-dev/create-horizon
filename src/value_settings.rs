@@ -47,6 +47,18 @@ impl Setting {
         if board == Board::Arm {
             return SelectionMode::from_index(self.value).label().to_owned();
         }
+        if board == Board::Windmill {
+            return ["Clockwise", "Counter-Clockwise"][self.value.clamp(0, 1) as usize].to_owned();
+        }
+        if board == Board::Interval {
+            // `BrassDiodeScrollValueBehaviour.formatSettings`
+            let value = self.value.max(1);
+            return match self.row {
+                0 => format!("{}t", value.max(2)),
+                1 => format!("0:{value:02}"),
+                _ => format!("{value}:00"),
+            };
+        }
         if let Board::Filter { max } = board {
             // `FilteringBehaviour.formatValue`
             return match self.row {
@@ -71,6 +83,10 @@ pub enum Board {
     Tunnel,
     /// The same for a Mechanical Arm.
     Arm,
+    /// The same for a Windmill Bearing.
+    Windmill,
+    /// `BrassDiodeScrollValueBehaviour.createBoard`
+    Interval,
 }
 
 impl Board {
@@ -80,20 +96,23 @@ impl Board {
             Self::Controller => "Targeted Speed in RPM",
             Self::Filter { .. } => "Extracted Amount",
             Self::Tunnel | Self::Arm => "Distribution Method",
+            Self::Windmill => "Rotation Direction",
+            Self::Interval => "Redstone Interval",
         }
     }
 
     fn rows(self) -> &'static [&'static str] {
         match self {
             Self::Filter { .. } => &["Up to", "Exactly"],
-            Self::Tunnel | Self::Arm => &["Select"],
+            Self::Tunnel | Self::Arm | Self::Windmill => &["Select"],
+            Self::Interval => &["Ticks", "Seconds", "Minutes"],
             _ => &["↺", "↻"],
         }
     }
 
     /// `ValueSettingsScreen.iconMode`
     fn icons(self) -> bool {
-        matches!(self, Self::Tunnel | Self::Arm)
+        matches!(self, Self::Tunnel | Self::Arm | Self::Windmill)
     }
 
     pub fn max(self) -> i32 {
@@ -101,6 +120,8 @@ impl Board {
             Self::Filter { max } => max,
             Self::Tunnel => Mode::ALL.len() as i32 - 1,
             Self::Arm => SelectionMode::ALL.len() as i32 - 1,
+            Self::Windmill => 1,
+            Self::Interval => 60,
             _ => 256,
         }
     }
@@ -108,7 +129,8 @@ impl Board {
     pub fn milestone(self) -> i32 {
         match self {
             Self::Filter { .. } => 16,
-            Self::Tunnel | Self::Arm => 1,
+            Self::Tunnel | Self::Arm | Self::Windmill => 1,
+            Self::Interval => 10,
             _ => 32,
         }
     }
@@ -223,7 +245,7 @@ impl Layout {
     fn coordinate(&self, s: Setting) -> [f32; 2] {
         let val = s.value.clamp(0, self.board.max());
         let y = (self.y + s.row * 11 + 5) as f32;
-        if matches!(self.board, Board::Filter { .. } | Board::Tunnel | Board::Arm) {
+        if !matches!(self.board, Board::Motor | Board::Controller) {
             // `getCoordinateOfValue`
             let interval = self.board.milestone();
             let mut x = (self.x + self.label + 18) as f32
@@ -243,8 +265,8 @@ impl Layout {
     }
 
     fn closest(&self, mouse: [f32; 2], shift: bool) -> Setting {
-        let one_row = self.board.rows().len() == 1;
-        let row = i32::from(!one_row && mouse[1] >= (self.y + 11) as f32);
+        let last = self.board.rows().len() as i32 - 1;
+        let row = ((mouse[1] - self.y as f32) / 11.0).floor().clamp(0.0, last as f32) as i32;
         let step = if shift { self.board.milestone() } else { 1 };
         let mut best = (f32::MAX, self.board.min());
         for i in 0..=self.board.max() / step {
@@ -505,6 +527,9 @@ pub fn draw_screen(
         let (x, y) = (coord[0] as i32 - 19 / 2, coord[1] as i32 - 7);
         draw_crop(draw, [0, 44], [x - 2, y - 3], [22, 20], CURSOR);
         let icon = match board {
+            Board::Windmill => {
+                format!("create:rotation_mode/{}", crate::windmills::DIRECTIONS[hovered.value.clamp(0, 1) as usize])
+            }
             Board::Arm => format!("create:arm_mode/{}", SelectionMode::from_index(hovered.value).icon()),
             _ => format!("create:tunnel_mode/{}", Mode::from_index(hovered.value).icon()),
         };
@@ -610,6 +635,9 @@ pub fn glyph_5x7(ch: char) -> [u8; 7] {
         '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
         '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
         '*' => [0b10100, 0b01000, 0b10100, 0b00000, 0b00000, 0b00000, 0b00000],
+        's' => [0b00000, 0b00000, 0b01111, 0b10000, 0b01110, 0b00001, 0b11110],
+        't' => [0b01000, 0b01000, 0b11100, 0b01000, 0b01000, 0b01000, 0b00100],
+        'm' => [0b00000, 0b00000, 0b11010, 0b10101, 0b10101, 0b10001, 0b10001],
         '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
         _ => [0; 7],
     }
