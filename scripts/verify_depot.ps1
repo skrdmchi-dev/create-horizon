@@ -57,6 +57,8 @@ function Ctl {
 # A window Windows has suspended draws nothing and takes no clicks: nothing seen after that counts.
 function Shot($name) {
     $reply = Ctl screenshot (Join-Path $out "$name.png")
+    # The game draws nothing while other windows cover it.
+    for ($i = 0; $i -lt 20 -and $reply -match "no frame was drawn"; $i++) { Start-Sleep -Seconds 3; $reply = Ctl screenshot (Join-Path $out "$name.png") }
     if ($reply -match "no frame was drawn") { Note "FAIL window suspended at $name, run again"; throw "The game window was suspended" }
     Note "shot $name"
 }

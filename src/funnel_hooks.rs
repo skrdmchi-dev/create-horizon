@@ -355,9 +355,6 @@ pub struct Target<'a> {
     changed: Vec<Pos>,
 }
 
-/// `BasinInventory` keeps nine stacks for input and nine for output.
-const BASIN_SLOTS: usize = 9;
-
 impl<'a> Target<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn find(
@@ -408,7 +405,6 @@ impl<'a> Target<'a> {
     fn held(&self, slot: usize) -> Option<&HeldItem> {
         match self.place {
             Place::Depot => self.storage.depots.get(&self.pos),
-            Place::Basin => self.storage.basins.get(&self.pos)?.items.get(slot),
             Place::Millstone => {
                 let mill = self.storage.millstones.get(&self.pos)?;
                 match slot {
@@ -446,11 +442,6 @@ impl<'a> Target<'a> {
                     self.storage.depots.remove(&self.pos);
                 }
             }
-            Place::Basin => {
-                if let Some(basin) = self.storage.basins.get_mut(&self.pos) {
-                    basin.items.retain(|h| h.count > 0);
-                }
-            }
             Place::Millstone => {
                 if let Some(mill) = self.storage.millstones.get_mut(&self.pos) {
                     mill.outputs.retain(|h| h.count > 0);
@@ -466,13 +457,8 @@ impl Slots<ItemStack> for Target<'_> {
         match &self.place {
             Place::Container(items) => items.size(self.host),
             Place::Depot | Place::Belt | Place::Chute | Place::Saw | Place::Crusher => 1,
+            Place::Basin => crate::basin_hooks::SLOTS,
             Place::Deployer => self.storage.deployers.get(&self.pos).map_or(0, |d| d.slots()),
-            Place::Basin => self
-                .storage
-                .basins
-                .get(&self.pos)
-                .map_or(0, |b| b.items.len())
-                .max(BASIN_SLOTS),
             Place::Millstone => 10,
         }
     }
@@ -490,6 +476,11 @@ impl Slots<ItemStack> for Target<'_> {
             }
             Place::Belt => self.belts.as_ref()?.stack_at(self.pos),
             Place::Chute => self.storage.chutes.get(self.pos)?.item.clone(),
+            Place::Basin => {
+                let item = self.storage.basins.get(&self.pos)?.core.item(slot)?;
+                let stack = to_stack(self.host, &make_stack(self.host, &item.key, 1)?)?;
+                Some(Stack { count: item.count, ..stack })
+            }
             Place::Deployer => to_stack(self.host, self.storage.deployers.get(&self.pos)?.slot(slot)?),
             _ => {
                 let held = self.held(slot).filter(|h| h.count > 0)?;
@@ -531,16 +522,12 @@ impl Slots<ItemStack> for Target<'_> {
             // `MillstoneInventoryHandler`: nothing comes out of the input.
             Place::Millstone if slot == 0 => 0,
             Place::Saw | Place::Crusher => 0,
+            Place::Basin => self.storage.basin(self.pos).take(slot, amount, simulate),
             _ => {
                 let n = self.held(slot).map_or(0, |h| h.count).min(amount);
                 if !simulate && n > 0 {
                     let held = match self.place {
                         Place::Depot => self.storage.depots.get_mut(&self.pos),
-                        Place::Basin => self
-                            .storage
-                            .basins
-                            .get_mut(&self.pos)
-                            .and_then(|b| b.items.get_mut(slot)),
                         _ => self
                             .storage
                             .millstones
@@ -601,28 +588,8 @@ impl Slots<ItemStack> for Target<'_> {
                 let Some(id) = self.plain_id(&stack.payload) else {
                     return 0;
                 };
-                let items = &mut self.storage.basins.entry(self.pos).or_default().items;
-                let known = items.iter().position(|h| h.count > 0 && h.item_id == id);
-                let empty = items
-                    .iter()
-                    .position(|h| h.count == 0)
-                    .unwrap_or(items.len());
-                if slot >= BASIN_SLOTS || known.unwrap_or(empty) != slot {
-                    return 0;
-                }
-                let have = known.map_or(0, |k| items[k].count);
-                let n = stack.count.min(stack.maximum.saturating_sub(have));
-                if !simulate && n > 0 {
-                    let held = HeldItem {
-                        item_id: id,
-                        count: have + n,
-                    };
-                    match items.get_mut(slot) {
-                        Some(old) => *old = held,
-                        None => items.push(held),
-                    }
-                }
-                n
+                let item = crate::engine::basin::Item { key: id, count: stack.count, maximum: stack.maximum };
+                stack.count - self.storage.basin(self.pos).put(slot, item, simulate).count
             }
             Place::Saw => {
                 let Some(id) = self.plain_id(&stack.payload) else {
@@ -1362,6 +1329,13 @@ fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut Funne
                     if !filter.up_to && filter.item.is_some() {
                         filter.count = filter.count.min(filter.max);
                     }
+                    writes.filter_sounds.push(pos);
+                    continue;
+                }
+                if st.known_basins.contains(&pos) && (held.is_none() || id.is_some()) {
+                    let basin = st.storage.basin(pos);
+                    basin.filter = id;
+                    basin.changed = true;
                     writes.filter_sounds.push(pos);
                     continue;
                 }

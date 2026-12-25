@@ -1,3 +1,5 @@
+mod basin_hooks;
+mod basin_recipes;
 mod belt_hooks;
 mod belts;
 mod chute_hooks;
@@ -119,6 +121,8 @@ struct CreateState {
     dropped_stacks: Vec<([i32; 3], engine::transport::Stack<ItemStack>)>,
     /// What a broken machine held.
     dropped_items: Vec<([i32; 3], HeldItem)>,
+    /// Item particles of Mixers and Presses: the item, where, and how fast.
+    basin_crumbs: Vec<(String, [f64; 3], [f64; 3])>,
     dropped_deployer_items: Vec<([i32; 3], ItemStack)>,
     /// Filter slot changes made on the client, applied by the next server tick.
     pending_filters: Vec<([i32; 3], funnel_hooks::FilterChange)>,
@@ -164,6 +168,7 @@ impl CreateState {
         self.changed_blocks.clear();
         self.dropped_stacks.clear();
         self.dropped_items.clear();
+        self.basin_crumbs.clear();
         self.dropped_deployer_items.clear();
         self.chute_crumbs.clear();
         self.pending_filters.clear();
@@ -553,18 +558,11 @@ fn depot_click(block: &str, held: Option<&str>, sneaking: bool, face: Dir) -> bo
     block == "create:depot" && face == Dir::Up && !(sneaking && held.is_some())
 }
 
-/// `SharedDepotBlockMethods.onUse`.
-fn use_depot(server: &mut dyn ServerHost, level: mod_api::LevelRef, pos: [i32; 3], player: u128, empty_handed: bool) {
-    let Some(p) = server.player(player) else { return };
-    let (top, outputs) = {
-        let Ok(mut st) = state().lock() else { return };
-        let top = st.storage.depots.remove(&pos).filter(|h| h.count > 0);
-        (top, st.storage.depot_outputs.remove(&pos).unwrap_or_default())
-    };
-    let center = pos.map(|v| f64::from(v) + 0.5);
-    let took = top.is_some();
+/// `placeItemBackInInventory`, except that it returns what found no room.
+fn give_items(server: &mut dyn ServerHost, player: u128, items: impl IntoIterator<Item = HeldItem>) -> Vec<HeldItem> {
+    let Some(p) = server.player(player) else { return items.into_iter().collect() };
     let mut left_over = Vec::new();
-    for old in top.into_iter().chain(outputs) {
+    for old in items {
         let Some(stack) = make_stack(server, &old.item_id, old.count) else { continue };
         let item = stack.item();
         let carried = |server: &dyn ServerHost| -> u32 {
@@ -578,6 +576,20 @@ fn use_depot(server: &mut dyn ServerHost, level: mod_api::LevelRef, pos: [i32; 3
             left_over.push(HeldItem { count: old.count - fitted, ..old });
         }
     }
+    left_over
+}
+
+/// `SharedDepotBlockMethods.onUse`.
+fn use_depot(server: &mut dyn ServerHost, level: mod_api::LevelRef, pos: [i32; 3], player: u128, empty_handed: bool) {
+    let Some(p) = server.player(player) else { return };
+    let (top, outputs) = {
+        let Ok(mut st) = state().lock() else { return };
+        let top = st.storage.depots.remove(&pos).filter(|h| h.count > 0);
+        (top, st.storage.depot_outputs.remove(&pos).unwrap_or_default())
+    };
+    let center = pos.map(|v| f64::from(v) + 0.5);
+    let took = top.is_some();
+    let left_over = give_items(server, player, top.into_iter().chain(outputs));
     // Read after that: what came back may have joined the held stack.
     let slot = p.selected_slot(server).map(|s| s as u32);
     // An empty hand puts nothing down, even when an item just landed in it.
@@ -1074,8 +1086,7 @@ fn apply_block_change(
                 below.above_basin = true;
             }
         } else {
-            st.known_basins.remove(&pos);
-            st.storage.basins.remove(&pos);
+            basin_hooks::removed(&mut st, pos);
             if let Some(below) = st.burners.get_mut(&[pos[0], pos[1] - 1, pos[2]]) {
                 below.above_basin = false;
             }
@@ -1370,8 +1381,6 @@ impl Hooks for CreateMod {
             host,
             &st.models,
             &st.storage,
-            &st.kinetics,
-            view,
             partial,
             event.draw,
         );
@@ -1379,6 +1388,7 @@ impl Hooks for CreateMod {
         {
             let CreateState { models, storage, .. } = &mut *st;
             render::draw_depot_items(host, models, storage, view, partial, event.draw);
+            render::draw_basins(host, models, storage, view, partial, event.draw);
         }
 
         // 3b. Render smoothly-sliding Mechanical Piston contraptions (head + poles + pushed blocks!)
@@ -1907,6 +1917,7 @@ impl Hooks for CreateMod {
         }
 
         // Emit real vanilla/Create item-crumb & water-splash particle bursts on Client!
+        basin_hooks::show_crumbs(host);
         for (origin, item_id, count, vortex) in item_bursts {
             if let Some(stack) = make_stack(host, &item_id, 1) {
                 if let Some(opts) = host.item_particle_options(&stack) {
@@ -2216,6 +2227,14 @@ impl Hooks for CreateMod {
             return;
         }
 
+        if let Some(pos) = basin_hooks::aimed_slot(host) {
+            if let Ok(st) = state().lock() {
+                let set = st.storage.basins.get(&pos).is_some_and(|b| b.filter.is_some());
+                let tip = if set { "Click with item to replace" } else { "Click with item to set" };
+                value_settings::draw_hover_tip(event.draw, &["Recipe Filter", tip]);
+            }
+        }
+
         // 2. Basin Contents Goggles Tooltip (`vid_actual` 02:29-02:51!)
         if parsed.id == "create:basin" {
             if let Ok(mut st) = state().lock() {
@@ -2506,6 +2525,19 @@ impl Hooks for CreateMod {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
+                if let Some(click) =
+                    basin_hooks::classify(&state_str, event.click.pos, held_id.as_deref(), sneaking, click_face, click_point)
+                {
+                    // A sponge is placed as a block when there is nothing to soak up.
+                    let dry = click == basin_hooks::BasinClick::Sponge
+                        && state().lock().is_ok_and(|st| {
+                            st.storage.basins.get(&event.click.pos).is_none_or(|b| b.first_fluid().is_none())
+                        });
+                    if !dry {
+                        *event.cancellation_result = InteractionResult::Success;
+                        return Flow::Cancel;
+                    }
+                }
                 if !sneaking && saw::hits_filter_slot(&state_str, event.click.pos, click_point) {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
@@ -2581,8 +2613,7 @@ impl Hooks for CreateMod {
             if !sneaking
                 && matches!(
                     parsed.id,
-                    "create:basin"
-                        | "create:item_drain"
+                    "create:item_drain"
                         | "create:fluid_tank"
                         | "create:creative_fluid_tank"
                         | "create:spout"
@@ -2595,31 +2626,6 @@ impl Hooks for CreateMod {
                         }
                         *event.cancellation_result = InteractionResult::Success;
                         return Flow::Cancel;
-                    }
-                    Some(item_id)
-                        if parsed.id == "create:basin"
-                            && !matches!(
-                                item_id,
-                                "create:wrench"
-                                    | "create:basin"
-                                    | "create:mechanical_mixer"
-                                    | "create:mechanical_press"
-                                    | "create:blaze_burner"
-                            ) =>
-                    {
-                        *event.cancellation_result = InteractionResult::Success;
-                        return Flow::Cancel;
-                    }
-                    None if parsed.id == "create:basin" => {
-                        let has_items = state()
-                            .lock()
-                            .ok()
-                            .and_then(|st| st.storage.basins.get(&event.click.pos).map(|b| !b.items.is_empty()))
-                            .unwrap_or(false);
-                        if has_items {
-                            *event.cancellation_result = InteractionResult::Success;
-                            return Flow::Cancel;
-                        }
                     }
                     _ => {}
                 }
@@ -2717,6 +2723,13 @@ impl Hooks for CreateMod {
                     event.click.stack,
                     click,
                 );
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if let Some(click) =
+                basin_hooks::classify(&state_str, pos, held_id.as_deref(), sneaking, click_face, click_point)
+                && basin_hooks::click_server(server, level, pos, event.click.player, held_id.as_deref(), click)
+            {
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
@@ -3178,165 +3191,6 @@ impl Hooks for CreateMod {
             }
         }
 
-        // 5. Basin: Water/Lava Bucket pouring, empty bucket filling, item insertion & extraction (`vid_actual` 02:28-02:53!)
-        if block_id == "create:basin" && !sneaking {
-            if let Ok(mut st) = state().lock() {
-                st.known_basins.insert(pos);
-                match held_id.as_deref() {
-                    Some("minecraft:water_bucket") => {
-                        st.last_basin_bucket_tick = st.tick_counter;
-                        let basin = st.storage.basins.entry(pos).or_default();
-                        let added = basin.add_fluid("minecraft:water", 1000);
-                        drop(st);
-                        if added {
-                            let _ = level.play_sound(
-                                server,
-                                "minecraft:item.bucket.empty",
-                                [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5],
-                                SoundSource::Blocks,
-                                1.0,
-                                1.0,
-                            );
-                            if let Some(p) = player.as_ref() {
-                                if !p.is_creative(server).unwrap_or(false) {
-                                    consume_held_in_survival(
-                                        server,
-                                        event.click.player,
-                                        "minecraft:water_bucket",
-                                    );
-                                    if let Some(empty) = make_stack(server, "minecraft:bucket", 1) {
-                                        let _ = p.give_stack(server, empty);
-                                    }
-                                }
-                            }
-                        }
-                        *event.cancellation_result = InteractionResult::Success;
-                        return Flow::Cancel;
-                    }
-                    Some("minecraft:lava_bucket") => {
-                        st.last_basin_bucket_tick = st.tick_counter;
-                        let basin = st.storage.basins.entry(pos).or_default();
-                        let added = basin.add_fluid("minecraft:lava", 1000);
-                        drop(st);
-                        if added {
-                            let _ = level.play_sound(
-                                server,
-                                "minecraft:item.bucket.empty_lava",
-                                [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5],
-                                SoundSource::Blocks,
-                                1.0,
-                                1.0,
-                            );
-                            if let Some(p) = player.as_ref() {
-                                if !p.is_creative(server).unwrap_or(false) {
-                                    consume_held_in_survival(
-                                        server,
-                                        event.click.player,
-                                        "minecraft:lava_bucket",
-                                    );
-                                    if let Some(empty) = make_stack(server, "minecraft:bucket", 1) {
-                                        let _ = p.give_stack(server, empty);
-                                    }
-                                }
-                            }
-                        }
-                        *event.cancellation_result = InteractionResult::Success;
-                        return Flow::Cancel;
-                    }
-                    Some("minecraft:bucket") => {
-                        let taken = st
-                            .storage
-                            .basins
-                            .get_mut(&pos)
-                            .and_then(|b| b.take_fluid(1000));
-                        if let Some(fid) = taken {
-                            st.last_basin_bucket_tick = st.tick_counter;
-                            drop(st);
-                            let (bucket_id, snd) = match fid.as_str() {
-                                "minecraft:lava" => {
-                                    ("minecraft:lava_bucket", "minecraft:item.bucket.fill_lava")
-                                }
-                                _ => ("minecraft:water_bucket", "minecraft:item.bucket.fill"),
-                            };
-                            let _ = level.play_sound(
-                                server,
-                                snd,
-                                [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5],
-                                SoundSource::Blocks,
-                                1.0,
-                                1.0,
-                            );
-                            if let Some(p) = player.as_ref() {
-                                if !p.is_creative(server).unwrap_or(false) {
-                                    consume_held_in_survival(
-                                        server,
-                                        event.click.player,
-                                        "minecraft:bucket",
-                                    );
-                                }
-                                if let Some(filled) = make_stack(server, bucket_id, 1) {
-                                    let _ = p.give_stack(server, filled);
-                                }
-                            }
-                            *event.cancellation_result = InteractionResult::Success;
-                            return Flow::Cancel;
-                        }
-                    }
-                    Some(item_id)
-                        if !matches!(
-                            item_id,
-                            "create:wrench"
-                                | "create:basin"
-                                | "create:mechanical_mixer"
-                                | "create:mechanical_press"
-                                | "create:blaze_burner"
-                        ) =>
-                    {
-                        let id_owned = item_id.to_owned();
-                        st.storage.basins.entry(pos).or_default().add_item(&id_owned, 1);
-                        drop(st);
-                        consume_held_in_survival(server, event.click.player, &id_owned);
-                        let _ = level.play_sound(
-                            server,
-                            "minecraft:entity.item.pickup",
-                            [pos[0] as f64 + 0.5, pos[1] as f64 + 0.6, pos[2] as f64 + 0.5],
-                            SoundSource::Blocks,
-                            0.3,
-                            1.2,
-                        );
-                        *event.cancellation_result = InteractionResult::Success;
-                        return Flow::Cancel;
-                    }
-                    None => {
-                        let popped = st
-                            .storage
-                            .basins
-                            .get_mut(&pos)
-                            .and_then(|b| b.items.pop());
-                        if let Some(held) = popped {
-                            drop(st);
-                            if let (Some(p), Some(stack)) =
-                                (player, make_stack(server, &held.item_id, held.count))
-                            {
-                                let _ = p.give_stack(server, stack);
-                            }
-                            let _ = level.play_sound(
-                                server,
-                                "minecraft:entity.item.pickup",
-                                [pos[0] as f64 + 0.5, pos[1] as f64 + 0.6, pos[2] as f64 + 0.5],
-                                SoundSource::Blocks,
-                                0.35,
-                                1.35,
-                            );
-                            *event.cancellation_result = InteractionResult::Success;
-                            return Flow::Cancel;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
         // 4d. Piston Extension Pole chain placement helper (`PistonExtensionPoleBlock.PlacementHelper`)
         if !sneaking
             && held_id.as_deref() == Some("create:piston_extension_pole")
@@ -3644,6 +3498,7 @@ impl CreateMod {
         let mut deployer_writes = deployer_hooks::DeployerWrites::default();
         let mut fan_writes = fan_hooks::FanWrites::default();
         let mut crusher_writes = crusher::CrusherWrites::default();
+        let mut basin_writes = basin_hooks::BasinWrites::default();
         let mut felled: Vec<([i32; 3], [i32; 3], String)> = Vec::new();
 
         // Snapshot all live dropped item entities ONCE for Basin pickup + Mechanical Press ground pressing!
@@ -3752,64 +3607,10 @@ impl CreateMod {
                     .tick(|new_heat| burner_state_updates.push((bpos, new_heat)));
             }
 
-            // 5. Automatic Dropped-Item Pickup into Basins (`vid_actual` 02:35-02:47!)
+            // 5. Basins, with what was dropped into them.
             let mut absorbed_indices: HashSet<usize> = HashSet::new();
-            for (idx, (ent, stack, epos)) in world_items.iter().enumerate() {
-                let candidates = [
-                    [
-                        epos[0].floor() as i32,
-                        epos[1].floor() as i32,
-                        epos[2].floor() as i32,
-                    ],
-                    [
-                        epos[0].floor() as i32,
-                        (epos[1] - 0.15).floor() as i32,
-                        epos[2].floor() as i32,
-                    ],
-                ];
-                let mut found_basin = None;
-                for cpos in candidates {
-                    let is_basin = st.known_basins.contains(&cpos)
-                        || overworld
-                            .block_state(host, cpos)
-                            .and_then(|b| host.block_state_string(b))
-                            .is_some_and(|s| s.starts_with("create:basin"));
-                    if is_basin {
-                        let fx = epos[0] - cpos[0] as f64;
-                        let fy = epos[1] - cpos[1] as f64;
-                        let fz = epos[2] - cpos[2] as f64;
-                        if (-0.08..=1.08).contains(&fx)
-                            && (-0.08..=1.08).contains(&fz)
-                            && (0.0..=1.25).contains(&fy)
-                        {
-                            st.known_basins.insert(cpos);
-                            found_basin = Some(cpos);
-                            break;
-                        }
-                    }
-                }
-                if let Some(basin_pos) = found_basin {
-                    if let Some(item_id) = resolve_item_with_state(host, &mut st, stack.item()) {
-                        st.storage
-                            .basins
-                            .entry(basin_pos)
-                            .or_default()
-                            .add_item(&item_id, stack.count());
-                        discards.push(*ent);
-                        absorbed_indices.insert(idx);
-                        sounds.push((
-                            "minecraft:entity.item.pickup",
-                            [
-                                basin_pos[0] as f64 + 0.5,
-                                basin_pos[1] as f64 + 0.6,
-                                basin_pos[2] as f64 + 0.5,
-                            ],
-                            0.25,
-                            1.35,
-                        ));
-                    }
-                }
-            }
+            basin_hooks::tick(host, overworld, &mut st, &world_items, &mut absorbed_indices, &mut basin_writes);
+            basin_hooks::tick_presses(host, &mut st);
 
             // 6. Mechanical Presses: BOTH Depots AND Dropped Ground Item Entities (`vid_actual` 01:20-01:25!)
             {
@@ -3838,7 +3639,8 @@ impl CreateMod {
                 let mut ground_match: Option<(usize, &str, u32)> = None;
                 // A belt two blocks down feeds the press itself (`belt_hooks::tick_belts`).
                 let over_belt = st.belts.segment(depot_pos).is_some();
-                if !has_depot_recipe && !over_belt {
+                let over_basin = st.known_basins.contains(&depot_pos);
+                if !has_depot_recipe && !over_belt && !over_basin {
                     for (idx, (_ent, stack, epos)) in world_items.iter().enumerate() {
                         if absorbed_indices.contains(&idx) {
                             continue;
@@ -3880,15 +3682,23 @@ impl CreateMod {
                     }
                 }
 
+                if press_action == PressAction::Finished {
+                    basin_hooks::press_completed(host, &mut st, ppos);
+                }
                 if press_action == PressAction::Press {
-                    let pitch = 1.2 + (rpm / 256.0).clamp(0.0, 1.0) * 0.4;
-                    sounds.push((
-                        "minecraft:block.anvil.land",
-                        [ppos[0] as f64 + 0.5, ppos[1] as f64 - 0.8, ppos[2] as f64 + 0.5],
-                        0.28,
-                        pitch,
-                    ));
-                    if has_depot_recipe {
+                    // `AllSoundEvents.MECHANICAL_PRESS_ACTIVATION`, and `..._ON_BELT`.
+                    let at = ppos.map(|v| f64::from(v) + 0.5);
+                    let pitch = 0.75 + rpm / 1024.0;
+                    let clangs = if over_belt {
+                        [("minecraft:block.wool.hit", 0.75, 1.0), ("minecraft:entity.item.break", 0.15, 0.75)]
+                    } else {
+                        [("minecraft:block.anvil.land", 0.0625, pitch), ("minecraft:entity.item.break", 0.25, pitch)]
+                    };
+                    sounds.extend(clangs.map(|(id, volume, pitch)| (id, at, volume, pitch)));
+                    let on_basin = st.kinetics.nodes.get(&ppos).is_some_and(|n| n.press_mode == PressMode::Basin);
+                    if on_basin {
+                        basin_hooks::press(host, &mut st, ppos);
+                    } else                     if has_depot_recipe {
                         if let Some(held) = st.storage.depots.get(&depot_pos).cloned() {
                             let center = depot_pos.map(|v| f64::from(v) + 0.5);
                             st.pending_item_particles.push((
@@ -4012,129 +3822,8 @@ impl CreateMod {
             );
             // Kept for after the lock: `finish_deferring`.
 
-            // 7. Mechanical Mixers: Exact Heated Check + Keep Output Inside Basin (`vid_actual` 02:47-02:53!)
-            let mixers: Vec<([i32; 3], f32)> = st
-                .kinetics
-                .nodes
-                .iter()
-                .filter(|(_, n)| n.block_id == "create:mechanical_mixer" && n.rpm.abs() >= 30.0)
-                .map(|(&p, n)| (p, n.rpm.abs()))
-                .collect();
-
-            for (mpos, rpm) in mixers {
-                let basin_pos = [mpos[0], mpos[1] - 2, mpos[2]];
-                let burner_pos = [mpos[0], mpos[1] - 3, mpos[2]];
-                let heated = st
-                    .burners
-                    .get(&burner_pos)
-                    .is_some_and(|b| b.burner.heat >= Heat::Kindled)
-                    || overworld
-                        .block_state(host, burner_pos)
-                        .and_then(|bs| host.block_state_string(bs))
-                        .map(|s| {
-                            s.contains("blaze=kindled")
-                                || s.contains("blaze=seething")
-                                || s.starts_with("minecraft:fire")
-                                || s.starts_with("minecraft:campfire")
-                        })
-                        .unwrap_or(false);
-
-                let has_recipe = st
-                    .storage
-                    .basins
-                    .get(&basin_pos)
-                    .and_then(|basin| recipes::mixing_result(basin, heated))
-                    .is_some();
-
-                let mut completed = false;
-                let mut submerged_mixing = false;
-                let hold_needed = ((512.0 / rpm.max(30.0)) * 2.5).clamp(14.0, 42.0) as u32;
-                if let Some(node) = st.kinetics.nodes.get_mut(&mpos) {
-                    if has_recipe {
-                        node.mixing = true;
-                        if node.mixer_progress < 1.0 {
-                            node.mixer_progress = (node.mixer_progress + 0.05).min(1.0);
-                        } else {
-                            submerged_mixing = true;
-                            node.mixer_hold_ticks += 1;
-                            if node.mixer_hold_ticks >= hold_needed {
-                                node.mixer_hold_ticks = 0;
-                                node.mixing = false;
-                                completed = true;
-                            }
-                        }
-                    } else {
-                        node.mixer_hold_ticks = 0;
-                        node.mixing = false;
-                        if node.mixer_progress > 0.0 {
-                            node.mixer_progress = (node.mixer_progress - 0.05).max(0.0);
-                        }
-                    }
-                }
-
-                // Emit Create's iconic swirling ingredient & water splash particles while submerged (`02_50_mixer_running.png`!)
-                if submerged_mixing && st.tick_counter % 2 == 0 {
-                    let origin = [
-                        basin_pos[0] as f64 + 0.5,
-                        basin_pos[1] as f64 + 0.85,
-                        basin_pos[2] as f64 + 0.5,
-                    ];
-                    let mut splash_items: Vec<String> = Vec::new();
-                    if let Some(basin) = st.storage.basins.get(&basin_pos) {
-                        for h in &basin.items {
-                            if h.count > 0 {
-                                splash_items.push(h.item_id.clone());
-                            }
-                        }
-                        if basin.fluid.as_ref().is_some_and(|(f, a)| f == "minecraft:water" && *a > 0)
-                        {
-                            splash_items.push("minecraft:blue_ice".to_owned());
-                        }
-                    }
-                    for item_id in splash_items {
-                        st.pending_item_particles.push((origin, item_id, 3, true));
-                    }
-                }
-
-                if completed {
-                    let matched = st
-                        .storage
-                        .basins
-                        .get(&basin_pos)
-                        .and_then(|basin| recipes::mixing_result(basin, heated));
-                    if let Some(m) = matched {
-                        if let Some(basin) = st.storage.basins.get_mut(&basin_pos) {
-                            for (in_id, mut need) in m.inputs {
-                                basin.items.retain_mut(|h| {
-                                    if h.item_id == in_id && need > 0 {
-                                        let take = h.count.min(need);
-                                        h.count -= take;
-                                        need -= take;
-                                    }
-                                    h.count > 0
-                                });
-                            }
-                            if let Some((_fid, fneed)) = m.fluid_input {
-                                let _ = basin.take_fluid(fneed);
-                            }
-                            // Exact 1:1 Create behavior (`vid_actual` 02:50-02:53):
-                            // output stays inside the Basin (visible in Goggles & right-click to collect)!
-                            if let Some((out_id, out_count)) = m.out_item {
-                                basin.add_item(out_id, out_count);
-                            }
-                            if let Some((out_fid, out_amt)) = m.out_fluid {
-                                let _ = basin.add_fluid(out_fid, out_amt);
-                            }
-                        }
-                        sounds.push((
-                            "minecraft:block.bubble_column.whirlpool_ambient",
-                            [mpos[0] as f64 + 0.5, mpos[1] as f64 - 1.2, mpos[2] as f64 + 0.5],
-                            0.65,
-                            if rpm < 65.0 { 0.85 } else { 1.4 },
-                        ));
-                    }
-                }
-            }
+            // 7. Mechanical Mixers.
+            basin_hooks::tick_mixers(host, &mut st, &mut basin_writes);
 
             // 8. Mechanical Drills: Exact `BlockBreakingKineticBlockEntity` cracking stages (0..9)
             //    + `DrillBlock.entityInside` player & mob damage (`getDamage(speed)`)!
@@ -4811,7 +4500,7 @@ impl CreateMod {
                                     c.fluid.as_ref().map(|(f, a)| (f.clone(), (*a).min(rate), false))
                                 }),
                                 2 => st.storage.basins.get(&src_p).and_then(|b| {
-                                    b.fluid.as_ref().map(|(f, a)| (f.clone(), (*a).min(rate), false))
+                                    b.first_fluid().map(|(f, a)| (f, a.min(rate), false))
                                 }),
                                 4 | 5 => src_world_f.map(|f| (f, rate, true)),
                                 _ => None,
@@ -4821,7 +4510,7 @@ impl CreateMod {
                                     let pushed = match dst_k {
                                         0 => st.storage.fluid_tanks.get_mut(&dst_p).is_some_and(|c| c.add_fluid(&fid, amt)),
                                         1 => st.storage.drains.get_mut(&dst_p).is_some_and(|c| c.add_fluid(&fid, amt)),
-                                        2 => st.storage.basins.entry(dst_p).or_default().add_fluid(&fid, amt),
+                                        2 => st.storage.basin(dst_p).fill(&fid, amt),
                                         3 => st.storage.spouts.get_mut(&dst_p).is_some_and(|sp| sp.tank.add_fluid(&fid, amt)),
                                         _ => false,
                                     };
@@ -4839,7 +4528,7 @@ impl CreateMod {
                                             }
                                             2 => {
                                                 if let Some(b) = st.storage.basins.get_mut(&src_p) {
-                                                    let _ = b.take_fluid(amt);
+                                                    b.drain(&fid, amt);
                                                 }
                                             }
                                             _ => {}
@@ -5004,6 +4693,7 @@ impl CreateMod {
         deployer_hooks::apply_writes(host, overworld, deployer_writes);
         fan_hooks::apply_writes(host, overworld, fan_writes);
         crusher::apply_writes(host, overworld, crusher_writes);
+        basin_hooks::apply_writes(host, overworld, basin_writes);
 
         for (bpos, new_heat) in burner_state_updates {
             if let Some(bs) = overworld.block_state(host, bpos) {

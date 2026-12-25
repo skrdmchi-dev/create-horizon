@@ -310,6 +310,64 @@ def write_air_spawn_values(create_assets: str) -> int:
     return 2
 
 
+def write_fluid_models(assets_root: str) -> None:
+    create_assets = os.path.join(assets_root, "create")
+    # Stitch custom fluid textures into terrain atlas
+    atlas_dst = os.path.join(assets_root, "minecraft", "atlases", "blocks.json")
+    os.makedirs(os.path.dirname(atlas_dst), exist_ok=True)
+    with open(atlas_dst, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "sources": [
+                    {"resource": "create:fluid/honey_still", "type": "single"},
+                    {"resource": "create:fluid/chocolate_still", "type": "single"},
+                    {"resource": "create:fluid/tea_still", "type": "single"},
+                    {"resource": "create:fluid/milk_still", "type": "single"},
+                ]
+            },
+            f,
+            separators=(",", ":"),
+        )
+
+    # Generate animated Basin fluid surface models
+    fluid_dir = os.path.join(create_assets, "models", "block", "fluid_surface")
+    os.makedirs(fluid_dir, exist_ok=True)
+    for fname, ftex, tinted in [
+        ("water", "minecraft:block/water_still", True),
+        ("lava", "minecraft:block/lava_still", False),
+        ("chocolate", "create:fluid/chocolate_still", False),
+        ("honey", "create:fluid/honey_still", False),
+        ("tea", "create:fluid/tea_still", False),
+        ("milk", "create:fluid/milk_still", False),
+    ]:
+        up_face = {"uv": [2, 2, 14, 14], "texture": "#fluid"}
+        side_face = {"uv": [2, 0, 14, 16], "texture": "#fluid"}
+        if tinted:
+            up_face["tintindex"] = 0
+            side_face["tintindex"] = 0
+        fmodel = {
+            "ambientocclusion": False,
+            "textures": {"fluid": ftex},
+            "elements": [
+                {
+                    "from": [2.02, 0.0, 2.02],
+                    "to": [13.98, 16.0, 13.98],
+                    "shade": False,
+                    "faces": {
+                        "up": up_face,
+                        "down": up_face,
+                        "north": side_face,
+                        "south": side_face,
+                        "east": side_face,
+                        "west": side_face,
+                    },
+                }
+            ],
+        }
+        with open(os.path.join(fluid_dir, f"{fname}.json"), "w", encoding="utf-8") as f:
+            json.dump(fmodel, f, separators=(",", ":"))
+
+
 def generate_item_models(_create_assets):
     """What every item is drawn with on belts, Depots and in slots."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -332,6 +390,16 @@ def main():
     if "--air" in sys.argv[1:]:
         n = write_air_spawn_values(os.path.join(repo_root, "assets", "create"))
         print(f"Wrote spawn values for {n} air particles")
+        return
+    if "--fluids" in sys.argv[1:]:
+        # `--fluids <Create source>`: the fluid models, and textures missing from `assets/`.
+        source = os.path.join(sys.argv[sys.argv.index("--fluids") + 1], "src/main/resources/assets/create/textures/fluid")
+        target = os.path.join(repo_root, "assets", "create", "textures", "fluid")
+        for path in (p for f in ("tea", "milk") for p in glob.glob(os.path.join(source, f + "_still.png*"))):
+            if not os.path.exists(os.path.join(target, os.path.basename(path))):
+                shutil.copy(path, target)
+        write_fluid_models(os.path.join(repo_root, "assets"))
+        print("Wrote the fluid models")
         return
     jar_path = find_create_jar(repo_root)
     if "--funnels" in sys.argv[1:]:
@@ -445,58 +513,9 @@ def main():
         with open(dst, "w", encoding="utf-8") as f:
             json.dump(body, f, separators=(",", ":"))
 
-    # Stitch custom fluid textures into terrain atlas
-    atlas_dst = os.path.join(assets_root, "minecraft", "atlases", "blocks.json")
-    os.makedirs(os.path.dirname(atlas_dst), exist_ok=True)
-    with open(atlas_dst, "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "sources": [
-                    {"resource": "create:fluid/honey_still", "type": "single"},
-                    {"resource": "create:fluid/chocolate_still", "type": "single"},
-                ]
-            },
-            f,
-            separators=(",", ":"),
-        )
+    write_fluid_models(assets_root)
 
-    # Generate animated Basin fluid surface models
-    fluid_dir = os.path.join(create_assets, "models", "block", "fluid_surface")
-    os.makedirs(fluid_dir, exist_ok=True)
-    for fname, ftex, tinted in [
-        ("water", "minecraft:block/water_still", True),
-        ("lava", "minecraft:block/lava_still", False),
-        ("chocolate", "create:fluid/chocolate_still", False),
-        ("honey", "create:fluid/honey_still", False),
-    ]:
-        up_face = {"uv": [2, 2, 14, 14], "texture": "#fluid"}
-        side_face = {"uv": [2, 0, 14, 16], "texture": "#fluid"}
-        if tinted:
-            up_face["tintindex"] = 0
-            side_face["tintindex"] = 0
-        fmodel = {
-            "ambientocclusion": False,
-            "textures": {"fluid": ftex},
-            "elements": [
-                {
-                    "from": [2.02, 0.0, 2.02],
-                    "to": [13.98, 16.0, 13.98],
-                    "shade": False,
-                    "faces": {
-                        "up": up_face,
-                        "down": up_face,
-                        "north": side_face,
-                        "south": side_face,
-                        "east": side_face,
-                        "west": side_face,
-                    },
-                }
-            ],
-        }
-        with open(os.path.join(fluid_dir, f"{fname}.json"), "w", encoding="utf-8") as f:
-            json.dump(fmodel, f, separators=(",", ":"))
-
-    print(f"  Generated {generate_item_models(create_assets)} 3D extruded item/ore models + 4 fluid surface models")
+    print(f"  Generated {generate_item_models(create_assets)} item models + the fluid surface models")
     print(f"  Generated {generate_belt_frames(create_assets)} belt scroll models")
     print(f"  Wrote {import_tunnels(jar_path, create_assets)} tunnel and belt casing files")
     print("Done! You can now build with `horizon-launcher native-build . ...`")

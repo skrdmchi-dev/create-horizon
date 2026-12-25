@@ -88,6 +88,8 @@ pub struct CreateModels {
     pub fluid_lava: Option<ModelRef>,
     pub fluid_chocolate: Option<ModelRef>,
     pub fluid_honey: Option<ModelRef>,
+    pub fluid_tea: Option<ModelRef>,
+    pub fluid_milk: Option<ModelRef>,
     /// By item id: `item_models::ITEMS`, resolved.
     item_looks: HashMap<&'static str, ItemLook>,
     pub funnel_flap: Option<ModelRef>,
@@ -197,6 +199,8 @@ pub const STANDALONE_MODEL_IDS: &[&str] = &[
     "create:block/fluid_surface/lava",
     "create:block/fluid_surface/chocolate",
     "create:block/fluid_surface/honey",
+    "create:block/fluid_surface/tea",
+    "create:block/fluid_surface/milk",
     "minecraft:block/andesite",
     // Common vanilla & Create blocks preloaded for smooth sliding Mechanical Piston contraptions!
     "minecraft:block/gold_block",
@@ -359,6 +363,8 @@ impl CreateModels {
         self.fluid_lava = get("create:block/fluid_surface/lava");
         self.fluid_chocolate = get("create:block/fluid_surface/chocolate");
         self.fluid_honey = get("create:block/fluid_surface/honey");
+        self.fluid_tea = get("create:block/fluid_surface/tea");
+        self.fluid_milk = get("create:block/fluid_surface/milk");
         self.item_looks = item_models::ITEMS
             .iter()
             .filter_map(|&(item, model, tint, displays, flags)| {
@@ -738,21 +744,16 @@ pub fn draw_kinetics(
                     world_spin_y(Dir::Up, cog_deg, [0.0; 3]),
                     light,
                 ));
-                // Exact 1:1 `MechanicalMixerBlockEntity.java:80` + `MechanicalMixerRenderer.java:48,55`:
-                // `renderedHeadOffset = offset + 7/16` (`-0.4375` at rest, `-1.4375` when mixing!)
-                // Eased like `getRenderedHeadOffset`: `(1 - cos(pi * t)) / 2` over 20 ticks.
-                let t = rec.prev_mixer_progress
-                    + (rec.mixer_progress - rec.prev_mixer_progress) * partial;
-                let drop = -((1.0 - (t * std::f32::consts::PI).cos()) / 2.0 + 7.0 / 16.0);
+                // `MechanicalMixerRenderer`
+                let drop = -rec.mixer.rendered_head_offset(partial, f32::cos);
                 let below_light = sample_light(host, client_level, [pos[0], pos[1] - 1, pos[2]]);
                 mixer_poles.push(make_instance(
                     pos,
                     world_spin_y(Dir::Up, 0.0, [0.0, drop, 0.0]),
                     below_light,
                 ));
-                // Exact `getRenderedHeadRotationSpeed`: `speed / 2` idle, `speed * 2` when mixing!
-                let head_spin_mult = if rec.mixing { 2.0 } else { 0.5 };
-                let head_deg = create_angle(time_ticks, rec.rpm * head_spin_mult * 2.0, 0.0);
+                let speed = rec.mixer.rendered_rotation_speed(rec.rpm);
+                let head_deg = create_angle(time_ticks, speed * 2.0, 0.0);
                 mixer_heads.push(make_instance(
                     pos,
                     world_spin_y(Dir::Up, head_deg, [0.0, drop, 0.0]),
@@ -1264,157 +1265,19 @@ fn push_mini_box(out: &mut Vec<WorldQuad>, c: [f64; 3], half: [f64; 3], color: u
     );
 }
 
-/// Render fluid surfaces (Water/Lava) and REAL 3D textured item models (with colored 3D ingot fallback)
-/// resting/swirling inside every `create:basin` and on every `create:depot`!
+/// The fluids in Item Drains, Fluid Tanks and Spouts, and the Spouts' nozzles.
 pub fn draw_storage_contents(
     host: &dyn ClientHost,
     models: &CreateModels,
     storage: &MachineStorage,
-    kinetics: &KineticWorld,
-    view: &WorldRenderView,
     partial: f32,
     draw: &mut dyn WorldDrawContext,
 ) {
-    let mut quads = Vec::new();
-    let mut model_batches: HashMap<ModelRef, Vec<ModelInstance>> = HashMap::new();
     let mut fluid_water_insts = Vec::new();
     let mut fluid_lava_insts = Vec::new();
     let mut fluid_choc_insts = Vec::new();
     let mut fluid_honey_insts = Vec::new();
-    let time = view.game_time as f64 + view.partial_tick as f64;
     let client_level = host.client_session().client_level();
-
-    for (&pos, basin) in &storage.basins {
-        let dx = pos[0] as f64 + 0.5 - view.camera[0];
-        let dy = pos[1] as f64 + 0.5 - view.camera[1];
-        let dz = pos[2] as f64 + 0.5 - view.camera[2];
-        if dx * dx + dy * dy + dz * dz > 64.0 * 64.0 {
-            continue;
-        }
-        let light = sample_light(host, client_level, pos);
-        let top_light = sample_light(host, client_level, [pos[0], pos[1] + 1, pos[2]]);
-
-        // Swirl items around inside the Basin while the Mechanical Mixer above is mixing!
-        let mixer_pos = [pos[0], pos[1] + 2, pos[2]];
-        let swirl = kinetics
-            .nodes
-            .get(&mixer_pos)
-            .filter(|m| m.block_id == "create:mechanical_mixer" && m.mixing)
-            .map(|m| time * (m.rpm.abs() as f64 / 32.0) * 0.28)
-            .unwrap_or(0.0);
-
-        // 1. Exact `BasinRenderer.java` lines 124-150: REAL animated Minecraft/Create fluid volume!
-        //    `fluidLevel = 1 - (1 - clamp(units/2000, 0, 1))^2`, `yMax = 0.125 + 0.75 * fluidLevel`
-        //    For 1,000mB water: `yMax = 0.6875` (11/16, recessed cleanly inside the dark Basin walls!).
-        let fluid_y_max = if let Some((fluid_id, amt)) = &basin.fluid {
-            if *amt > 0 {
-                let frac = (*amt as f32 / 2000.0).clamp(0.0, 1.0);
-                let curved = 1.0 - (1.0 - frac) * (1.0 - frac);
-                let y_max = 0.125 + 0.75 * curved;
-                let h = (y_max - 0.125).max(0.02);
-                let xf = [
-                    1.0, 0.0, 0.0, 0.0,
-                    0.0, h,   0.0, 0.125,
-                    0.0, 0.0, 1.0, 0.0,
-                ];
-                let make_fluid = |color: u32, fl: LightCoords| {
-                    let mut inst = ModelInstance::new(
-                        [pos[0] as f64, pos[1] as f64, pos[2] as f64],
-                        xf,
-                        color,
-                        fl,
-                        Overlay::NONE,
-                    );
-                    inst.color = color;
-                    inst
-                };
-                match fluid_id.as_str() {
-                    "minecraft:water" => {
-                        if models.fluid_water.is_some() {
-                            fluid_water_insts.push(make_fluid(0xD43F_76E4, top_light));
-                        }
-                    }
-                    "minecraft:lava" => {
-                        if models.fluid_lava.is_some() {
-                            fluid_lava_insts.push(make_fluid(0xFFFF_FFFF, LightCoords::FULL_BRIGHT));
-                        }
-                    }
-                    "create:chocolate" => {
-                        if models.fluid_chocolate.is_some() {
-                            fluid_choc_insts.push(make_fluid(0xFFFF_FFFF, top_light));
-                        }
-                    }
-                    "create:honey" => {
-                        if models.fluid_honey.is_some() {
-                            fluid_honey_insts.push(make_fluid(0xE8FF_FFFF, top_light));
-                        }
-                    }
-                    _ => {
-                        if models.fluid_water.is_some() {
-                            fluid_water_insts.push(make_fluid(0xD43F_76E4, top_light));
-                        }
-                    }
-                }
-                y_max as f64
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
-
-        // 2. Exact `BasinRenderer.java` lines 37-86: compact `GROUND`-scaled (`0.38`) items tilted at
-        //    Create's exact `65°` from vertical (`-25°` off horizontal), bobbing gently right at the
-        //    animated water surface (`y = 0.2 + clamp(fluidLevel - 0.3, 0.125, 0.6) + 0.125 + bob`)!
-        let level = (fluid_y_max - 0.3).clamp(0.125, 0.6);
-        let n_items = basin.items.iter().filter(|h| h.count > 0).count();
-        let mut idx = 0usize;
-        for h in &basin.items {
-            if h.count == 0 {
-                continue;
-            }
-            let angle_part = std::f64::consts::TAU / (n_items.max(1) as f64);
-            let angle = idx as f64 * angle_part + swirl;
-            let rad = if n_items <= 1 { 0.0 } else { 0.125 };
-            let lx = 0.5 + angle.cos() * rad;
-            let lz = 0.5 + angle.sin() * rad;
-            let bob = if fluid_y_max > 0.0 {
-                ((time / 12.0 + angle).sin() + 1.5) / 32.0
-            } else {
-                0.0
-            };
-            let base_y = 0.2 + level + 0.125 + bob;
-            let copies = (1 + h.count / 8).min(3);
-            if let Some(look) = models.item_look(&h.item_id) {
-                for c in 0..copies {
-                    let jitter_x = if c == 0 { 0.0 } else { ((c as f64 * 1.9).cos()) * 0.04 };
-                    let jitter_y = c as f64 * 0.035;
-                    let jitter_z = if c == 0 { 0.0 } else { ((c as f64 * 2.3).sin()) * 0.04 };
-                    let pose = Pose::IDENTITY
-                        .translate([(lx + jitter_x) as f32, (base_y + jitter_y) as f32, (lz + jitter_z) as f32])
-                        .rotate(Axis::Y, angle.to_degrees() as f32 + 35.0)
-                        .rotate(Axis::X, 65.0);
-                    model_batches
-                        .entry(look.model)
-                        .or_default()
-                        .push(look.at(pos, pose, Display::Ground, top_light));
-                }
-            } else {
-                let col = item_color(&h.item_id);
-                for c in 0..copies {
-                    let cy = pos[1] as f64 + base_y + c as f64 * 0.05;
-                    push_mini_box(
-                        &mut quads,
-                        [pos[0] as f64 + lx, cy, pos[2] as f64 + lz],
-                        [0.10, 0.03, 0.065],
-                        col,
-                    );
-                }
-            }
-            idx += 1;
-        }
-        let _ = light;
-    }
 
     // Helper to push an animated terrain-atlas fluid cuboid into the right batch
     let mut push_fluid_box = |pos: [i32; 3],
@@ -1618,14 +1481,6 @@ pub fn draw_storage_contents(
     submit(draw, models.spout_top, &spout_tops);
     submit(draw, models.spout_middle, &spout_middles);
     submit(draw, models.spout_bottom, &spout_bottoms);
-
-    for (model, instances) in model_batches {
-        let _ = draw.draw_model_instances(model, &instances);
-    }
-
-    if !quads.is_empty() {
-        let _ = draw.quads(&quads);
-    }
 }
 
 /// Draw Create 6.0.10's clean warm-amber translucent Placement Helper ghost preview
@@ -2026,6 +1881,145 @@ pub fn draw_deployer_items(
         {
             let filled = storage.deployers.get(&pos).is_some_and(|d| d.filter.is_some());
             push_slot_corners(&mut quads, pos, slot_pose(slot), filled);
+        }
+    }
+    if !quads.is_empty() {
+        let _ = draw.quads(&quads);
+    }
+}
+
+/// `BasinRenderer`: what a Basin holds, what is on its way out of the spout, and its filter.
+pub fn draw_basins(
+    host: &dyn ClientHost,
+    models: &mut CreateModels,
+    storage: &MachineStorage,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    use crate::basin_hooks::{OUTPUT_TIME, SLOTS, hits_slot, slot};
+    let level = host.client_session().client_level();
+    let time = (view.game_time % 72_000) as f32 + view.partial_tick;
+    let mut batches: Vec<(ModelRef, Vec<ModelInstance>)> = Vec::new();
+    let mut fluids: Vec<(ModelRef, Vec<ModelInstance>)> = Vec::new();
+    let mut quads = Vec::new();
+    fn push(batches: &mut Vec<(ModelRef, Vec<ModelInstance>)>, model: ModelRef, instance: ModelInstance) {
+        match batches.iter_mut().find(|(m, _)| *m == model) {
+            Some((_, list)) => list.push(instance),
+            None => batches.push((model, vec![instance])),
+        }
+    }
+    for (&pos, basin) in &storage.basins {
+        let away: f64 = (0..3).map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).sum();
+        // `getViewDistance`
+        if away > 16.0 * 16.0 {
+            continue;
+        }
+        let light = sample_light(host, level, pos);
+        let mut item = |id: &str, pose: Pose| {
+            match models.item_look(id) {
+                Some(look) => push(&mut batches, look.model, look.at(pos, pose, Display::Ground, light)),
+                None => push_filter_box(&mut quads, pos, pose, id),
+            }
+        };
+
+        let drawn = basin.drawn_fluids(partial);
+        let total: f32 = drawn.iter().map(|f| f.1).sum();
+        let empty = 1.0 - (total / 2000.0).clamp(0.0, 1.0);
+        let surface = if total < 1.0 { 0.0 } else { 2.0 / 16.0 + 12.0 / 16.0 * (1.0 - empty * empty) };
+
+        let stacks: Vec<_> = (0..SLOTS).filter_map(|s| basin.core.item(s)).collect();
+        let [before, now] = basin.rotation;
+        let bowl = Pose::IDENTITY
+            .translate([0.5, 0.2, 0.5])
+            .rotate(Axis::Y, before + (now - before) * partial);
+        // `Vec3i.hashCode`
+        let seed = pos[2].wrapping_mul(31).wrapping_add(pos[1]).wrapping_mul(31).wrapping_add(pos[0]);
+        let mut random = JavaRandom::new(i64::from(seed));
+        let ring = if stacks.len() == 1 { 0.0 } else { 0.125 };
+        for (i, stack) in stacks.iter().enumerate() {
+            let turn = 360.0 / stacks.len() as f32 * (stacks.len() - i) as f32;
+            let mut pose = bowl;
+            if surface > 0.0 {
+                // The angle goes in as if it were radians, as in Create.
+                pose = pose.translate([0.0, ((time / 12.0 + turn).sin() + 1.5) / 32.0, 0.0]);
+            }
+            let pose = pose
+                .rotate(Axis::Y, turn)
+                .translate([ring, (surface - 0.3).clamp(0.125, 0.6), 0.0])
+                .rotate(Axis::Y, 35.0)
+                .rotate(Axis::X, 65.0);
+            for _ in 0..=stack.count / 8 {
+                let by = [0; 3].map(|_| (random.next_float() - 0.5) * 2.0 / 16.0);
+                item(&stack.key, pose.translate(by));
+            }
+        }
+        if let Some(side) = basin.facing {
+            let out = side.vector().map(|v| v as f32);
+            // A Basin beside the spout, not the one it pours into, as in Create.
+            let beside = [pos[0] + side.vector()[0], pos[1], pos[2] + side.vector()[2]];
+            for (id, ticks) in &basin.leaving {
+                let progress = 1.0 - (f32::from(*ticks) - partial) / f32::from(OUTPUT_TIME);
+                if progress > 0.35 && !storage.basins.contains_key(&beside) {
+                    continue;
+                }
+                let far = 0.55 + progress * 0.5;
+                let fall = (-(progress * progress * 2.0)).max(-0.55);
+                let pose = Pose::IDENTITY
+                    .translate([0.5 + out[0] * far, fall, 0.5 + out[2] * far])
+                    .rotate(Axis::Y, crate::funnels::horizontal_angle(side))
+                    .rotate(Axis::X, progress * 180.0);
+                item(id, pose);
+            }
+        }
+        if let Some(id) = basin.filter.as_deref().filter(|_| away <= 100.0) {
+            let look = models.item_look(id);
+            for side in crate::tunnels::HORIZONTAL {
+                let slot = slot_pose(slot(side));
+                match look {
+                    Some(look) => {
+                        let light = sample_face_light(host, level, pos, side);
+                        push(&mut batches, look.model, filter_copy(&look, id, pos, slot, light));
+                    }
+                    None => push_filter_box(&mut quads, pos, slot, id),
+                }
+            }
+        }
+
+        let mut from = 0.0;
+        for (fluid, amount) in drawn {
+            let (model, color) = match fluid {
+                "minecraft:lava" => (models.fluid_lava, 0xFFFF_FFFF),
+                "minecraft:milk" => (models.fluid_milk, 0xFFFF_FFFF),
+                "create:chocolate" => (models.fluid_chocolate, 0xFFFF_FFFF),
+                "create:honey" => (models.fluid_honey, 0xE8FF_FFFF),
+                "create:tea" => (models.fluid_tea, 0xFFFF_FFFF),
+                _ => (models.fluid_water, 0xD43F_76E4),
+            };
+            let share = (amount / total).clamp(0.0, 1.0);
+            // The model fills the bowl from 2/16 to 14/16.
+            let x = 2.0 / 16.0 * (1.0 - share) + 12.0 / 16.0 * from;
+            from += share;
+            let Some(model) = model else { continue };
+            let bright = if fluid == "minecraft:lava" { LightCoords::FULL_BRIGHT } else { light };
+            let at = [share, 0.0, 0.0, x, 0.0, surface - 2.0 / 16.0, 0.0, 2.0 / 16.0, 0.0, 0.0, 1.0, 0.0];
+            let mut instance = make_instance(pos, at, bright);
+            instance.color = color;
+            push(&mut fluids, model, instance);
+        }
+    }
+    for (model, instances) in batches.iter().chain(&fluids) {
+        let _ = draw.draw_model_instances(*model, instances);
+    }
+    if let Some(mod_api::CrosshairTarget::Block { pos, hit, state, .. }) = host.crosshair_target() {
+        let pos = [pos.x, pos.y, pos.z];
+        let state = host.block_state_string(state).unwrap_or_default();
+        if let Some(side) = Dir::from_vector(hit.face)
+            && !host.is_key_down("key.keyboard.left.shift")
+            && hits_slot(&state, pos, side, hit.point)
+        {
+            let filled = storage.basins.get(&pos).is_some_and(|b| b.filter.is_some());
+            push_slot_corners(&mut quads, pos, slot_pose(slot(side)), filled);
         }
     }
     if !quads.is_empty() {

@@ -216,8 +216,8 @@ try {
     Click 14 120 2 up
     Item 14.5 121.2 2.5 "minecraft:sand" 3
     Stand 17.5 121 5
-    Ctl select minecraft:wheat | Out-Null
-    Click 16 120 2 up
+    # Create's Millstone takes nothing by hand.
+    Item 16.5 121.2 2.5 "minecraft:wheat" 3
     Ctl select minecraft:coal | Out-Null
     Click 18 120 2 up
     Ctl select 9 | Out-Null

@@ -500,18 +500,7 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
                 }
             }
             "create:basin" => {
-                let basin = self.storage.basins.entry(pos).or_default();
-                // BasinInventory: 9 stacks.
-                let known = basin.items.iter().find(|h| h.item_id == id);
-                let room = known.map_or(basin.items.len() < 9, |h| {
-                    h.count + left.count <= left.maximum
-                });
-                if room {
-                    if !simulate {
-                        basin.add_item(&id, left.count);
-                    }
-                    left.count = 0;
-                }
+                left.count = self.storage.basin(pos).insert(&id, left.count, left.maximum, simulate);
             }
             crate::millstone::ID => {
                 let mill = self.storage.millstones.entry(pos).or_default();
