@@ -71,6 +71,14 @@ pub trait Category: Send + Sync {
     /// The blocks/items that do this kind of recipe (JEI's catalysts): a lookup of their
     /// uses lists the whole category.
     fn catalysts(&self) -> &'static [&'static str];
+    /// A second item, drawn small over the tab's icon (Create's `DoubleItemIcon`).
+    fn small_icon(&self) -> Option<&'static str> {
+        None
+    }
+    /// The translation key the catalysts are named by here, when not their own.
+    fn catalyst_name(&self) -> Option<&'static str> {
+        None
+    }
     /// The recipe's size in GUI pixels.
     fn size(&self) -> (f32, f32);
     /// Where a recipe of this shape's slots and decorations go.
@@ -98,6 +106,7 @@ impl Registry {
         r.register(Box::new(Anvil));
         r.register(Box::new(Information));
         r.register(Box::new(ItemTags));
+        crate::jei::create::register(&mut r);
         r
     }
     /// Adds a category (a later plugin API's entry point). A uid already present is replaced.
@@ -611,7 +620,7 @@ mod tests {
     fn registry_orders_and_finds_catalysts() {
         let r = Registry::vanilla();
         assert_eq!(r.get(0).uid(), "minecraft:crafting");
-        assert_eq!(r.len(), 12, "vanilla categories plus Information and Item Tags (no brewing since 0.4.8)");
+        assert_eq!(r.len(), 35, "Create's 23 after the vanilla categories plus Information and Item Tags (no brewing since 0.4.8)");
         assert_eq!(r.get(9).uid(), "minecraft:anvil");
         assert!(r.catalyst_of("minecraft:chipped_anvil").contains(&9));
         assert!(r.catalyst_of("minecraft:brewing_stand").is_empty());

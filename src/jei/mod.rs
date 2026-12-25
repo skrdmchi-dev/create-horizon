@@ -19,11 +19,14 @@ use mod_api::*;
 mod bookmarks;
 mod cheat;
 mod completion;
+mod create;
+mod create_recipes;
 mod config;
 mod keys;
 mod drag;
 mod index;
 mod layout;
+mod models;
 mod recipe_gui;
 mod recipes;
 mod search;
@@ -127,7 +130,7 @@ impl Subject {
         Disp { key: self.key, stack: self.stack.clone(), count: 1, sub: self.sub.clone() }
     }
     fn name(&self, host: &dyn ClientHost) -> String {
-        self.stack.clone().or_else(|| ItemStack::new(self.key, 1)).map(|s| host.hover_name(&s)).unwrap_or_default()
+        create::disp_name(host, &self.disp())
     }
 }
 
@@ -148,6 +151,7 @@ fn subject_from_uid(host: &dyn Host, uid: &str) -> Option<Subject> {
     let key = Identifier::parse(id).ok().and_then(|i| host.item_key(&i))?;
     match comps {
         None => Some(Subject::plain(key)),
+        Some(c) if create::fluid_of(Some(c)).is_some() => create::fluid_disp(host, create::fluid_of(Some(c))?, 1).map(|d| Subject::of(&d)),
         Some(c) => {
             let stack = host.item_from_snbt(&subtypes::stack_snbt(id, c, 1))?;
             Some(Subject { key, sub: Some(c.to_string()), stack: Some(stack) })
@@ -335,6 +339,8 @@ struct State {
     want_tabs: bool,
     /// The list is in a stand-in order while the tabs for the by-type order are read.
     sort_waiting: bool,
+    /// The machines of Create's pages.
+    models: models::Models,
 }
 
 /// 0.4.3: a lookup waiting for its (unfinished) recipe reading.
@@ -426,6 +432,7 @@ impl State {
             want_tooltips: false,
             want_tabs: false,
             sort_waiting: false,
+            models: models::Models::default(),
         }
     }
 
@@ -676,7 +683,15 @@ impl State {
     /// A cheat click on `key`: give `count` (the server deletes the cursor stack instead
     /// when there is one).
     fn cheat_give(&mut self, host: &dyn ClientHost, subject: &Subject, count: u32, uses: bool) {
-        let item = subject.uid(host);
+        // A fluid is given in what holds it.
+        let item = match (create::fluid_of(subject.sub.as_deref()), &subject.stack) {
+            (Some(f), Some(_)) => {
+                let (bottle, potion) = f.split_once('/').unwrap_or((f, ""));
+                subtypes::uid(bottle, Some(&subtypes::potion(potion)))
+            }
+            (Some(_), None) => subject.key.id(host),
+            _ => subject.uid(host),
+        };
         // 0.4.1: JEI's give mode: onto the cursor (its default) or into the inventory.
         let action = if config::give_to_cursor(host) { cheat::ACT_GIVE_CURSOR } else { cheat::ACT_GIVE };
         self.outbox.push(Out::Request(CheatRequest { action: VarInt(action), item, count: VarInt(count as i32), uses }));
@@ -983,9 +998,16 @@ impl State {
         let key = subject.key;
         // A subtype (a potion, an enchanted book) shows the recipes naming it exactly; when
         // none does, those naming the plain item.
+        let fluid = create::fluid_of(subject.sub.as_deref()).is_some();
         let narrow = |list: &[usize], outputs: bool| -> Vec<usize> {
             if subject.sub.is_none() {
-                return list.to_vec();
+                // Not the recipes that only name the fluid this item stands for.
+                let held = |r: &usize| {
+                    let rec = &idx.recs[*r];
+                    let slots = if outputs { &rec.outputs } else { &rec.inputs };
+                    rec.view.is_none() || slots.iter().flatten().any(|d| d.key == key && create::fluid_of(d.sub.as_deref()).is_none())
+                };
+                return list.iter().copied().filter(held).collect();
             }
             let has = |r: usize, exact: bool| {
                 let rec = &idx.recs[r];
@@ -993,7 +1015,7 @@ impl State {
                 slots.iter().flatten().any(|d| d.key == key && if exact { d.sub == subject.sub } else { d.sub.is_none() })
             };
             let exact: Vec<usize> = list.iter().copied().filter(|&r| has(r, true)).collect();
-            if !exact.is_empty() { exact } else { list.iter().copied().filter(|&r| has(r, false)).collect() }
+            if fluid || !exact.is_empty() { exact } else { list.iter().copied().filter(|&r| has(r, false)).collect() }
         };
         let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
         // 0.4.3: a set for the duplicates check (a station's category can hold a thousand).
@@ -1367,6 +1389,9 @@ fn sprite(draw: &mut dyn DrawContext, name: &str, w: f32, h: f32, at: [f32; 2]) 
 
 /// One alternative's icon at `at` (the 16x16 icon's corner), with its count.
 fn draw_disp(draw: &mut dyn DrawContext, d: &Disp, at: [f32; 2]) {
+    if let Some(fluid) = create::fluid_of(d.sub.as_deref()) {
+        return create::draw_fluid(draw, fluid, at, 16.0);
+    }
     match &d.stack {
         Some(s) => {
             draw.item_stack(s, at, 16.0);
@@ -1414,8 +1439,16 @@ fn centered_text(draw: &mut dyn DrawContext, text: &str, r: Rect, color: u32, sh
 
 /// Tooltip lines for an item: its own lines, then the mod's name (blue, italic, as JEI).
 fn item_tooltip_lines(host: &dyn ClientHost, d: &Disp, extra: &[Text]) -> Vec<Text> {
-    let stack = d.stack.clone().or_else(|| ItemStack::new(d.key, 1));
+    let fluid = create::fluid_of(d.sub.as_deref());
     let mut lines: Vec<Text> = Vec::new();
+    if let Some(f) = fluid && d.stack.is_none() {
+        lines.push(Text::literal(create::fluid_name(host, f, None)));
+        lines.extend_from_slice(extra);
+        let names = MOD_NAMES.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
+        lines.push(styled(index::mod_name(&names, f.split(':').next().unwrap_or("minecraft")), "blue", true));
+        return lines;
+    }
+    let stack = d.stack.clone().or_else(|| ItemStack::new(d.key, 1));
     if let Some(stack) = &stack
         && let Some(els) = ItemResource::of(stack).tooltip(host, false, false)
     {
@@ -2121,8 +2154,7 @@ impl State {
         let millis = host.millis();
         let names = rec.inputs.iter().filter(|a| !a.is_empty()).map(|alts| {
             let d = &alts[recipes::cycle_index(alts.len(), millis)];
-            let n = d.stack.clone().or_else(|| ItemStack::new(d.key, 1)).map(|s| host.hover_name(&s)).unwrap_or_default();
-            (n, d.count.max(1))
+            (create::disp_name(host, d), d.count.max(1))
         });
         let tally = bookmarks::tally(names);
         if !tally.is_empty() {
@@ -2205,6 +2237,14 @@ impl State {
         let cat = self.registry.get(rec.cat);
         if cat.uid() == recipes::TAG_ITEMS {
             return self.draw_tag_page(host, draw, ri, o, mouse, millis, interactive);
+        }
+        if let Some(view) = &rec.view {
+            let hints = self.stack_hints(host);
+            let (tooltip, slots) = create::draw_view(host, draw, &mut self.models, rec, view, cat.size(), o, interactive.then_some(mouse), millis, &hints);
+            if interactive {
+                self.hits.extend(slots.into_iter().map(|(r, d, output)| (r, if output { Hit::RecipeOutput(d, ri) } else { Hit::Stack(d) })));
+            }
+            return tooltip;
         }
         let lay = cat.layout(&rec.shape);
         let mut tooltip = None;
@@ -2515,7 +2555,10 @@ impl State {
             nine(draw, RECIPE_CATALYST_SLOT, Rect::new(st.rect.x + 5.0, st.rect.y + 5.0, st.rect.w - 10.0, st.rect.h - 10.0));
             for (i, key) in stations.iter().enumerate() {
                 let at = st.slot(i);
-                let d = Disp::plain(*key, 1);
+                let mut d = Disp::plain(*key, 1);
+                if let Some(name) = self.registry.get(cat_i).catalyst_name() {
+                    d.stack = create::named_stack(host, &key.id(host), name);
+                }
                 draw_disp(draw, &d, at);
                 let hr = Rect::new(at[0], at[1], 16.0, 16.0);
                 if hr.contains(mouse) {
@@ -2543,6 +2586,9 @@ impl State {
             let c = self.registry.get(look.groups[n].0);
             if let Some(icon) = Identifier::parse(c.icon()).ok().and_then(|i| host.item_key(&i)) {
                 draw.item(icon, [x + 4.0, g.tabs.y + 4.0], 16.0);
+            }
+            if let Some(icon) = c.small_icon().and_then(|i| Identifier::parse(i).ok()).and_then(|i| host.item_key(&i)) {
+                draw.item(icon, [x + 13.0, g.tabs.y + 13.0], 8.0);
             }
             if r.contains(mouse) {
                 let mut lines = vec![Text::literal(tr(host, c.title_key(), &[]))];
@@ -3703,7 +3749,7 @@ pub fn screen_closing(_host: &dyn ClientHost, _event: &mut ScreenClosingEvent<'_
 }
 
 pub fn client_resources_reloaded(_host: &mut dyn ClientHost, _event: &mut ClientResourcesReloadedEvent) {
-    with_state(|s| { s.transfer_targets = None; s.target = None; s.sort_cache = None; });
+    with_state(|s| { s.transfer_targets = None; s.target = None; s.sort_cache = None; s.models.clear(); });
 }
 
 pub fn recipes_received(_host: &mut dyn ClientHost, _event: &mut RecipesReceivedEvent<'_>) {
