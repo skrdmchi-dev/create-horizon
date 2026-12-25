@@ -672,6 +672,25 @@ impl<T: Clone + PartialEq + SameItem> BeltWorld<T> {
         taken
     }
 
+    /// `handleProcessingOnAllItems`: `process` gets every item on the segment and where it is.
+    pub fn process_at(
+        &mut self,
+        pos: Pos,
+        mut process: impl FnMut(&mut Transported<T>, [f64; 3]) -> TransportedResult<T>,
+    ) {
+        let Some((controller, segment)) = self.index.get(&pos).copied() else {
+            return;
+        };
+        let Some(chain) = self.chains.get_mut(&controller) else {
+            return;
+        };
+        let belt = chain.belt();
+        chain.inventory.apply_to_each_within(segment as f32 + 0.5, 0.51, |item| {
+            let at = belt.world_position(controller, item.position);
+            Some(process(item, at))
+        });
+    }
+
     /// `BeltBlockEntity.tick` for every controller.
     pub fn tick(
         &mut self,

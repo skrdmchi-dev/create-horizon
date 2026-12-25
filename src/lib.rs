@@ -3,6 +3,8 @@ mod belts;
 mod chute_hooks;
 mod chutes;
 mod engine;
+mod fan_hooks;
+mod fan_recipes;
 mod frame_clock;
 mod funnel_hooks;
 mod funnels;
@@ -63,7 +65,11 @@ struct CreateState {
     drills: HashMap<[i32; 3], (i32, i32)>,
     /// Tracks active break-crack overlay `(target_pos, breaker_id)` for each Mechanical Drill
     drill_break_targets: HashMap<[i32; 3], ([i32; 3], i32)>,
-    fan_item_timers: HashMap<[i32; 3], u32>,
+    fans: HashMap<[i32; 3], fan_hooks::Current>,
+    /// Items in an air current this tick, for the client's particles.
+    fan_puffs: Vec<([f64; 3], engine::fan::ProcessingType)>,
+    fan_random: belt_hooks::BeltRandom,
+    fan_particles: Option<fan_hooks::Particles>,
     piston_cooldowns: HashMap<[i32; 3], u32>,
     moving_pistons: HashMap<[i32; 3], MovingPiston>,
     pending_tank_sync: HashSet<[i32; 3]>,
@@ -132,7 +138,9 @@ impl CreateState {
         self.known_millstones.clear();
         self.drills.clear();
         self.drill_break_targets.clear();
-        self.fan_item_timers.clear();
+        self.fans.clear();
+        self.fan_puffs.clear();
+        fan_hooks::forget_world();
         self.piston_cooldowns.clear();
         self.moving_pistons.clear();
         self.pending_tank_sync.clear();
@@ -914,7 +922,9 @@ fn apply_block_change(
             st.pending_tank_sync.insert([pos[0], pos[1] + 1, pos[2]]);
         }
         if id != "create:depot" {
-            st.storage.depots.remove(&pos);
+            let held = st.storage.depots.remove(&pos).into_iter();
+            let outputs = st.storage.depot_outputs.remove(&pos).unwrap_or_default();
+            st.dropped_items.extend(held.chain(outputs).map(|h| (pos, h)));
         }
         if id == "create:millstone" {
             st.known_millstones.insert(pos);
@@ -1088,6 +1098,7 @@ impl Hooks for CreateMod {
             registrar.attach_block_part(key, "create_chute", Arc::clone(&chute));
         }
         let air_key = registrar.particle_key("create:air");
+        let fan_particles = fan_hooks::Particles::register(registrar);
         let flame_key = registrar.particle_key("minecraft:flame");
         let soul_key = registrar.particle_key("minecraft:soul_fire_flame");
         let splash_key = registrar.particle_key("minecraft:splash");
@@ -1102,6 +1113,7 @@ impl Hooks for CreateMod {
             st.smoke_particle_key = Some(smoke_key);
             st.dust_particle_key = Some(dust_key);
             st.air_particle_key = Some(air_key);
+            st.fan_particles = Some(fan_particles);
         }
     }
 
@@ -1113,6 +1125,9 @@ impl Hooks for CreateMod {
         event
             .providers
             .register("create:air".to_owned(), Arc::new(chute_hooks::AirProvider));
+        event
+            .providers
+            .register("create:air_flow".to_owned(), Arc::new(fan_hooks::AirFlowProvider));
     }
 
     fn standalone_models(
@@ -1447,6 +1462,8 @@ impl Hooks for CreateMod {
 
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
         belt_hooks::carry_local_player(host);
+        fan_hooks::push_local_player(host);
+        fan_hooks::emit_particles(host);
         belt_hooks::connector_preview(host);
         let use_down = host
             .mapping("key.use")
@@ -2904,6 +2921,7 @@ impl Hooks for CreateMod {
         // 4. Depot: place, swap, or take item cleanly (BUG-05: always cancel, clean pickup sound, no break specks!)
         if block_id == "create:depot" && !sneaking {
             if let Ok(mut st) = state().lock() {
+                let outputs = st.storage.depot_outputs.remove(&pos).unwrap_or_default();
                 if let Some(item_id) = held_id.clone() {
                     let prev = st.storage.depots.insert(
                         pos,
@@ -2914,7 +2932,7 @@ impl Hooks for CreateMod {
                     );
                     drop(st);
                     consume_held_in_survival(server, event.click.player, &item_id);
-                    if let Some(old) = prev {
+                    for old in prev.into_iter().chain(outputs) {
                         if let (Some(p), Some(stack)) =
                             (player, make_stack(server, &old.item_id, old.count))
                         {
@@ -2933,10 +2951,12 @@ impl Hooks for CreateMod {
                     return Flow::Cancel;
                 } else if let Some(held) = st.storage.depots.remove(&pos) {
                     drop(st);
-                    if let (Some(p), Some(stack)) =
-                        (player, make_stack(server, &held.item_id, held.count))
-                    {
-                        let _ = p.give_stack(server, stack);
+                    for held in std::iter::once(held).chain(outputs) {
+                        if let (Some(p), Some(stack)) =
+                            (player, make_stack(server, &held.item_id, held.count))
+                        {
+                            let _ = p.give_stack(server, stack);
+                        }
                     }
                     let _ = level.play_sound(
                         server,
@@ -3627,6 +3647,7 @@ impl CreateMod {
         let mut tunnel_writes = tunnel_hooks::TunnelWrites::default();
         let mut chute_writes = chute_hooks::ChuteWrites::default();
         let mut saw_writes = saw::SawWrites::default();
+        let mut fan_writes = fan_hooks::FanWrites::default();
         let mut felled: Vec<([i32; 3], [i32; 3], String)> = Vec::new();
 
         // Snapshot all live dropped item entities ONCE for Basin pickup + Mechanical Press ground pressing!
@@ -4432,134 +4453,15 @@ impl CreateMod {
                 };
             }
 
-            // 11. Encased Fans: Directional Air/Water/Lava/Fire/Soul particles + Bulk Processing (BUG-10!)
-            let active_fans: Vec<([i32; 3], Dir, f32)> = st
-                .kinetics
-                .nodes
-                .iter()
-                .filter(|(_, n)| n.block_id == "create:encased_fan" && n.rpm.abs() > 0.1)
-                .map(|(&p, n)| (p, n.facing, n.rpm))
-                .collect();
-            for (fpos, facing, rpm) in active_fans {
-                let range = ((rpm.abs() / 16.0).ceil() as i32 + 3).clamp(4, 16);
-                let fv = facing.vector();
-                let mut catalyst: Option<&'static str> = None;
-                let mut max_reach = 0i32;
-                for dist in 1..=range {
-                    let cp = [fpos[0] + fv[0] * dist, fpos[1] + fv[1] * dist, fpos[2] + fv[2] * dist];
-                    let Some(bs_str) = overworld
-                        .block_state(host, cp)
-                        .and_then(|b| host.block_state_string(b))
-                    else {
-                        break;
-                    };
-                    if bs_str.starts_with("minecraft:water") {
-                        catalyst = Some("water");
-                    } else if bs_str.starts_with("minecraft:lava") {
-                        catalyst = Some("lava");
-                    } else if bs_str.starts_with("minecraft:soul_fire")
-                        || bs_str.starts_with("minecraft:soul_campfire")
-                    {
-                        catalyst = Some("soul_fire");
-                    } else if bs_str.starts_with("minecraft:fire")
-                        || bs_str.starts_with("minecraft:campfire")
-                    {
-                        catalyst = Some("fire");
-                    } else if !is_replaceable_state(&bs_str)
-                        && !bs_str.starts_with("create:depot")
-                        && !bs_str.starts_with("create:belt")
-                    {
-                        break;
-                    }
-                    max_reach = dist;
-                }
-                if max_reach > 0 && st.tick_counter % 2 == 0 {
-                    let pkind: u8 = match catalyst {
-                        Some("water") => 1,
-                        Some("lava") => 2,
-                        Some("fire") => 3,
-                        Some("soul_fire") => 4,
-                        _ => 0,
-                    };
-                    let phase = (st.tick_counter as f64 * 1.7 + fpos[0] as f64) % 1.0;
-                    let start_d = 0.75 + phase * (max_reach as f64 - 0.5).max(0.5);
-                    let px = fpos[0] as f64 + 0.5 + fv[0] as f64 * start_d;
-                    let py = fpos[1] as f64 + 0.5 + fv[1] as f64 * start_d;
-                    let pz = fpos[2] as f64 + 0.5 + fv[2] as f64 * start_d;
-                    let v = 0.16;
-                    st.pending_env_particles.push((
-                        [px, py, pz],
-                        [fv[0] as f64 * v, fv[1] as f64 * v, fv[2] as f64 * v],
-                        pkind,
-                    ));
-                    if pkind != 0 {
-                        st.pending_env_particles.push((
-                            [px, py + 0.1, pz],
-                            [fv[0] as f64 * 0.12, fv[1] as f64 * 0.12, fv[2] as f64 * 0.12],
-                            0,
-                        ));
-                    }
-                }
-                if let Some(cat) = catalyst {
-                    // Bulk process items on Depots AND ground ItemEntities in the airstream!
-                    for dist in 1..=max_reach {
-                        let cp = [fpos[0] + fv[0] * dist, fpos[1] + fv[1] * dist, fpos[2] + fv[2] * dist];
-                        let depot_out = st
-                            .storage
-                            .depots
-                            .get(&cp)
-                            .and_then(|h| recipes::fan_processing_result(&h.item_id, cat))
-                            .map(|(oid, oc)| (oid, oc));
-                        if let Some((oid, oc)) = depot_out {
-                            let t = st.fan_item_timers.entry(cp).or_insert(0);
-                            *t += 1;
-                            if *t >= 40 {
-                                *t = 0;
-                                if let Some(h) = st.storage.depots.get_mut(&cp) {
-                                    h.item_id = oid.to_owned();
-                                    h.count = h.count.saturating_mul(oc).min(64);
-                                }
-                            }
-                        }
-                    }
-                    for (idx, (ent, stack, epos)) in world_items.iter().enumerate() {
-                        if absorbed_indices.contains(&idx) {
-                            continue;
-                        }
-                        let ipos = [
-                            epos[0].floor() as i32,
-                            epos[1].floor() as i32,
-                            epos[2].floor() as i32,
-                        ];
-                        let dx = ipos[0] - fpos[0];
-                        let dy = ipos[1] - fpos[1];
-                        let dz = ipos[2] - fpos[2];
-                        let along = dx * fv[0] + dy * fv[1] + dz * fv[2];
-                        let off_axis = (dx - fv[0] * along).abs()
-                            + (dy - fv[1] * along).abs()
-                            + (dz - fv[2] * along).abs();
-                        if along >= 1 && along <= max_reach && off_axis == 0 {
-                            if let Some(in_id) = resolve_item_with_state(host, &mut st, stack.item()) {
-                                if let Some((oid, oc)) = recipes::fan_processing_result(&in_id, cat) {
-                                    let t = st.fan_item_timers.entry(ipos).or_insert(0);
-                                    *t += 1;
-                                    if *t >= 40 {
-                                        *t = 0;
-                                        discards.push(*ent);
-                                        absorbed_indices.insert(idx);
-                                        spawns.push((
-                                            *epos,
-                                            oid,
-                                            stack.count().saturating_mul(oc).min(64),
-                                            [0.0, 0.08, 0.0],
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            // 11. Encased Fans.
+            fan_hooks::tick(
+                host,
+                overworld,
+                &mut st,
+                &world_items,
+                &mut absorbed_indices,
+                &mut fan_writes,
+            );
 
             // 12. Spouts: Auto-pull fluid from Tank/Drain above & pour onto Depot 2 blocks below (BUG-11!)
             let spout_positions: Vec<[i32; 3]> = st.storage.spouts.keys().copied().collect();
@@ -5313,6 +5215,7 @@ impl CreateMod {
             saw::fell(host, overworld, saw_pos, cut, &broken);
         }
         saw::apply_writes(host, overworld, saw_writes);
+        fan_hooks::apply_writes(host, overworld, fan_writes);
 
         for (bpos, new_heat) in burner_state_updates {
             if let Some(bs) = overworld.block_state(host, bpos) {

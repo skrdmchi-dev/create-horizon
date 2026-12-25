@@ -621,7 +621,17 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
 
     let storage = &st.storage;
     for (&pos, held) in storage.depots.iter().filter(|(_, h)| h.count > 0) {
-        add(pos, "Depot", write_held(held));
+        let mut c = write_held(held);
+        if let Some((_, fan)) = storage.depot_fans.get(&pos).filter(|f| f.0 == held.item_id)
+            && let Some(kind) = fan.kind
+        {
+            put_text(&mut c, "FanProcessingType", kind.id());
+            put_int(&mut c, "FanProcessingTime", fan.time);
+        }
+        if let Some(outputs) = storage.depot_outputs.get(&pos) {
+            put(&mut c, "OutputBuffer", list(outputs.iter().map(write_held)));
+        }
+        add(pos, "Depot", c);
     }
     for (&pos, basin) in &storage.basins {
         if let Some(c) = write_basin(basin) {
@@ -769,7 +779,18 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
             }
         }
         "create:depot" => {
-            if let Some(held) = child(c, "Depot").and_then(read_held) {
+            if let Some(d) = child(c, "Depot")
+                && let Some(held) = read_held(d)
+            {
+                if let Some(kind) = text(d, "FanProcessingType").and_then(|k| ProcessingType::parse(&k)) {
+                    let time = int(d, "FanProcessingTime").unwrap_or(0);
+                    let fan = Processing { kind: Some(kind), time };
+                    st.storage.depot_fans.insert(pos, (held.item_id.clone(), fan));
+                }
+                let outputs: Vec<HeldItem> = children(d, "OutputBuffer").filter_map(read_held).collect();
+                if !outputs.is_empty() {
+                    st.storage.depot_outputs.insert(pos, outputs);
+                }
                 st.storage.depots.insert(pos, held);
             }
         }
