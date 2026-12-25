@@ -1011,9 +1011,10 @@ pub fn draw_kinetics(
             "create:mechanical_pump" => {
                 let cog_deg =
                     create_angle(time_ticks, rec.rpm, rotation_offset(pos, rec.facing.axis(), false));
+                // `SingleAxisRotatingVisual.ofZ`: unlike cogwheels, this model lies along Z.
                 pump_cogs.push(make_instance(
                     pos,
-                    world_spin_y(rec.facing, cog_deg, [0.0; 3]),
+                    world_spin_z(axis_default_dir(rec.facing.axis()), cog_deg, [0.0; 3]),
                     light,
                 ));
             }
