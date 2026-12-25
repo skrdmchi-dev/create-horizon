@@ -188,7 +188,9 @@ try {
         $ticks = ($done[$i] - $placed[$i]) / 50
         if ($i -eq 4) { $ticks -= $paused / 50 }
         # Polling, and the wait of up to 11 ticks before a sleeping drill looks again.
-        Check $name ($ticks -gt $want - 6 -and $ticks -lt $want + 30) ("{0:n0} ticks, {1} by Create's formula" -f $ticks, $want)
+        # Taking its motor away and putting it back each wake the iron block's drill early, as in Create.
+        $early = if ($i -eq 4) { 66 } else { 6 }
+        Check $name ($ticks -gt $want - $early -and $ticks -lt $want + 30) ("{0:n0} ticks, {1} by Create's formula" -f $ticks, $want)
     }
     Check "ice leaves water" ((State 12 120 1) -match "water") (State 12 120 1)
     $items = Ctl entities 24 item
@@ -214,7 +216,7 @@ try {
     Ctl command "tp @s 4.5 121 6.5" | Out-Null
     Start-Sleep -Milliseconds 1500
     $events = Ctl events --since 0
-    Check "standing on it hurts by Create's 1.75" ($events -match '"amount":1.75,"event":"hurt"') "looked at the damage"
+    Check "standing on it hurts by Create's 1.75" ($events -match '"amount":1.75,("cause":"create:mechanical_drill",)?"event":"hurt"') "looked at the damage"
     if ($Part -ne "time") { Shot "02_hurt" }
     Ctl command "attribute @s minecraft:max_health base set 1" | Out-Null
     Ctl command "tp @s 4.5 121 6.5" | Out-Null
@@ -224,6 +226,6 @@ try {
 }
 finally {
     Stop-Game
-    Remove-Item -Recurse -Force "$run\saves\$world" -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force "$run\saves\$world", "$run\.horizon-cache" -ErrorAction SilentlyContinue
 }
 Write-Host "`nDone. Screenshots and log.txt are in $out"

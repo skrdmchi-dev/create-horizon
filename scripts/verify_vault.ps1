@@ -231,6 +231,6 @@ try {
 }
 finally {
     Stop-Game
-    Remove-Item -Recurse -Force "$run\saves\$world" -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force "$run\saves\$world", "$run\.horizon-cache" -ErrorAction SilentlyContinue
 }
 Write-Host "`nDone. Screenshots and log.txt are in $out"
