@@ -161,6 +161,7 @@ pub struct MachineStorage {
     pub millstones: HashMap<BlockKey3, MillstoneState>,
     pub drains: HashMap<BlockKey3, FluidContainerState>,
     pub tanks: crate::tanks::Tanks,
+    pub pipes: crate::pipes::Pipes,
     pub spouts: HashMap<BlockKey3, SpoutState>,
     pub deployers: HashMap<BlockKey3, crate::deployer_hooks::DeployerState>,
     /// What Deployers just struck: the fake player's entity id and the Deployer.

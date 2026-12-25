@@ -65,6 +65,7 @@ pub fn is_kinetic_block(id: &str) -> bool {
             | "create:stressometer"
             | "create:rotation_speed_controller"
             | "create:mechanical_pump"
+            | "create:fluid_valve"
             | "create:mechanical_crafter"
             | "create:mechanical_arm"
             | "create:encased_chain_drive"
@@ -397,6 +398,7 @@ impl KineticWorld {
                 "create:mechanical_piston"
                 | "create:sticky_mechanical_piston"
                 | "create:deployer"
+                | "create:fluid_valve"
                 | "create:stressometer"
                 | "create:speedometer" => directional_axis(facing, along_first),
                 "create:mechanical_saw" if facing.axis() == Axis::Y => {

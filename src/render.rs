@@ -101,6 +101,7 @@ pub struct CreateModels {
     pub blaze_super_rods_large: Option<ModelRef>,
     pub blaze_flame: Option<ModelRef>,
     pub fluid_tiles: crate::tank_hooks::Tiles,
+    pub pipes: crate::pipe_hooks::PipeModels,
     pub fluid_water: Option<ModelRef>,
     pub fluid_lava: Option<ModelRef>,
     pub fluid_chocolate: Option<ModelRef>,
@@ -173,6 +174,7 @@ pub fn belt_model_ids() -> Vec<String> {
         ids.push(format!("create:block/belt/{part}"));
         ids.extend((0..BELT_SCROLL_FRAMES).map(|f| format!("create:block/belt_scroll/{part}/{f}")));
     }
+    ids.extend(crate::pipe_hooks::model_ids());
     ids.extend(crate::tank_hooks::TILES.iter().flat_map(|t| crate::tank_hooks::tile_ids(t.1)));
     for (side, tiles) in CRAFTER_SIDES {
         ids.extend((0..tiles).map(|t| format!("create:block/mechanical_crafter/connected/{side}_{t}")));
@@ -457,6 +459,7 @@ impl CreateModels {
         self.blaze_super_rods_small = get("create:block/blaze_burner/superheated_rods_small");
         self.blaze_super_rods_large = get("create:block/blaze_burner/superheated_rods_large");
         self.blaze_flame = get("create:block/blaze_burner/flame");
+        self.pipes = crate::pipe_hooks::PipeModels::resolve(get);
         self.fluid_tiles =
             crate::tank_hooks::TILES.iter().map(|t| crate::tank_hooks::tile_ids(t.1).map(|id| get(&id)).collect()).collect();
         self.fluid_water = get("create:block/fluid_surface/water");
@@ -1003,7 +1006,7 @@ pub fn draw_kinetics(
                     light,
                 ));
             }
-            "create:mechanical_piston" | "create:sticky_mechanical_piston" => {
+            "create:mechanical_piston" | "create:sticky_mechanical_piston" | crate::pipes::VALVE => {
                 shafts.push(make_instance(
                     pos,
                     world_spin_y(axis_dir, shaft_deg, [0.0; 3]),
@@ -1452,6 +1455,7 @@ pub fn draw_storage_contents(
         }
     }
 
+    crate::pipe_hooks::draw(host, &models.pipes, &storage.pipes, partial, draw);
     crate::tank_hooks::draw(host, &models.fluid_tiles, &storage.tanks, partial, draw);
 
     // Render Spout fluid window, animated extending nozzle & liquid pouring stream (BUG-11!)
@@ -1819,6 +1823,25 @@ pub fn draw_saw_items(
             }
             None => push_filter_box(&mut quads, pos, slot_pose(slot), id),
         }
+    }
+    let smart = storage.pipes.iter().filter_map(|(pos, p)| Some((pos, p.filter.as_ref()?)));
+    for (pos, id) in smart {
+        let near = (0..3).map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).sum::<f64>() <= 100.0;
+        let state = level.filter(|_| near).and_then(|l| crate::belt_hooks::block_string(host, l, pos));
+        let Some(slot) = state.as_deref().and_then(crate::pipe_hooks::filter_slot) else { continue };
+        match models.item_look(id) {
+            Some(look) => {
+                let light = sample_light(host, level, pos);
+                if let Some(copy) = filter_copy(host, models, &look, (id, None), pos, slot_pose(slot), light) {
+                    let _ = draw.draw_model_instances(look.model, &[copy]);
+                }
+            }
+            None => push_filter_box(&mut quads, pos, slot_pose(slot), id),
+        }
+    }
+    if let Some((pos, slot)) = crate::pipe_hooks::aimed_slot(host) {
+        let filled = storage.pipes.get(pos).is_some_and(|p| p.filter.is_some());
+        push_slot_corners(&mut quads, pos, slot_pose(slot), filled);
     }
     if let Some(mod_api::CrosshairTarget::Block { pos, hit, state, .. }) = host.crosshair_target() {
         let pos = [pos.x, pos.y, pos.z];
@@ -3247,6 +3270,24 @@ fn push_slot_corners(quads: &mut Vec<WorldQuad>, pos: [i32; 3], slot: Pose, wide
 }
 
 /// `ValueBoxTransform.transform`.
+/// `FluidValveRenderer`: the pointer, `turned` from closed (0) to open (1).
+pub fn valve_pointer(facing: Dir, angle: f32, pipe: Axis, turned: f32) -> [f32; 12] {
+    let shaft = [Axis::X, Axis::Y, Axis::Z].into_iter().find(|&a| a != pipe && a != facing.axis());
+    let offset = if pipe == Axis::Y || shaft == Some(Axis::X) { 90.0 } else { 0.0 };
+    let tilt = match facing {
+        Dir::Up => 0.0,
+        Dir::Down => 180.0,
+        _ => 90.0,
+    };
+    Pose::IDENTITY
+        .translate([0.5; 3])
+        .rotate(Axis::Y, angle)
+        .rotate(Axis::X, tilt)
+        .rotate(Axis::Y, offset - 90.0 * turned)
+        .translate([-0.5; 3])
+        .transform()
+}
+
 fn slot_pose(slot: crate::funnels::Slot) -> Pose {
     Pose::IDENTITY
         .translate(slot.centre)

@@ -1376,6 +1376,13 @@ fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut Funne
                     writes.filter_sounds.push(pos);
                     continue;
                 }
+                let smart_pipe = st.storage.pipes.get_mut(pos).filter(|p| p.shape.kind == crate::pipes::Kind::Smart);
+                if let Some(pipe) = smart_pipe.filter(|_| held.is_none() || id.is_some()) {
+                    pipe.filter = id;
+                    st.storage.pipes.propagate(pos);
+                    writes.filter_sounds.push(pos);
+                    continue;
+                }
                 let is_saw = st.kinetics.nodes.get(&pos).is_some_and(|n| n.block_id == crate::saw::ID);
                 if is_saw && (held.is_none() || id.is_some()) {
                     st.storage.saws.entry(pos).or_default().filter = id;

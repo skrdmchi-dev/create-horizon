@@ -328,6 +328,59 @@ def generate_tank_models(create_assets: str, source: str | None = None) -> int:
     return written
 
 
+def import_pipes(source: str, create_assets: str) -> int:
+    """Glass and encased pipes, and the fluid streaming through a glass pipe."""
+    main = os.path.join(source, "src/main/resources/assets/create")
+    states = os.path.join(source, "src/generated/resources/assets/create/blockstates")
+    files = {f"models/block/{n}.json": main for n in (
+        "fluid_pipe/window", "encased_fluid_pipe/block_flat", "encased_fluid_pipe/block_open")}
+    files.update({f"textures/block/{n}.png": main for n in ("glass_fluid_pipe", "encased_pipe", "copper_casing")})
+    files.update({f"blockstates/{n}.json": os.path.dirname(states) for n in ("glass_fluid_pipe", "encased_fluid_pipe")})
+    for f in ("chocolate", "honey", "tea", "milk"):
+        files.update({f"textures/fluid/{f}_flow.png{e}": main for e in ("", ".mcmeta")})
+    for name, root in files.items():
+        target = os.path.join(create_assets, name)
+        if os.path.exists(os.path.join(root, name)):
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.copy(os.path.join(root, name), target)
+
+    # `FluidRenderer.renderFluidStream`, running up from the floor: 1 to 8 pixels of it, the half
+    # before the middle of the block and the half after it, and its front.
+    out = os.path.join(create_assets, "models", "block", "fluid_tile")
+    os.makedirs(out, exist_ok=True)
+    written = len(files)
+
+    def write(name, texture, tinted, elements):
+        for element in elements:
+            for face in element["faces"].values():
+                face.update({"texture": "#fluid", **({"tintindex": 0} if tinted else {})})
+        with open(os.path.join(out, name + ".json"), "w", encoding="utf-8") as f:
+            json.dump({"ambientocclusion": False, "textures": {"fluid": texture, "particle": texture},
+                       "elements": elements}, f, separators=(",", ":"))
+
+    for name, still in (("water", "minecraft:block/water_still"), ("lava", "minecraft:block/lava_still"),
+                        ("chocolate", "create:fluid/chocolate_still"), ("honey", "create:fluid/honey_still"),
+                        ("tea", "create:fluid/tea_still"), ("milk", "create:fluid/milk_still")):
+        halves = ((5, 8, 13, 16), (8, 11, 0, 3))
+        front = [{"from": [x0, 0, z0], "to": [x1, 0, z1], "shade": False, "faces": {"up": {"uv": [u0, v0, u1, v1]}}}
+                 for x0, x1, u0, u1 in halves for z0, z1, v0, v1 in halves]
+        write(f"{name}_end", still, name == "water", front)
+        for half in range(2):
+            for n in range(1, 9):
+                v = half * 4
+                sides = []
+                for lo, hi, u0, u1 in ((5, 8, 6.5, 8), (8, 11, 0, 1.5)):
+                    uv = {"uv": [u0, v + n / 2, u1, v]}
+                    back = 16 - hi, 16 - lo
+                    for face, start, end in (("south", (lo, 11), (hi, 11)), ("north", (back[0], 5), (back[1], 5)),
+                                             ("east", (11, back[0]), (11, back[1])), ("west", (5, lo), (5, hi))):
+                        sides.append({"from": [start[0], 0, start[1]], "to": [end[0], n, end[1]], "shade": False,
+                                      "faces": {face: dict(uv)}})
+                write(f"{name}_stream_{half}_{n}", still.replace("_still", "_flow"), name == "water", sides)
+        written += 17
+    return written
+
+
 def import_funnels(jar_path: str, create_assets: str) -> int:
     """Copies the funnel files that are missing here; existing files stay as they are."""
     wanted = re.compile(
@@ -725,6 +778,10 @@ def main():
         rest = sys.argv[sys.argv.index("--tanks") + 1 :]
         source = os.path.join(rest[0], "src/main/resources/assets/create") if rest else None
         print(f"Generated {generate_tank_models(os.path.join(repo_root, 'assets', 'create'), source)} Fluid Tank models")
+        return
+    if "--pipes" in sys.argv[1:]:
+        n = import_pipes(sys.argv[sys.argv.index("--pipes") + 1], os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote {n} pipe files")
         return
     if "--items" in sys.argv[1:]:
         n = generate_item_models(os.path.join(repo_root, "assets", "create"))

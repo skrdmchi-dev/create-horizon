@@ -298,6 +298,63 @@ fn read_vault<T>(items: &impl Items<T>, c: &Compound, axis: crate::kinetics::Axi
     part
 }
 
+/// `PipeConnection.serializeNBT` of every side, a valve's pointer and a filter.
+fn write_pipe(pipe: &crate::pipes::Pipe) -> Compound {
+    let mut c = Compound::new();
+    for (side, connection) in Dir::ALL.into_iter().zip(&pipe.sides) {
+        let Some(connection) = connection else { continue };
+        let mut s = Compound::new();
+        put_float(&mut s, "Inbound", connection.inbound);
+        put_float(&mut s, "Outward", connection.outward);
+        if connection.source == Some(crate::pipes::Source::Open) {
+            let mut end = Compound::new();
+            write_fluid(&mut end, &connection.mouth.fluid);
+            put_bool(&mut end, "Pulling", connection.mouth.pulling);
+            put(&mut s, "OpenEnd", Tag::Compound(end));
+        }
+        if let Some(flow) = &connection.flow {
+            let mut f = Compound::new();
+            put_text(&mut f, "Fluid", &flow.fluid);
+            put_bool(&mut f, "In", flow.inbound);
+            put_float(&mut f, "Progress", flow.progress);
+            put(&mut s, "Flow", Tag::Compound(f));
+        }
+        put(&mut c, side.name(), Tag::Compound(s));
+    }
+    if matches!(pipe.shape.kind, crate::pipes::Kind::Valve { .. }) {
+        put_float(&mut c, "Pointer", pipe.pointer[1]);
+    }
+    if let Some(filter) = &pipe.filter {
+        put_text(&mut c, "Filter", filter);
+    }
+    c
+}
+
+fn read_pipe(c: &Compound, shape: crate::pipes::Shape) -> crate::pipes::Pipe {
+    let mut pipe = crate::pipes::Pipe::new(shape);
+    for side in Dir::ALL {
+        let Some(s) = child(c, side.name()) else { continue };
+        let pressure = [float(s, "Inbound").unwrap_or(0.0), float(s, "Outward").unwrap_or(0.0)];
+        let mouth = child(s, "OpenEnd").map(|e| crate::pipes::Mouth { pulling: flag(e, "Pulling"), fluid: read_fluid(e) });
+        let flow = child(s, "Flow").and_then(|f| {
+            let progress = float(f, "Progress").unwrap_or(0.0);
+            Some(crate::pipes::Flow {
+                fluid: text(f, "Fluid")?,
+                inbound: flag(f, "In"),
+                complete: progress >= 1.0,
+                previous: progress,
+                progress,
+            })
+        });
+        pipe.restore_side(side, pressure, mouth, flow);
+    }
+    if let Some(pointer) = float(c, "Pointer") {
+        pipe.pointer = [pointer; 2];
+    }
+    pipe.filter = text(c, "Filter");
+    pipe
+}
+
 /// `FluidTankBlockEntity.write`
 fn write_tank(part: &crate::tanks::Part) -> Compound {
     let mut c = Compound::new();
@@ -1048,6 +1105,10 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
             add(pos, "Millstone", c);
         }
     }
+    for (pos, pipe) in storage.pipes.iter() {
+        blocks.insert(pos);
+        add(pos, "Pipe", write_pipe(pipe));
+    }
     for (pos, tank) in storage.tanks.parts() {
         blocks.insert(pos);
         add(pos, "FluidTank", write_tank(tank));
@@ -1271,6 +1332,12 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
         "create:millstone" => {
             if let Some(m) = child(c, "Millstone") {
                 st.storage.millstones.insert(pos, read_millstone(&host, m));
+            }
+        }
+        pipe if crate::pipes::BLOCKS.contains(&pipe) => {
+            if let (Some(c), Some(old)) = (child(c, "Pipe"), st.storage.pipes.get(pos)) {
+                let pipe = read_pipe(c, old.shape);
+                st.storage.pipes.restore(pos, pipe);
             }
         }
         crate::tanks::ID | crate::tanks::CREATIVE_ID => {

@@ -3,7 +3,7 @@
 //! Placement rules of the supported Create blocks. World queries stay in the adapter.
 use crate::kinetics::Axis;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Direction {
     Down,
     Up,
