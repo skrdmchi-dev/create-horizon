@@ -42,7 +42,7 @@ pub struct Funnel {
     pub filter: Option<ItemStack>,
     pub count: u32,
     pub up_to: bool,
-    cooldown: u32,
+    pub(crate) cooldown: u32,
     last_observed: Option<EntityRef>,
 }
 
@@ -109,6 +109,10 @@ impl Funnels {
 
     pub fn get(&self, pos: Pos) -> Option<&Funnel> {
         self.0.get(&pos)
+    }
+
+    pub fn get_mut(&mut self, pos: Pos) -> Option<&mut Funnel> {
+        self.0.get_mut(&pos)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (Pos, &Funnel)> + '_ {

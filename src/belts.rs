@@ -341,6 +341,11 @@ impl<T: Clone + PartialEq + SameItem> BeltWorld<T> {
         self.chains.iter().map(|(p, c)| (*p, c))
     }
 
+    /// The items of the chain whose controller is at `pos`.
+    pub fn inventory_mut(&mut self, pos: Pos) -> Option<&mut Inventory<T>> {
+        self.chains.get_mut(&pos).map(|c| &mut c.inventory)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.segments.is_empty() && self.broken.is_empty()
     }

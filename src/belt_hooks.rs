@@ -742,6 +742,7 @@ pub(crate) fn update_chains(
     for (pos, segment, link) in rebuilt.links {
         st.kinetics.set_belt(pos, segment, link);
     }
+    crate::persistence::fill_belts(&mut st.belts, &mut st.saves);
 }
 
 /// `BeltBlockEntity.tick` and `BeltBlock.entityInside`. Runs after the presses have advanced.

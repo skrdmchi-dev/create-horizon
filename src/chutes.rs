@@ -288,6 +288,10 @@ impl<T: Clone + PartialEq + SameItem> Chute<T> {
         self.position = position;
     }
 
+    pub fn position(&self) -> f32 {
+        self.position
+    }
+
     fn start(&self) -> f32 {
         if self.motion() < 0.0 { 1.0 } else { 0.0 }
     }

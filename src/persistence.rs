@@ -1,0 +1,934 @@
+//! Saves machines with the chunk they stand in, as Create's block entities are.
+//!
+//! The mod keeps its machines in memory. Every second, and right before the world is saved, what
+//! they hold is copied into a chunk attachment, which the game writes with the chunk's blocks and
+//! chests. Tag names follow Create's own `write` methods where it has them.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use mod_api::{
+    AttachmentCodec, AttachmentType, Compound, Holder, Host, ItemStack, LevelRef, ServerHost, Tag,
+};
+
+use crate::belts::BeltWorld;
+use crate::engine::burner::{Burner, Fuel};
+use crate::engine::fan::{Processing, ProcessingType};
+use crate::engine::placement::Direction as Dir;
+use crate::engine::pressing::PressMode;
+use crate::engine::transport::{Inventory, Stack, Transported};
+use crate::recipes::{BasinState, DeployerState, FluidContainerState, HeldItem, MillstoneState};
+use crate::render::MovingPiston;
+use crate::chutes::Chute;
+use crate::engine::saw_processing::CuttingCycle;
+use crate::saw::SawState;
+use crate::tunnels::{self, SameItem};
+use crate::CreateState;
+
+type Pos = [i32; 3];
+type Chunk = [i32; 2];
+
+/// How long a loaded piston waits for the shafts driving it before it counts as stopped.
+const WAKE_TICKS: u64 = 100;
+
+static MACHINES: AttachmentType<Compound> = AttachmentType {
+    namespace: "create",
+    name: "machines",
+    default: Compound::new,
+    codec: Some(AttachmentCodec {
+        encode: |c| Ok(c.clone()),
+        decode: |c| Ok(c.clone()),
+    }),
+    copy_on_death: false,
+    sync: false,
+};
+
+/// Marks the Overworld, in memory only. Attachments belong to whichever level the host has in
+/// place, so this is what keeps machines out of the same chunk of another dimension.
+static OVERWORLD: AttachmentType<bool> = AttachmentType {
+    namespace: "create",
+    name: "overworld",
+    default: || false,
+    codec: None,
+    copy_on_death: false,
+    sync: false,
+};
+
+/// Called while the Overworld ticks.
+pub fn mark_overworld(host: &mut dyn ServerHost) {
+    if !in_overworld(host) {
+        let _ = OVERWORLD.set(host, Holder::Level, true);
+    }
+}
+
+pub fn in_overworld(host: &mut dyn ServerHost) -> bool {
+    matches!(OVERWORLD.get_existing(host, Holder::Level), Ok(Some(true)))
+}
+
+/// What is known about the chunks of the open world.
+#[derive(Default)]
+pub struct Saves {
+    /// Loaded, but not read yet.
+    arrived: Vec<Chunk>,
+    /// Read once: from then on memory is newer than the chunk.
+    read: HashSet<Chunk>,
+    /// Data that could not be read is left as it is.
+    unreadable: HashSet<Chunk>,
+    written: HashMap<Chunk, Compound>,
+    /// Items for belts whose chain is not complete yet, by controller.
+    belts: HashMap<Pos, Inventory<ItemStack>>,
+    waking: HashMap<Pos, u64>,
+}
+
+impl Saves {
+    pub fn arrived(&mut self, chunk: Chunk) {
+        self.arrived.push(chunk);
+    }
+
+    pub fn is_waking(&self, pos: Pos, tick: u64) -> bool {
+        self.waking.get(&pos).is_some_and(|until| tick < *until)
+    }
+}
+
+pub fn chunk_of(pos: Pos) -> Chunk {
+    [pos[0] >> 4, pos[2] >> 4]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tags
+// ---------------------------------------------------------------------------------------------
+
+fn put(c: &mut Compound, key: &str, tag: Tag) {
+    c.insert(key.into(), tag);
+}
+
+fn put_int(c: &mut Compound, key: &str, value: i32) {
+    put(c, key, Tag::Int(value));
+}
+
+fn put_float(c: &mut Compound, key: &str, value: f32) {
+    put(c, key, Tag::Float(value.to_bits()));
+}
+
+fn put_bool(c: &mut Compound, key: &str, value: bool) {
+    put(c, key, Tag::Byte(i8::from(value)));
+}
+
+fn put_text(c: &mut Compound, key: &str, value: &str) {
+    put(c, key, Tag::String(value.into()));
+}
+
+fn get<'a>(c: &'a Compound, key: &str) -> Option<&'a Tag> {
+    c.get(&key.into())
+}
+
+fn int(c: &Compound, key: &str) -> Option<i32> {
+    match get(c, key)? {
+        Tag::Int(v) => Some(*v),
+        _ => None,
+    }
+}
+
+fn count(c: &Compound, key: &str) -> Option<u32> {
+    int(c, key).and_then(|v| u32::try_from(v).ok())
+}
+
+fn float(c: &Compound, key: &str) -> Option<f32> {
+    match get(c, key)? {
+        Tag::Float(bits) => Some(f32::from_bits(*bits)).filter(|v| v.is_finite()),
+        _ => None,
+    }
+}
+
+fn flag(c: &Compound, key: &str) -> bool {
+    matches!(get(c, key), Some(Tag::Byte(v)) if *v != 0)
+}
+
+fn text(c: &Compound, key: &str) -> Option<String> {
+    match get(c, key)? {
+        Tag::String(v) => v.to_string().ok(),
+        _ => None,
+    }
+}
+
+fn child<'a>(c: &'a Compound, key: &str) -> Option<&'a Compound> {
+    match get(c, key)? {
+        Tag::Compound(v) => Some(v),
+        _ => None,
+    }
+}
+
+fn children<'a>(c: &'a Compound, key: &str) -> impl Iterator<Item = &'a Compound> {
+    let list = match get(c, key) {
+        Some(Tag::List(list)) => list.as_slice(),
+        _ => &[],
+    };
+    list.iter().filter_map(|tag| match tag {
+        Tag::Compound(v) => Some(v),
+        _ => None,
+    })
+}
+
+fn list(items: impl Iterator<Item = Compound>) -> Tag {
+    Tag::List(items.map(Tag::Compound).collect())
+}
+
+fn side(c: &Compound, key: &str) -> Option<Dir> {
+    usize::try_from(int(c, key)?).ok().and_then(|i| Dir::ALL.get(i).copied())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Items and fluids
+// ---------------------------------------------------------------------------------------------
+
+/// How an item payload is turned into tags and back.
+trait Items<T> {
+    fn write(&self, item: &T) -> Option<Compound>;
+    fn read(&self, tag: &Compound) -> Option<T>;
+}
+
+impl Items<ItemStack> for &dyn Host {
+    fn write(&self, item: &ItemStack) -> Option<Compound> {
+        item.to_saved_nbt(*self)
+    }
+
+    fn read(&self, tag: &Compound) -> Option<ItemStack> {
+        ItemStack::from_saved_nbt(*self, tag)
+    }
+}
+
+fn write_stack<T>(items: &impl Items<T>, stack: &Stack<T>) -> Option<Compound> {
+    let mut c = Compound::new();
+    put(&mut c, "Item", Tag::Compound(items.write(&stack.payload)?));
+    put_int(&mut c, "Count", stack.count as i32);
+    put_int(&mut c, "Max", stack.maximum as i32);
+    Some(c)
+}
+
+fn read_stack<T>(items: &impl Items<T>, c: &Compound) -> Option<Stack<T>> {
+    Some(Stack {
+        payload: items.read(child(c, "Item")?)?,
+        count: count(c, "Count").filter(|n| *n > 0)?,
+        maximum: count(c, "Max")?,
+    })
+}
+
+fn write_held(held: &HeldItem) -> Compound {
+    let mut c = Compound::new();
+    put_text(&mut c, "id", &held.item_id);
+    put_int(&mut c, "count", held.count as i32);
+    c
+}
+
+fn read_held(c: &Compound) -> Option<HeldItem> {
+    Some(HeldItem {
+        item_id: text(c, "id")?,
+        count: count(c, "count").filter(|n| *n > 0)?,
+    })
+}
+
+fn write_fluid(c: &mut Compound, fluid: &Option<(String, u32)>) {
+    if let Some((id, amount)) = fluid {
+        let mut f = Compound::new();
+        put_text(&mut f, "id", id);
+        put_int(&mut f, "amount", *amount as i32);
+        put(c, "Fluid", Tag::Compound(f));
+    }
+}
+
+fn read_fluid(c: &Compound) -> Option<(String, u32)> {
+    let f = child(c, "Fluid")?;
+    Some((text(f, "id")?, count(f, "amount").filter(|n| *n > 0)?))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Machines
+// ---------------------------------------------------------------------------------------------
+
+/// `TransportedItemStack.serializeNBT`.
+fn write_transported<T>(items: &impl Items<T>, item: &Transported<T>) -> Option<Compound> {
+    let mut c = write_stack(items, &item.stack)?;
+    put_float(&mut c, "Pos", item.position);
+    put_float(&mut c, "PrevPos", item.previous_position);
+    put_float(&mut c, "Offset", item.side_offset);
+    put_float(&mut c, "PrevOffset", item.previous_side_offset);
+    put_int(&mut c, "InSegment", item.inserted_at);
+    put_int(&mut c, "Angle", item.angle);
+    put_int(&mut c, "InDirection", item.inserted_from as i32);
+    if let Some(kind) = item.fan.kind {
+        put_text(&mut c, "FanProcessingType", kind.id());
+        put_int(&mut c, "FanProcessingTime", item.fan.time);
+    }
+    put_bool(&mut c, "Locked", item.locked);
+    put_bool(&mut c, "LockedExternally", item.externally_locked);
+    Some(c)
+}
+
+fn read_transported<T>(items: &impl Items<T>, c: &Compound) -> Option<Transported<T>> {
+    let kind = text(c, "FanProcessingType").and_then(|id| {
+        [
+            ProcessingType::Blasting,
+            ProcessingType::Haunting,
+            ProcessingType::Smoking,
+            ProcessingType::Splashing,
+        ]
+        .into_iter()
+        .find(|k| k.id() == id)
+    });
+    Some(Transported {
+        stack: read_stack(items, c)?,
+        position: float(c, "Pos")?,
+        previous_position: float(c, "PrevPos")?,
+        side_offset: float(c, "Offset")?,
+        previous_side_offset: float(c, "PrevOffset")?,
+        angle: int(c, "Angle")?,
+        inserted_at: int(c, "InSegment")?,
+        inserted_from: side(c, "InDirection")?,
+        locked: flag(c, "Locked"),
+        externally_locked: flag(c, "LockedExternally"),
+        fan: Processing {
+            kind,
+            time: int(c, "FanProcessingTime").unwrap_or(0),
+        },
+        scheduled_removal: false,
+    })
+}
+
+/// `BeltInventory.write`. Items on their way in are saved as if they had arrived.
+fn write_belt<T>(items: &impl Items<T>, inventory: &Inventory<T>) -> Option<Compound> {
+    let saved: Vec<Compound> = inventory
+        .items
+        .iter()
+        .chain(&inventory.pending)
+        .filter(|i| !i.scheduled_removal && i.stack.count > 0)
+        .filter_map(|i| write_transported(items, i))
+        .collect();
+    if saved.is_empty() {
+        return None;
+    }
+    let mut c = Compound::new();
+    put(&mut c, "Items", list(saved.into_iter()));
+    put_bool(&mut c, "PositiveOrder", inventory.positive);
+    Some(c)
+}
+
+fn read_belt<T>(items: &impl Items<T>, c: &Compound) -> Inventory<T> {
+    let positive = flag(c, "PositiveOrder");
+    let mut read: Vec<Transported<T>> =
+        children(c, "Items").filter_map(|i| read_transported(items, i)).collect();
+    // The item furthest along comes first, also for those saved while on their way in.
+    read.sort_by(|a, b| {
+        let order = b.position.total_cmp(&a.position);
+        if positive { order } else { order.reverse() }
+    });
+    Inventory {
+        items: read,
+        pending: Vec::new(),
+        positive,
+    }
+}
+
+fn write_basin(basin: &BasinState) -> Option<Compound> {
+    if basin.is_empty() {
+        return None;
+    }
+    let mut c = Compound::new();
+    put(&mut c, "InputItems", list(basin.items.iter().filter(|h| h.count > 0).map(write_held)));
+    write_fluid(&mut c, &basin.fluid);
+    Some(c)
+}
+
+fn read_basin(c: &Compound) -> BasinState {
+    BasinState {
+        items: children(c, "InputItems").filter_map(read_held).collect(),
+        fluid: read_fluid(c),
+    }
+}
+
+/// `MillstoneBlockEntity.write`.
+fn write_millstone(mill: &MillstoneState) -> Option<Compound> {
+    if mill.input.is_none() && mill.outputs.is_empty() {
+        return None;
+    }
+    let mut c = Compound::new();
+    put_int(&mut c, "Timer", mill.timer);
+    put(&mut c, "InputInventory", list(mill.input.iter().map(write_held)));
+    put(&mut c, "OutputInventory", list(mill.outputs.iter().map(write_held)));
+    Some(c)
+}
+
+fn read_millstone(c: &Compound) -> MillstoneState {
+    MillstoneState {
+        input: children(c, "InputInventory").find_map(read_held),
+        outputs: children(c, "OutputInventory").filter_map(read_held).collect(),
+        timer: int(c, "Timer").unwrap_or(0),
+    }
+}
+
+/// `DeployerBlockEntity.write`.
+fn write_deployer(deployer: &DeployerState) -> Compound {
+    let mut c = Compound::new();
+    put_text(&mut c, "Mode", if deployer.attack_mode { "PUNCH" } else { "USE" });
+    put_int(&mut c, "State", i32::from(deployer.phase));
+    put_int(&mut c, "Timer", deployer.timer);
+    put_float(&mut c, "Extension", deployer.extension);
+    if let Some(held) = &deployer.held_item {
+        put(&mut c, "HeldItem", Tag::Compound(write_held(held)));
+    }
+    if let Some(filter) = &deployer.filter_item {
+        put_text(&mut c, "Filter", filter);
+    }
+    c
+}
+
+fn read_deployer(c: &Compound) -> DeployerState {
+    let extension = float(c, "Extension").unwrap_or(0.0);
+    DeployerState {
+        attack_mode: text(c, "Mode").as_deref() == Some("PUNCH"),
+        filter_item: text(c, "Filter"),
+        held_item: child(c, "HeldItem").and_then(read_held),
+        phase: int(c, "State").and_then(|v| u8::try_from(v).ok()).filter(|v| *v <= 2).unwrap_or(0),
+        timer: int(c, "Timer").unwrap_or(0),
+        extension,
+        prev_extension: extension,
+    }
+}
+
+/// `BlazeBurnerBlockEntity.write`.
+fn write_burner(burner: &Burner) -> Compound {
+    let mut c = Compound::new();
+    let level = match burner.fuel {
+        Fuel::None => 0,
+        Fuel::Normal => 1,
+        Fuel::Special => 2,
+    };
+    put_int(&mut c, "fuelLevel", level);
+    put_int(&mut c, "burnTimeRemaining", burner.remaining);
+    if burner.creative {
+        put_bool(&mut c, "isCreative", true);
+    }
+    c
+}
+
+/// The heat stays what the block shows.
+fn read_burner(c: &Compound, burner: &mut Burner) {
+    burner.fuel = match int(c, "fuelLevel") {
+        Some(1) => Fuel::Normal,
+        Some(2) => Fuel::Special,
+        _ => Fuel::None,
+    };
+    burner.remaining = int(c, "burnTimeRemaining").unwrap_or(0).max(0);
+    burner.creative = flag(c, "isCreative");
+}
+
+/// The blocks a running piston carries are not in the world, so they are saved with it.
+fn write_piston(piston: &MovingPiston) -> Compound {
+    let mut c = Compound::new();
+    put_int(&mut c, "Facing", piston.facing as i32);
+    put_bool(&mut c, "Sticky", piston.sticky);
+    put_int(&mut c, "ExtensionLength", piston.extension_length);
+    put_float(&mut c, "Offset", piston.offset);
+    let blocks = piston.pushed_blocks.iter().map(|(distance, state)| {
+        let mut b = Compound::new();
+        put_int(&mut b, "Distance", *distance);
+        put_text(&mut b, "State", state);
+        b
+    });
+    put(&mut c, "Blocks", list(blocks));
+    c
+}
+
+fn read_piston(c: &Compound) -> Option<MovingPiston> {
+    let extension_length = int(c, "ExtensionLength")?;
+    let offset = float(c, "Offset")?.clamp(0.0, extension_length.max(0) as f32);
+    Some(MovingPiston {
+        facing: side(c, "Facing")?,
+        sticky: flag(c, "Sticky"),
+        extension_length,
+        offset,
+        prev_offset: offset,
+        pushed_blocks: children(c, "Blocks")
+            .filter_map(|b| Some((int(b, "Distance")?, text(b, "State")?)))
+            .collect(),
+    })
+}
+
+/// `BrassTunnelBlockEntity.write`. How tunnels connect is worked out again from the blocks.
+fn write_tunnel<T>(items: &impl Items<T>, tunnel: &tunnels::Tunnel<T>) -> Option<Compound> {
+    if !tunnel.state.brass {
+        return None;
+    }
+    let mut c = Compound::new();
+    put_int(&mut c, "ScrollValue", tunnel.mode as i32);
+    put_bool(&mut c, "SyncedOutput", tunnel.synced);
+    put_int(&mut c, "DistributionProgress", tunnel.progress);
+    put_int(&mut c, "PreviousIndex", tunnel.previous_output as i32);
+    if let Some(stack) = tunnel.stack.as_ref().and_then(|s| write_stack(items, s)) {
+        put(&mut c, "StackToDistribute", Tag::Compound(stack));
+    }
+    if let Some(from) = tunnel.entered_from {
+        put_int(&mut c, "StackEnteredFrom", from as i32);
+    }
+    let filters = tunnel.filters.iter().filter_map(|(dir, filter)| {
+        let mut f = Compound::new();
+        put_int(&mut f, "Side", *dir as i32);
+        put(&mut f, "Filter", Tag::Compound(items.write(filter)?));
+        Some(f)
+    });
+    put(&mut c, "Filters", list(filters));
+    Some(c)
+}
+
+fn read_tunnel<T>(items: &impl Items<T>, c: &Compound, tunnel: &mut tunnels::Tunnel<T>) {
+    tunnel.mode = tunnels::Mode::from_index(int(c, "ScrollValue").unwrap_or(0));
+    tunnel.synced = flag(c, "SyncedOutput");
+    tunnel.previous_output = count(c, "PreviousIndex").unwrap_or(0) as usize;
+    tunnel.stack = child(c, "StackToDistribute").and_then(|s| read_stack(items, s));
+    tunnel.entered_from = side(c, "StackEnteredFrom");
+    // The targets are not saved: a stack being handed out looks for them again.
+    tunnel.progress = int(c, "DistributionProgress").unwrap_or(0).min(0);
+    if tunnel.stack.is_some() {
+        tunnel.progress = -1;
+    }
+    tunnel.filters = children(c, "Filters")
+        .filter_map(|f| Some((side(f, "Side")?, items.read(child(f, "Filter")?)?)))
+        .collect();
+}
+
+/// `SawBlockEntity.write` with its `ProcessingInventory`.
+fn write_saw(saw: &SawState) -> Option<Compound> {
+    if saw.is_empty() && saw.filter.is_none() && saw.cycle == CuttingCycle::default() {
+        return None;
+    }
+    let mut c = Compound::new();
+    if let Some(input) = &saw.input {
+        put(&mut c, "Input", Tag::Compound(write_held(input)));
+    }
+    put(&mut c, "Outputs", list(saw.outputs.iter().map(write_held)));
+    put_float(&mut c, "ProcessingTime", saw.cycle.remaining);
+    put_float(&mut c, "RecipeTime", saw.cycle.duration);
+    put_bool(&mut c, "AppliedRecipe", saw.cycle.applied);
+    put_int(&mut c, "RecipeIndex", saw.cycle.recipe_index as i32);
+    if let Some(filter) = &saw.filter {
+        put_text(&mut c, "Filter", filter);
+    }
+    Some(c)
+}
+
+fn read_saw(c: &Compound) -> SawState {
+    let mut saw = SawState {
+        input: child(c, "Input").and_then(read_held),
+        outputs: children(c, "Outputs").filter_map(read_held).collect(),
+        filter: text(c, "Filter"),
+        ..SawState::default()
+    };
+    saw.cycle.remaining = float(c, "ProcessingTime").unwrap_or(-1.0);
+    saw.cycle.duration = float(c, "RecipeTime").unwrap_or(0.0);
+    saw.cycle.applied = flag(c, "AppliedRecipe") && !saw.is_empty();
+    saw.cycle.recipe_index = count(c, "RecipeIndex").unwrap_or(0) as usize;
+    saw
+}
+
+/// `ChuteBlockEntity.write`, and the filter of a Smart Chute.
+fn write_chute<T: Clone + PartialEq + SameItem>(items: &impl Items<T>, chute: &Chute<T>) -> Compound {
+    let mut c = Compound::new();
+    if let Some(item) = chute.item.as_ref().and_then(|s| write_stack(items, s)) {
+        put(&mut c, "Item", Tag::Compound(item));
+        put_float(&mut c, "ItemPosition", chute.position());
+    }
+    put_float(&mut c, "Pull", chute.pull);
+    put_float(&mut c, "Push", chute.push);
+    put_float(&mut c, "BottomAirFlowDistance", chute.bottom_pull);
+    if chute.state.smart {
+        if let Some(filter) = chute.filter.item.as_ref().and_then(|f| items.write(f)) {
+            put(&mut c, "Filter", Tag::Compound(filter));
+        }
+        put_int(&mut c, "FilterAmount", chute.filter.count as i32);
+        put_bool(&mut c, "UpTo", chute.filter.up_to);
+    }
+    c
+}
+
+fn read_chute<T: Clone + PartialEq + SameItem>(items: &impl Items<T>, c: &Compound, chute: &mut Chute<T>) {
+    if let Some(item) = child(c, "Item").and_then(|s| read_stack(items, s)) {
+        chute.put(item, float(c, "ItemPosition").unwrap_or(0.0));
+    }
+    chute.pull = float(c, "Pull").unwrap_or(0.0);
+    chute.push = float(c, "Push").unwrap_or(0.0);
+    chute.bottom_pull = float(c, "BottomAirFlowDistance").unwrap_or(0.0);
+    if chute.state.smart {
+        chute.filter.item = child(c, "Filter").and_then(|f| items.read(f));
+        chute.filter.count = count(c, "FilterAmount").unwrap_or(chute.filter.count);
+        chute.filter.up_to = flag(c, "UpTo");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The whole world
+// ---------------------------------------------------------------------------------------------
+
+/// Everything worth saving, by chunk.
+fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
+    let mut machines: BTreeMap<Pos, Compound> = BTreeMap::new();
+    let mut add = |pos: Pos, key: &str, data: Compound| {
+        put(machines.entry(pos).or_default(), key, Tag::Compound(data));
+    };
+    let mut blocks: HashSet<Pos> = HashSet::new();
+    blocks.extend(st.belts.segments().map(|(p, _)| p));
+    blocks.extend(st.tunnels.iter().map(|(p, _)| p));
+    blocks.extend(&st.known_basins);
+    blocks.extend(&st.known_millstones);
+
+    for (&pos, node) in &st.kinetics.nodes {
+        blocks.insert(pos);
+        let mut c = Compound::new();
+        match node.block_id.as_str() {
+            "create:creative_motor" | "create:rotation_speed_controller" => {
+                put_int(&mut c, "ScrollValue", node.source_rpm as i32);
+            }
+            "create:hand_crank" if node.crank_ticks > 0 => {
+                put_int(&mut c, "InUse", node.crank_ticks as i32);
+                put_bool(&mut c, "Backwards", node.source_rpm < 0.0);
+            }
+            "create:mechanical_press" if node.press_cycle.running => {
+                put_int(&mut c, "Ticks", node.press_cycle.ticks);
+                put_bool(&mut c, "Applied", node.press_cycle.applied);
+                put_int(&mut c, "Mode", node.press_mode as i32);
+            }
+            "create:mechanical_mixer" if node.mixing || node.mixer_progress > 0.0 => {
+                put_bool(&mut c, "Running", node.mixing);
+                put_int(&mut c, "Ticks", node.mixer_hold_ticks as i32);
+                put_float(&mut c, "Progress", node.mixer_progress);
+            }
+            _ => {}
+        }
+        if !c.is_empty() {
+            add(pos, "Kinetic", c);
+        }
+    }
+    for (&pos, &(progress, next)) in &st.drills {
+        let mut c = Compound::new();
+        put_int(&mut c, "Progress", progress);
+        put_int(&mut c, "NextTick", next);
+        add(pos, "Drill", c);
+    }
+    for (&pos, piston) in &st.moving_pistons {
+        add(pos, "Piston", write_piston(piston));
+    }
+    for (&pos, record) in &st.burners {
+        blocks.insert(pos);
+        add(pos, "Burner", write_burner(&record.burner));
+    }
+
+    let storage = &st.storage;
+    for (&pos, held) in storage.depots.iter().filter(|(_, h)| h.count > 0) {
+        add(pos, "Depot", write_held(held));
+    }
+    for (&pos, basin) in &storage.basins {
+        if let Some(c) = write_basin(basin) {
+            add(pos, "Basin", c);
+        }
+    }
+    for (&pos, mill) in &storage.millstones {
+        if let Some(c) = write_millstone(mill) {
+            add(pos, "Millstone", c);
+        }
+    }
+    for (&pos, tank) in storage.drains.iter().chain(&storage.fluid_tanks) {
+        blocks.insert(pos);
+        if tank.amount() > 0 {
+            let mut c = Compound::new();
+            write_fluid(&mut c, &tank.fluid);
+            add(pos, "Tank", c);
+        }
+    }
+    for (&pos, spout) in &storage.spouts {
+        blocks.insert(pos);
+        let mut c = Compound::new();
+        put_int(&mut c, "ProcessingTicks", spout.processing_ticks);
+        write_fluid(&mut c, &spout.tank.fluid);
+        add(pos, "Spout", c);
+    }
+    for (&pos, deployer) in &storage.deployers {
+        blocks.insert(pos);
+        add(pos, "Deployer", write_deployer(deployer));
+    }
+
+    for (pos, funnel) in st.funnels.iter() {
+        blocks.insert(pos);
+        let mut c = Compound::new();
+        put_int(&mut c, "TransferCooldown", funnel.cooldown as i32);
+        if funnel.state.brass {
+            if let Some(filter) = funnel.filter.as_ref().and_then(|f| host.write(f)) {
+                put(&mut c, "Filter", Tag::Compound(filter));
+            }
+            put_int(&mut c, "FilterAmount", funnel.count as i32);
+            put_bool(&mut c, "UpTo", funnel.up_to);
+        } else if funnel.cooldown == 0 {
+            continue;
+        }
+        add(pos, "Funnel", c);
+    }
+    for (pos, tunnel) in st.tunnels.iter() {
+        if let Some(c) = write_tunnel(&host, tunnel) {
+            add(pos, "Tunnel", c);
+        }
+    }
+    for (&pos, saw) in &storage.saws {
+        if let Some(c) = write_saw(saw) {
+            add(pos, "Saw", c);
+        }
+    }
+    for (pos, chute) in storage.chutes.iter() {
+        blocks.insert(pos);
+        add(pos, "Chute", write_chute(&host, chute));
+    }
+    let waiting = st.saves.belts.iter().map(|(p, i)| (*p, i));
+    for (pos, inventory) in st.belts.chains().map(|(p, c)| (p, &c.inventory)).chain(waiting) {
+        if let Some(c) = write_belt(&host, inventory) {
+            add(pos, "Belt", c);
+        }
+    }
+
+    let mut out: BTreeMap<Chunk, (Vec<Pos>, Vec<Tag>)> = BTreeMap::new();
+    for pos in blocks {
+        out.entry(chunk_of(pos)).or_default().0.push(pos);
+    }
+    for (pos, mut machine) in machines {
+        put(&mut machine, "At", Tag::IntArray(pos.to_vec()));
+        out.entry(chunk_of(pos)).or_default().1.push(Tag::Compound(machine));
+    }
+    out.into_iter()
+        .map(|(chunk, (mut blocks, machines))| {
+            blocks.sort_unstable();
+            let mut c = Compound::new();
+            put_int(&mut c, "Version", 1);
+            put(&mut c, "Blocks", Tag::IntArray(blocks.concat()));
+            put(&mut c, "Machines", Tag::List(machines));
+            (chunk, c)
+        })
+        .collect()
+}
+
+/// Puts one saved machine back into the records its block has just been given.
+fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compound) {
+    if let Some(k) = child(c, "Kinetic") {
+        if let Some(node) = st.kinetics.nodes.get_mut(&pos) {
+            match id {
+                "create:creative_motor" | "create:rotation_speed_controller" => {
+                    if let Some(rpm) = int(k, "ScrollValue") {
+                        node.source_rpm = rpm.clamp(-256, 256) as f32;
+                    }
+                }
+                "create:hand_crank" => {
+                    node.crank_ticks = count(k, "InUse").unwrap_or(0);
+                    if node.crank_ticks > 0 {
+                        node.source_rpm = if flag(k, "Backwards") { -32.0 } else { 32.0 };
+                    }
+                }
+                "create:mechanical_press" => {
+                    node.press_cycle.running = true;
+                    node.press_cycle.ticks = int(k, "Ticks").unwrap_or(0);
+                    node.press_cycle.applied = flag(k, "Applied");
+                    node.prev_press_ticks = node.press_cycle.ticks;
+                    node.press_mode = match int(k, "Mode") {
+                        Some(1) => PressMode::Belt,
+                        Some(2) => PressMode::Basin,
+                        _ => PressMode::World,
+                    };
+                }
+                "create:mechanical_mixer" => {
+                    node.mixing = flag(k, "Running");
+                    node.mixer_hold_ticks = count(k, "Ticks").unwrap_or(0);
+                    node.mixer_progress = float(k, "Progress").unwrap_or(0.0);
+                    node.prev_mixer_progress = node.mixer_progress;
+                }
+                _ => {}
+            }
+            st.kinetics.dirty = true;
+        }
+    }
+    match id {
+        "create:mechanical_drill" | crate::saw::ID => {
+            if let Some(d) = child(c, "Drill") {
+                let read = |key| int(d, key).unwrap_or(0);
+                st.drills.insert(pos, (read("Progress"), read("NextTick")));
+            }
+            if let Some(saw) = child(c, "Saw") {
+                st.storage.saws.insert(pos, read_saw(saw));
+            }
+        }
+        "create:mechanical_piston" | "create:sticky_mechanical_piston" => {
+            if let Some(piston) = child(c, "Piston").and_then(read_piston) {
+                st.moving_pistons.insert(pos, piston);
+                st.saves.waking.insert(pos, st.tick_counter + WAKE_TICKS);
+            }
+        }
+        "create:blaze_burner" => {
+            if let (Some(b), Some(record)) = (child(c, "Burner"), st.burners.get_mut(&pos)) {
+                read_burner(b, &mut record.burner);
+            }
+        }
+        "create:depot" => {
+            if let Some(held) = child(c, "Depot").and_then(read_held) {
+                st.storage.depots.insert(pos, held);
+            }
+        }
+        "create:basin" => {
+            if let Some(b) = child(c, "Basin") {
+                st.storage.basins.insert(pos, read_basin(b));
+            }
+        }
+        "create:millstone" => {
+            if let Some(m) = child(c, "Millstone") {
+                st.storage.millstones.insert(pos, read_millstone(m));
+            }
+        }
+        "create:item_drain" | "create:fluid_tank" | "create:creative_fluid_tank" => {
+            let tanks = if id == "create:item_drain" {
+                &mut st.storage.drains
+            } else {
+                &mut st.storage.fluid_tanks
+            };
+            if let (Some(t), Some(tank)) = (child(c, "Tank"), tanks.get_mut(&pos)) {
+                fill(tank, read_fluid(t));
+            }
+        }
+        "create:spout" => {
+            if let (Some(s), Some(spout)) = (child(c, "Spout"), st.storage.spouts.get_mut(&pos)) {
+                spout.processing_ticks = int(s, "ProcessingTicks").unwrap_or(-1);
+                fill(&mut spout.tank, read_fluid(s));
+            }
+        }
+        "create:deployer" => {
+            if let Some(d) = child(c, "Deployer") {
+                st.storage.deployers.insert(pos, read_deployer(d));
+            }
+        }
+        _ => {}
+    }
+    if let (Some(f), Some(funnel)) = (child(c, "Funnel"), st.funnels.get_mut(pos)) {
+        funnel.cooldown = count(f, "TransferCooldown").unwrap_or(0);
+        if funnel.state.brass {
+            funnel.filter = child(f, "Filter").and_then(|i| host.read(i));
+            funnel.count = count(f, "FilterAmount").unwrap_or(funnel.count);
+            funnel.up_to = flag(f, "UpTo");
+        }
+    }
+    if let (Some(t), Some(tunnel)) = (child(c, "Tunnel"), st.tunnels.get_mut(pos)) {
+        read_tunnel(&host, t, tunnel);
+    }
+    if let (Some(saved), Some(chute)) = (child(c, "Chute"), st.storage.chutes.get_mut(pos)) {
+        read_chute(&host, saved, chute);
+        chute.filter.max = crate::chute_hooks::max_count(host, chute.filter.item.as_ref());
+    }
+    if let (Some(b), Some(_)) = (child(c, "Belt"), st.belts.segment(pos)) {
+        st.saves.belts.insert(pos, read_belt(&host, b));
+    }
+}
+
+fn fill(tank: &mut FluidContainerState, fluid: Option<(String, u32)>) {
+    tank.fluid = fluid.map(|(id, amount)| (id, amount.min(tank.capacity)));
+}
+
+/// Gives a belt that has just been put together the items it was saved with.
+pub fn fill_belts(belts: &mut BeltWorld<ItemStack>, saves: &mut Saves) {
+    saves.belts.retain(|pos, inventory| match belts.inventory_mut(*pos) {
+        Some(items) => {
+            let saved = std::mem::take(inventory);
+            items.positive = saved.positive;
+            items.items.extend(saved.items);
+            false
+        }
+        None => belts.segment(*pos).is_some(),
+    });
+}
+
+/// Reads the chunks that arrived since the last tick.
+pub fn load(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState) {
+    if st.saves.arrived.is_empty() {
+        return;
+    }
+    let mut waiting = Vec::new();
+    for chunk in std::mem::take(&mut st.saves.arrived) {
+        if st.saves.read.contains(&chunk) {
+            continue;
+        }
+        if !level.chunk_ref(host, chunk).is_some_and(|c| c.loaded(host)) {
+            continue;
+        }
+        let saved = match MACHINES.get_existing(host, Holder::Chunk(chunk)) {
+            Ok(saved) => saved,
+            Err(mod_api::AttachmentError::HolderBusy) => {
+                waiting.push(chunk);
+                continue;
+            }
+            Err(error) => {
+                eprintln!("create: the machines of chunk {chunk:?} can't be read: {error:?}");
+                st.saves.unreadable.insert(chunk);
+                None
+            }
+        };
+        st.saves.read.insert(chunk);
+        let Some(saved) = saved else { continue };
+        if let Some(Tag::IntArray(blocks)) = get(&saved, "Blocks") {
+            for pos in blocks.chunks_exact(3) {
+                crate::adopt_block(host, level, st, [pos[0], pos[1], pos[2]]);
+            }
+        }
+        for machine in children(&saved, "Machines") {
+            let Some(Tag::IntArray(at)) = get(machine, "At") else { continue };
+            let Ok(pos) = Pos::try_from(at.as_slice()) else { continue };
+            if let Some(id) = crate::adopt_block(host, level, st, pos) {
+                restore(host, st, pos, &id, machine);
+            }
+        }
+        st.saves.written.insert(chunk, saved);
+    }
+    st.saves.arrived = waiting;
+}
+
+/// Copies the machines whose state changed into their chunks. Done every tick: once the last player
+/// has gone to another dimension the Overworld can't be written to, and a copy that is behind its
+/// chunk would lose or double items.
+pub fn store(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState) {
+    let tick = st.tick_counter;
+    st.saves.waking.retain(|_, until| tick < *until);
+    let mut current = collect(host, st);
+    for chunk in st.saves.written.keys() {
+        current.entry(*chunk).or_default();
+    }
+    for (chunk, machines) in current {
+        if st.saves.unreadable.contains(&chunk)
+            || st.saves.written.get(&chunk).map_or(machines.is_empty(), |old| *old == machines)
+        {
+            continue;
+        }
+        if !st.saves.read.contains(&chunk) {
+            st.saves.arrived.push(chunk);
+            continue;
+        }
+        if !level.chunk_ref(host, chunk).is_some_and(|c| c.loaded(host)) {
+            continue;
+        }
+        let holder = Holder::Chunk(chunk);
+        let result = if machines.is_empty() {
+            MACHINES.remove(host, holder).map(|_| ())
+        } else {
+            MACHINES.set(host, holder, machines.clone())
+        };
+        match result {
+            Ok(()) if machines.is_empty() => {
+                st.saves.written.remove(&chunk);
+            }
+            Ok(()) => {
+                st.saves.written.insert(chunk, machines);
+            }
+            // Tried again on the next tick.
+            Err(error) => eprintln!("create: chunk {chunk:?} can't take its machines: {error:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "persistence_tests.rs"]
+mod tests;

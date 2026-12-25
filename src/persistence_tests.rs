@@ -1,0 +1,173 @@
+use super::*;
+use crate::chutes::{ChuteState, Chutes};
+
+struct Names;
+
+impl Items<&'static str> for Names {
+    fn write(&self, item: &&'static str) -> Option<Compound> {
+        let mut c = Compound::new();
+        put_text(&mut c, "id", item);
+        Some(c)
+    }
+
+    fn read(&self, tag: &Compound) -> Option<&'static str> {
+        ["dirt", "sand"].into_iter().find(|name| text(tag, "id").as_deref() == Some(name))
+    }
+}
+
+fn moving(name: &'static str, count: u32, position: f32) -> Transported<&'static str> {
+    Transported {
+        stack: Stack { payload: name, count, maximum: 64 },
+        position,
+        previous_position: position - 0.25,
+        side_offset: 0.5,
+        previous_side_offset: 0.25,
+        angle: 90,
+        inserted_at: 1,
+        inserted_from: Dir::West,
+        locked: true,
+        externally_locked: false,
+        fan: Processing { kind: Some(ProcessingType::Splashing), time: 7 },
+        scheduled_removal: false,
+    }
+}
+
+#[test]
+fn a_belt_keeps_its_items() {
+    let inventory = Inventory {
+        items: vec![moving("dirt", 5, 3.5), moving("sand", 1, 1.5)],
+        pending: Vec::new(),
+        positive: true,
+    };
+    let read = read_belt(&Names, &write_belt(&Names, &inventory).unwrap());
+    assert_eq!(read.items, inventory.items);
+    assert!(read.positive && read.pending.is_empty());
+}
+
+#[test]
+fn items_on_their_way_in_take_their_place_on_the_belt() {
+    for positive in [true, false] {
+        let inventory = Inventory {
+            items: vec![moving("dirt", 1, 2.0)],
+            pending: vec![moving("sand", 1, 3.0), moving("sand", 1, 1.0)],
+            positive,
+        };
+        let read = read_belt(&Names, &write_belt(&Names, &inventory).unwrap());
+        let positions: Vec<f32> = read.items.iter().map(|i| i.position).collect();
+        assert_eq!(positions, if positive { [3.0, 2.0, 1.0] } else { [1.0, 2.0, 3.0] });
+    }
+}
+
+#[test]
+fn items_leaving_a_belt_are_not_saved() {
+    let mut gone = moving("dirt", 5, 3.5);
+    gone.scheduled_removal = true;
+    let inventory = Inventory { items: vec![gone], pending: Vec::new(), positive: false };
+    assert!(write_belt(&Names, &inventory).is_none());
+}
+
+#[test]
+fn an_unknown_item_does_not_take_the_others_with_it() {
+    let inventory = Inventory {
+        items: vec![moving("removed_mod_item", 5, 3.5), moving("sand", 1, 1.5)],
+        pending: Vec::new(),
+        positive: true,
+    };
+    let read = read_belt(&Names, &write_belt(&Names, &inventory).unwrap());
+    assert_eq!(read.items.len(), 1);
+    assert_eq!(read.items[0].stack.payload, "sand");
+}
+
+#[test]
+fn a_moving_piston_keeps_the_blocks_it_carries() {
+    let piston = MovingPiston {
+        facing: Dir::South,
+        sticky: true,
+        extension_length: 4,
+        offset: 1.75,
+        prev_offset: 1.5,
+        pushed_blocks: vec![(1, "minecraft:stone".into()), (2, "minecraft:oak_log[axis=x]".into())],
+    };
+    let read = read_piston(&write_piston(&piston)).unwrap();
+    assert_eq!(read.pushed_blocks, piston.pushed_blocks);
+    assert_eq!((read.facing, read.sticky, read.extension_length), (Dir::South, true, 4));
+    assert_eq!((read.offset, read.prev_offset), (1.75, 1.75));
+}
+
+#[test]
+fn machines_keep_what_they_hold() {
+    let held = |id: &str, count| HeldItem { item_id: id.into(), count };
+    let mut basin = BasinState::default();
+    assert!(write_basin(&basin).is_none());
+    basin.add_item("minecraft:sand", 3);
+    basin.add_fluid("minecraft:water", 250);
+    let basin = read_basin(&write_basin(&basin).unwrap());
+    assert_eq!((basin.items[0].item_id.as_str(), basin.items[0].count), ("minecraft:sand", 3));
+    assert_eq!(basin.fluid, Some(("minecraft:water".into(), 250)));
+
+    let mill = MillstoneState {
+        input: Some(held("minecraft:wheat", 9)),
+        outputs: vec![held("create:wheat_flour", 2)],
+        timer: 55,
+    };
+    let mill = read_millstone(&write_millstone(&mill).unwrap());
+    assert_eq!((mill.input.unwrap().count, mill.outputs[0].count, mill.timer), (9, 2, 55));
+
+    let deployer = DeployerState {
+        attack_mode: true,
+        held_item: Some(held("minecraft:stick", 1)),
+        phase: 2,
+        timer: 10,
+        extension: 0.5,
+        ..DeployerState::default()
+    };
+    let deployer = read_deployer(&write_deployer(&deployer));
+    assert!(deployer.attack_mode && deployer.held_item.is_some());
+    assert_eq!((deployer.phase, deployer.timer, deployer.extension), (2, 10, 0.5));
+
+    let burner = Burner { fuel: Fuel::Special, remaining: 1234, ..Burner::default() };
+    let mut read = Burner::default();
+    read_burner(&write_burner(&burner), &mut read);
+    assert_eq!((read.fuel, read.remaining, read.creative), (Fuel::Special, 1234, false));
+}
+
+#[test]
+fn chunks_follow_negative_positions() {
+    assert_eq!(chunk_of([-1, 64, 16]), [-1, 1]);
+    assert_eq!(chunk_of([-16, 64, -17]), [-1, -2]);
+}
+
+#[test]
+fn a_chute_keeps_its_item_and_filter() {
+    let smart = ChuteState { smart: true, ..ChuteState::DEFAULT };
+    let mut chutes = Chutes::<&'static str>::default();
+    chutes.set_state([0, 0, 0], Some(smart));
+    let chute = chutes.get_mut([0, 0, 0]).unwrap();
+    chute.put(Stack { payload: "sand", count: 9, maximum: 64 }, 0.375);
+    chute.pull = -8.0;
+    chute.filter.item = Some("sand");
+    chute.filter.count = 7;
+    chute.filter.up_to = false;
+    let saved = write_chute(&Names, chute);
+
+    let mut chutes = Chutes::<&'static str>::default();
+    chutes.set_state([0, 0, 0], Some(smart));
+    let chute = chutes.get_mut([0, 0, 0]).unwrap();
+    read_chute(&Names, &saved, chute);
+    assert_eq!(chute.item.as_ref().map(|s| (s.payload, s.count)), Some(("sand", 9)));
+    assert_eq!((chute.position(), chute.pull), (0.375, -8.0));
+    assert_eq!((chute.filter.item, chute.filter.count, chute.filter.up_to), (Some("sand"), 7, false));
+}
+
+#[test]
+fn a_saw_goes_on_where_it_stopped() {
+    let mut saw = SawState::default();
+    assert!(saw.insert("minecraft:oak_log"));
+    saw.cycle.remaining = 12.5;
+    saw.cycle.recipe_index = 3;
+    saw.filter = Some("minecraft:oak_planks".to_owned());
+    let read = read_saw(&write_saw(&saw).unwrap());
+    assert_eq!(read.input.unwrap().item_id, "minecraft:oak_log");
+    assert_eq!((read.cycle, read.filter), (saw.cycle, saw.filter));
+    assert!(write_saw(&SawState::default()).is_none());
+}

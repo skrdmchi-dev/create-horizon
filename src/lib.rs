@@ -9,6 +9,7 @@ mod funnels;
 mod tunnel_hooks;
 mod tunnels;
 mod goggles_hud;
+mod persistence;
 mod placement_helpers;
 mod recipes;
 mod recipes_data;
@@ -28,16 +29,16 @@ use crate::engine::placement::Direction as Dir;
 use crate::engine::pressing::{Action as PressAction, PressMode};
 use mod_api::{BlockShapeKind, HostBlockStates};
 use mod_api::{
-    BlockChangedEvent, BlockMetadata, BlockPart, BlockState, BlockUpdateFlags, ClientHost,
+    BlockChangedEvent, BlockMetadata, BlockPart, BlockState, BlockUpdateFlags, ChunkLoadEvent, ClientHost,
     ClientResourcesReloadedEvent, ClientSetupEvent, ClientTickPostEvent, CrosshairTarget,
     Direction, Flow, Hand, Hooks, Host, HostSide, Identifier, InteractionResult, ItemKey,
-    ItemStack, KeyMappingPreEvent, LevelDimension, LevelHost, LivingEquipmentChangeEvent,
+    ItemStack, KeyMappingPreEvent, LevelDimension, LevelHost, LevelTickPostEvent, LevelTickPreEvent, LivingEquipmentChangeEvent,
     LogicalSide,
     MouseButtonPreEvent, ParticleKey, ParticleOptions, PlacementSource, Registrar,
     RegistrationContext, RenderGuiPostEvent, RightClickBlockEvent, RightClickItemEvent,
     ScreenClosingEvent, ScreenMouseButtonReleasedPreEvent, ScreenMouseScrolledPreEvent,
-    ScreenRenderPostEvent, ServerHost, ServerTickEvent, ServerTickPhase, SoundPlay, SoundSource,
-    StandaloneModelsEvent, StateForPlacementEvent, SubmitCustomGeometryEvent, WorldRenderView,
+    ScreenRenderPostEvent, ServerHost, ServerStoppedEvent, ServerTickEvent, ServerTickPhase, SoundPlay, SoundSource,
+    StandaloneModelsEvent, StateForPlacementEvent, SubmitCustomGeometryEvent, WorldRenderView, WorldSaveStartEvent,
 };
 
 use goggles_hud::GogglesHudState;
@@ -111,6 +112,9 @@ struct CreateState {
     air_particle_key: Option<ParticleKey>,
     server_clock: frame_clock::ServerClock,
     smooth_time: frame_clock::SmoothTime,
+    /// Not stopped by `/tick freeze`.
+    world_running: bool,
+    saves: persistence::Saves,
 }
 
 fn state() -> &'static Mutex<CreateState> {
@@ -119,6 +123,33 @@ fn state() -> &'static Mutex<CreateState> {
 }
 
 impl CreateState {
+    /// Drops every machine of a world that has closed, or the next one opened would have them.
+    fn forget_world(&mut self) {
+        self.kinetics = KineticWorld::default();
+        self.storage = MachineStorage::default();
+        self.burners.clear();
+        self.known_basins.clear();
+        self.known_millstones.clear();
+        self.drills.clear();
+        self.drill_break_targets.clear();
+        self.fan_item_timers.clear();
+        self.piston_cooldowns.clear();
+        self.moving_pistons.clear();
+        self.pending_tank_sync.clear();
+        self.last_scan_cell = None;
+        self.pending_scans.clear();
+        self.belts = belts::BeltWorld::default();
+        self.belt_first.clear();
+        self.funnels = funnel_hooks::Funnels::default();
+        self.tunnels = tunnels::Tunnels::default();
+        self.changed_blocks.clear();
+        self.dropped_stacks.clear();
+        self.dropped_items.clear();
+        self.chute_crumbs.clear();
+        self.pending_filters.clear();
+        self.saves = persistence::Saves::default();
+    }
+
     /// `ValueSettingsClient.startInteractionWith`, for a filter slot with an amount to set.
     fn start_filter_hold(&mut self, host: &dyn mod_api::Host, pos: [i32; 3]) {
         let above_belt = self.belts.segment([pos[0], pos[1] - 1, pos[2]]).is_some();
@@ -221,6 +252,14 @@ fn with_state(
         f(host, &mut st);
     }
     finish_deferring(host);
+}
+
+/// The level machines run in. It is not open while everyone is elsewhere.
+fn overworld(host: &dyn ServerHost) -> Option<mod_api::LevelRef> {
+    host.levels()
+        .list_levels()
+        .into_iter()
+        .find(|level| level.dimension() == mod_api::DimensionKey::OVERWORLD)
 }
 
 fn finish_deferring(host: &dyn ServerHost) {
@@ -935,6 +974,91 @@ fn apply_block_change(
             st.burners.remove(&pos);
         }
     }
+}
+
+/// Gives the block at `pos` the records its machine needs, and drops those of a machine that is
+/// gone. Returns the name of a Create block.
+fn adopt_block(
+    host: &dyn Host,
+    overworld: mod_api::LevelRef,
+    st: &mut CreateState,
+    pos: [i32; 3],
+) -> Option<String> {
+    if let Some(bs) = overworld.block_state(host, pos) {
+        if let Some(s) = host.block_state_string(bs) {
+            if s.starts_with("create:") {
+                let p = parse_state_str(&s);
+                if is_kinetic_block(p.id) {
+                    st.kinetics.set_block_full(
+                        pos,
+                        p.id,
+                        p.axis,
+                        p.facing,
+                        p.powered,
+                        p.top_shaft,
+                        p.bottom_shaft,
+                        p.extension,
+                        p.axis_along_first,
+                    );
+                }
+                if let Some(belt) = belts::BeltSegment::from_state(&s) {
+                    st.belts.set_state(pos, Some(belt));
+                }
+                st.funnels
+                    .set_state(pos, funnels::FunnelState::from_state(&s));
+                st.tunnels
+                    .set_state(pos, tunnels::TunnelState::from_state(&s));
+                st.storage
+                    .chutes
+                    .set_state(pos, chutes::ChuteState::from_state(&s));
+                if p.id == "create:basin" {
+                    st.known_basins.insert(pos);
+                } else if p.id == "create:millstone" {
+                    st.known_millstones.insert(pos);
+                } else if p.id == "create:fluid_tank" {
+                    st.storage
+                        .fluid_tanks
+                        .entry(pos)
+                        .or_insert_with(|| FluidContainerState::new(8000));
+                    st.pending_tank_sync.insert(pos);
+                } else if p.id == "create:creative_fluid_tank" {
+                    st.storage.fluid_tanks.entry(pos).or_insert_with(|| {
+                        let mut c = FluidContainerState::new(8000);
+                        c.creative = true;
+                        c
+                    });
+                } else if p.id == "create:spout" {
+                    st.storage.spouts.entry(pos).or_default();
+                } else if p.id == "create:item_drain" {
+                    st.storage
+                        .drains
+                        .entry(pos)
+                        .or_insert_with(|| FluidContainerState::new(1500));
+                } else if p.id == "create:deployer" {
+                    st.storage.deployers.entry(pos).or_default();
+                } else if p.id == "create:blaze_burner" {
+                    let above = overworld
+                        .block_state(host, [pos[0], pos[1] + 1, pos[2]])
+                        .and_then(|b| host.block_state_string(b))
+                        .is_some_and(|st_s| st_s.starts_with("create:basin"));
+                    sync_burner_record(
+                        st, pos, p.blaze, p.facing, above,
+                    );
+                }
+                return Some(p.id.to_owned());
+            } else {
+                if st.kinetics.nodes.remove(&pos).is_some() {
+                    st.kinetics.dirty = true;
+                }
+                st.known_basins.remove(&pos);
+                st.burners.remove(&pos);
+                st.funnels.set_state(pos, None);
+                st.tunnels.set_state(pos, None);
+                st.storage.chutes.set_state(pos, None);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -3335,7 +3459,14 @@ impl Hooks for CreateMod {
                         st.storage
                             .millstones
                             .get_mut(&pos)
-                            .map(|m| std::mem::take(&mut m.outputs))
+                            .map(|m| {
+                                // The input only comes back once there is no output.
+                                let mut taken = std::mem::take(&mut m.outputs);
+                                if taken.is_empty() {
+                                    taken.extend(m.input.take());
+                                }
+                                taken
+                            })
                     })
                     .unwrap_or_default();
                 if !extracted.is_empty() {
@@ -3416,16 +3547,70 @@ impl Hooks for CreateMod {
         Flow::Continue
     }
 
-    fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
-        // Told at the start and at the end of every tick: machines tick once, and not at all
-        // while the world is frozen.
-        if !matches!(event.phase, ServerTickPhase::ServerTickStart { world_running: true, .. }) {
-            return;
+    fn chunk_load(&self, _host: &mut dyn ServerHost, event: &mut ChunkLoadEvent<'_>) {
+        if event.dimension == "minecraft:overworld" {
+            if let Ok(mut st) = state().lock() {
+                st.saves.arrived(event.chunk);
+            }
         }
-        let Some(overworld) = host.levels().list_levels().into_iter().next() else {
+    }
+
+    fn world_save_start(&self, host: &mut dyn ServerHost, _event: &mut WorldSaveStartEvent) {
+        let Some(overworld) = overworld(host) else {
             return;
         };
+        if !persistence::in_overworld(host) {
+            return;
+        }
+        if let Ok(mut st) = state().lock() {
+            persistence::load(host, overworld, &mut st);
+            persistence::store(host, overworld, &mut st);
+        }
+    }
 
+    fn level_tick_pre(&self, host: HostSide, event: &mut LevelTickPreEvent) {
+        let HostSide::Server(host) = host else { return };
+        if event.level.dimension() != mod_api::DimensionKey::OVERWORLD {
+            return;
+        }
+        persistence::mark_overworld(host);
+        if let Ok(mut st) = state().lock() {
+            persistence::load(host, event.level, &mut st);
+        }
+        if state().lock().is_ok_and(|st| st.world_running) {
+            self.tick_machines(host, event.level);
+        }
+    }
+
+    fn level_tick_post(&self, host: HostSide, event: &mut LevelTickPostEvent) {
+        let HostSide::Server(host) = host else { return };
+        if event.level.dimension() != mod_api::DimensionKey::OVERWORLD {
+            return;
+        }
+        if let Ok(mut st) = state().lock() {
+            persistence::store(host, event.level, &mut st);
+        }
+    }
+
+    fn server_stopped(&self, _host: &mut dyn ServerHost, _event: &mut ServerStoppedEvent) {
+        if let Ok(mut st) = state().lock() {
+            st.forget_world();
+        }
+    }
+
+    fn server_tick(&self, _host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
+        // Told at the start and at the end of every tick.
+        if let ServerTickPhase::ServerTickStart { world_running, .. } = event.phase {
+            if let Ok(mut st) = state().lock() {
+                st.world_running = world_running;
+            }
+        }
+    }
+}
+
+impl CreateMod {
+    /// Steps every machine once, as part of the Overworld's own tick.
+    fn tick_machines(&self, host: &mut dyn ServerHost, overworld: mod_api::LevelRef) {
         let mut breaks: Vec<[i32; 3]> = Vec::new();
         let mut break_progress_writes: Vec<(i32, [i32; 3], i32)> = Vec::new();
         let mut break_effects: Vec<([i32; 3], BlockState)> = Vec::new();
@@ -3479,79 +3664,7 @@ impl Hooks for CreateMod {
                     for dx in -16..=16 {
                         for dz in -16..=16 {
                             let pos = [c[0] + dx, y, c[2] + dz];
-                            if let Some(bs) = overworld.block_state(host, pos) {
-                                if let Some(s) = host.block_state_string(bs) {
-                                    if s.starts_with("create:") {
-                                        let p = parse_state_str(&s);
-                                        if is_kinetic_block(p.id) {
-                                            st.kinetics.set_block_full(
-                                                pos,
-                                                p.id,
-                                                p.axis,
-                                                p.facing,
-                                                p.powered,
-                                                p.top_shaft,
-                                                p.bottom_shaft,
-                                                p.extension,
-                                                p.axis_along_first,
-                                            );
-                                        }
-                                        if let Some(belt) = belts::BeltSegment::from_state(&s) {
-                                            st.belts.set_state(pos, Some(belt));
-                                        }
-                                        st.funnels
-                                            .set_state(pos, funnels::FunnelState::from_state(&s));
-                                        st.tunnels
-                                            .set_state(pos, tunnels::TunnelState::from_state(&s));
-                                        st.storage
-                                            .chutes
-                                            .set_state(pos, chutes::ChuteState::from_state(&s));
-                                        if p.id == "create:basin" {
-                                            st.known_basins.insert(pos);
-                                        } else if p.id == "create:millstone" {
-                                            st.known_millstones.insert(pos);
-                                        } else if p.id == "create:fluid_tank" {
-                                            st.storage
-                                                .fluid_tanks
-                                                .entry(pos)
-                                                .or_insert_with(|| FluidContainerState::new(8000));
-                                            st.pending_tank_sync.insert(pos);
-                                        } else if p.id == "create:creative_fluid_tank" {
-                                            st.storage.fluid_tanks.entry(pos).or_insert_with(|| {
-                                                let mut c = FluidContainerState::new(8000);
-                                                c.creative = true;
-                                                c
-                                            });
-                                        } else if p.id == "create:spout" {
-                                            st.storage.spouts.entry(pos).or_default();
-                                        } else if p.id == "create:item_drain" {
-                                            st.storage
-                                                .drains
-                                                .entry(pos)
-                                                .or_insert_with(|| FluidContainerState::new(1500));
-                                        } else if p.id == "create:deployer" {
-                                            st.storage.deployers.entry(pos).or_default();
-                                        } else if p.id == "create:blaze_burner" {
-                                            let above = overworld
-                                                .block_state(host, [pos[0], pos[1] + 1, pos[2]])
-                                                .and_then(|b| host.block_state_string(b))
-                                                .is_some_and(|st_s| st_s.starts_with("create:basin"));
-                                            sync_burner_record(
-                                                &mut st, pos, p.blaze, p.facing, above,
-                                            );
-                                        }
-                                    } else {
-                                        if st.kinetics.nodes.remove(&pos).is_some() {
-                                            st.kinetics.dirty = true;
-                                        }
-                                        st.known_basins.remove(&pos);
-                                        st.burners.remove(&pos);
-                                        st.funnels.set_state(pos, None);
-                                        st.tunnels.set_state(pos, None);
-                                        st.storage.chutes.set_state(pos, None);
-                                    }
-                                }
-                            }
+                            adopt_block(host, overworld, &mut st, pos);
                         }
                     }
                     cur_dy += 1;
@@ -4661,6 +4774,7 @@ impl Hooks for CreateMod {
             // 15a. Advance already-moving piston contraptions smoothly every tick (`clamp(rpm/512, -0.49, 0.49)`)!
             let moving_keys: Vec<[i32; 3]> = st.moving_pistons.keys().copied().collect();
             for ppos in moving_keys {
+                let waking = st.saves.is_waking(ppos, st.tick_counter);
                 let node_opt = st.kinetics.nodes.get(&ppos).and_then(|n| {
                     matches!(
                         n.block_id.as_str(),
@@ -4673,7 +4787,7 @@ impl Hooks for CreateMod {
                     mp.prev_offset = mp.offset;
                     match node_opt {
                         None => should_disassemble = true,
-                        Some(rpm) if rpm.abs() < 0.1 => should_disassemble = true,
+                        Some(rpm) if rpm.abs() < 0.1 => should_disassemble = !waking,
                         Some(rpm) => {
                             let speed = (rpm / 512.0).clamp(-0.49, 0.49);
                             let fv = mp.facing.vector();

@@ -298,11 +298,11 @@ pub struct Tunnel<T> {
     pub stack: Option<Stack<T>>,
     /// To the left and to the right, as seen along the positive axis.
     pub connected: [bool; 2],
-    entered_from: Option<Dir>,
-    progress: i32,
-    previous_output: usize,
+    pub(crate) entered_from: Option<Dir>,
+    pub(crate) progress: i32,
+    pub(crate) previous_output: usize,
     new_item: bool,
-    synced: bool,
+    pub(crate) synced: bool,
     /// Filtered, then unfiltered.
     targets: [Vec<(Pos, Dir)>; 2],
     fresh: bool,
