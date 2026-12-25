@@ -66,6 +66,8 @@ pub enum Kind {
         bottom_shaft: bool,
     },
     Press,
+    /// A Mechanical Saw facing up or down: a shaft on both sides.
+    VerticalSaw,
     LinearActuator,
     Millstone,
     /// MechanicalMixerBlock is a fixed-Y small cog without a shaft port.
@@ -163,7 +165,7 @@ impl Node {
     pub fn impact(self) -> f32 {
         match self.kind {
             Kind::Press | Kind::CrushingWheel => 8.0,
-            Kind::Millstone | Kind::Mixer | Kind::LinearActuator | Kind::Pump => 4.0,
+            Kind::Millstone | Kind::Mixer | Kind::LinearActuator | Kind::Pump | Kind::VerticalSaw => 4.0,
             Kind::Consumer { impact, .. } => impact,
             Kind::Crafter | Kind::MechanicalArm => 2.0,
             _ => 0.0,

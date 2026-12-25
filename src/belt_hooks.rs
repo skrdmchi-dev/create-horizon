@@ -389,6 +389,7 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
                     | "create:millstone"
                     | "create:chute"
                     | "create:smart_chute"
+                    | crate::saw::ID
             ) || FunnelState::from_state(&s).is_some()
         })
     }
@@ -496,6 +497,14 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
                         mill.timer = 100;
                     }
                     left.count = 0;
+                }
+            }
+            crate::saw::ID if block.contains("facing=up") => {
+                if self.storage.saws.get(&pos).is_none_or(|s| s.is_empty()) {
+                    if !simulate {
+                        self.storage.saws.entry(pos).or_default().insert(&id);
+                    }
+                    left.count -= 1;
                 }
             }
             _ => {}
@@ -640,6 +649,73 @@ pub struct BeltWrites {
     discards: Vec<EntityRef>,
     shrinks: Vec<(EntityRef, ItemStack)>,
     carried: Vec<(EntityRef, Carry)>,
+}
+
+/// Whether a machine can push its output into the block at `pos`.
+pub(crate) fn takes_from_machine(
+    host: &dyn Host,
+    level: LevelRef,
+    st: &CreateState,
+    pos: Pos,
+) -> bool {
+    st.belts.segment(pos).is_some()
+        || block_string(host, level, pos).is_some_and(|s| {
+            matches!(
+                parse_state_str(&s).id,
+                "create:depot"
+                    | "create:basin"
+                    | "create:millstone"
+                    | "create:chute"
+                    | "create:smart_chute"
+            ) || (parse_state_str(&s).id == crate::saw::ID && s.contains("facing=up"))
+        })
+}
+
+/// `DirectBeltInputBehaviour.handleInsertion` from a machine: returns how many are left.
+pub(crate) fn insert_from_machine(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    st: &mut CreateState,
+    pos: Pos,
+    item: &crate::recipes::HeldItem,
+    side: Dir,
+) -> u32 {
+    crate::ensure_item_cache(host, st);
+    let Some(stack) = make_stack(host, &item.item_id, 1).and_then(|s| to_stack(host, &s)) else {
+        return item.count;
+    };
+    let CreateState {
+        belts,
+        kinetics,
+        storage,
+        item_names,
+        belt_random,
+        pending_item_particles,
+        funnels,
+        tunnels,
+        ..
+    } = st;
+    let angle = belt_random.next(360) as i32;
+    let moving = Transported::new(
+        Stack {
+            count: item.count,
+            ..stack
+        },
+        angle,
+    );
+    let mut access = ServerAccess {
+        host,
+        level,
+        names: item_names,
+        kinetics,
+        storage,
+        random: belt_random,
+        particles: pending_item_particles,
+        funnels,
+        tunnels,
+        flapped: &mut Vec::new(),
+    };
+    belts.insert_at(&mut access, pos, &moving, side, false).count
 }
 
 /// Breaks and rebuilds chains. Runs before the kinetic solve so new belts turn the same tick.

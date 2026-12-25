@@ -328,6 +328,8 @@ enum Place {
     Depot,
     Basin,
     Millstone,
+    /// `ProcessingInventory`: takes one item while empty and never gives any out.
+    Saw,
     Belt,
     Chute,
 }
@@ -368,6 +370,7 @@ impl<'a> Target<'a> {
             "create:basin" => Place::Basin,
             "create:millstone" => Place::Millstone,
             "create:chute" | "create:smart_chute" => Place::Chute,
+            crate::saw::ID if state.contains("facing=up") && facing != Dir::Down => Place::Saw,
             "create:belt" => {
                 belts.as_ref()?;
                 Place::Belt
@@ -453,7 +456,7 @@ impl Slots<ItemStack> for Target<'_> {
     fn slots(&mut self) -> usize {
         match &self.place {
             Place::Container(items) => items.size(self.host),
-            Place::Depot | Place::Belt | Place::Chute => 1,
+            Place::Depot | Place::Belt | Place::Chute | Place::Saw => 1,
             Place::Basin => self
                 .storage
                 .basins
@@ -511,6 +514,7 @@ impl Slots<ItemStack> for Target<'_> {
                 .map_or(0, |c| c.extract(amount, simulate)),
             // `MillstoneInventoryHandler`: nothing comes out of the input.
             Place::Millstone if slot == 0 => 0,
+            Place::Saw => 0,
             _ => {
                 let n = self.held(slot).map_or(0, |h| h.count).min(amount);
                 if !simulate && n > 0 {
@@ -599,6 +603,19 @@ impl Slots<ItemStack> for Target<'_> {
                     }
                 }
                 n
+            }
+            Place::Saw => {
+                let Some(id) = self.plain_id(&stack.payload) else {
+                    return 0;
+                };
+                let saw = self.storage.saws.entry(self.pos).or_default();
+                if !saw.is_empty() {
+                    return 0;
+                }
+                if !simulate {
+                    saw.insert(&id);
+                }
+                1
             }
             Place::Millstone => {
                 let Some(id) = self

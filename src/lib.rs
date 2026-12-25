@@ -13,6 +13,8 @@ mod placement_helpers;
 mod recipes;
 mod recipes_data;
 mod render;
+mod saw;
+mod saw_recipes;
 mod value_settings;
 mod world_kinetics;
 pub use engine::*;
@@ -24,6 +26,7 @@ use crate::engine::burner::{Burner, Candidate, Fuel, Heat};
 use crate::engine::kinetics::Axis;
 use crate::engine::placement::Direction as Dir;
 use crate::engine::pressing::{Action as PressAction, PressMode};
+use mod_api::{BlockShapeKind, HostBlockStates};
 use mod_api::{
     BlockChangedEvent, BlockMetadata, BlockPart, BlockState, BlockUpdateFlags, ClientHost,
     ClientResourcesReloadedEvent, ClientSetupEvent, ClientTickPostEvent, CrosshairTarget,
@@ -33,7 +36,7 @@ use mod_api::{
     MouseButtonPreEvent, ParticleKey, ParticleOptions, PlacementSource, Registrar,
     RegistrationContext, RenderGuiPostEvent, RightClickBlockEvent, RightClickItemEvent,
     ScreenClosingEvent, ScreenMouseButtonReleasedPreEvent, ScreenMouseScrolledPreEvent,
-    ScreenRenderPostEvent, ServerHost, ServerTickEvent, SoundPlay, SoundSource,
+    ScreenRenderPostEvent, ServerHost, ServerTickEvent, ServerTickPhase, SoundPlay, SoundSource,
     StandaloneModelsEvent, StateForPlacementEvent, SubmitCustomGeometryEvent, WorldRenderView,
 };
 
@@ -98,6 +101,8 @@ struct CreateState {
     changed_blocks: Vec<[i32; 3]>,
     /// Stacks that broken brass tunnels were distributing.
     dropped_stacks: Vec<([i32; 3], engine::transport::Stack<ItemStack>)>,
+    /// What a broken machine held.
+    dropped_items: Vec<([i32; 3], HeldItem)>,
     /// Filter slot changes made on the client, applied by the next server tick.
     pending_filters: Vec<([i32; 3], funnel_hooks::FilterChange)>,
     /// Items that just arrived in a chute, for a crumb on the client.
@@ -624,9 +629,29 @@ impl BlockPart for CreatePlacementPart {
                     s = ns;
                 }
             }
+            "create:mechanical_saw" => {
+                // `DirectionalAxisKineticBlock` and `SawBlock.getStateForPlacement`.
+                let facing = if sneaking { look } else { look.opposite() };
+                let side = |a: Dir, b: Dir| ports[a as usize] || ports[b as usize];
+                let (x, z) = (side(Dir::East, Dir::West), side(Dir::North, Dir::South));
+                let along_first = match facing.axis() {
+                    Axis::Y if x != z => x,
+                    Axis::Y => horiz.axis() == Axis::X,
+                    a => a == Axis::Z,
+                };
+                let flipped = facing.axis() == Axis::Y && matches!(horiz, Dir::South | Dir::East);
+                for (key, value) in [
+                    ("facing", facing.name()),
+                    ("axis_along_first", if along_first { "true" } else { "false" }),
+                    ("flipped", if flipped { "true" } else { "false" }),
+                ] {
+                    if let Ok(ns) = s.with(&meta, key, value) {
+                        s = ns;
+                    }
+                }
+            }
             "create:water_wheel"
             | "create:mechanical_drill"
-            | "create:mechanical_saw"
             | "create:deployer"
             | "create:encased_fan" => {
                 let by_chute = (block == "create:encased_fan")
@@ -845,8 +870,11 @@ fn apply_block_change(
             st.known_millstones.remove(&pos);
             st.storage.millstones.remove(&pos);
         }
-        if id != "create:mechanical_drill" {
+        if id != "create:mechanical_drill" && id != saw::ID {
             st.drills.remove(&pos);
+        }
+        if id != saw::ID && let Some(mut saw) = st.storage.saws.remove(&pos) {
+            st.dropped_items.extend(saw.take_all().into_iter().map(|h| (pos, h)));
         }
         if id != "create:item_drain" {
             st.storage.drains.remove(&pos);
@@ -1022,6 +1050,15 @@ impl Hooks for CreateMod {
                 ..
             } = &mut *st;
             render::draw_belt_items(host, models, item_names, belts, view, partial, event.draw);
+        }
+        {
+            let CreateState {
+                models,
+                kinetics,
+                storage,
+                ..
+            } = &mut *st;
+            render::draw_saw_items(host, models, kinetics, storage, view, partial, event.draw);
         }
         {
             let CreateState {
@@ -2294,6 +2331,10 @@ impl Hooks for CreateMod {
                     return Flow::Cancel;
                 }
             }
+            if parsed.id == saw::ID && parsed.facing == Some("up") && held_id.is_none() {
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
             if !sneaking && parsed.id == "create:millstone" && held_id.is_none() {
                 let has_out = state()
                     .lock()
@@ -3207,6 +3248,12 @@ impl Hooks for CreateMod {
             }
         }
 
+        if block_id == saw::ID && facing_owned.as_deref() == Some("up") && held_id.is_none() {
+            saw::take_items(server, pos, event.click.player);
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
+        }
+
         // 7. Millstone: insert millable held item OR empty-hand extract outputs (BUG-03!)
         if block_id == "create:millstone" && !sneaking {
             if let Some(item_id) = held_id.as_deref() {
@@ -3327,7 +3374,12 @@ impl Hooks for CreateMod {
         Flow::Continue
     }
 
-    fn server_tick(&self, host: &mut dyn ServerHost, _event: &mut ServerTickEvent<'_>) {
+    fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
+        // Told at the start and at the end of every tick: machines tick once, and not at all
+        // while the world is frozen.
+        if !matches!(event.phase, ServerTickPhase::ServerTickStart { world_running: true, .. }) {
+            return;
+        }
         let Some(overworld) = host.levels().list_levels().into_iter().next() else {
             return;
         };
@@ -3347,6 +3399,8 @@ impl Hooks for CreateMod {
         let mut funnel_writes = funnel_hooks::FunnelWrites::default();
         let mut tunnel_writes = tunnel_hooks::TunnelWrites::default();
         let mut chute_writes = chute_hooks::ChuteWrites::default();
+        let mut saw_writes = saw::SawWrites::default();
+        let mut felled: Vec<([i32; 3], [i32; 3], String)> = Vec::new();
 
         // Snapshot all live dropped item entities ONCE for Basin pickup + Mechanical Press ground pressing!
         let world_items: Vec<(mod_api::EntityRef, ItemStack, [f64; 3])> = overworld
@@ -3742,6 +3796,35 @@ impl Hooks for CreateMod {
                 &mut absorbed_indices,
                 &mut chute_writes,
             );
+            for (pos, item) in std::mem::take(&mut st.dropped_items) {
+                saw_writes.drop_at(pos, item);
+            }
+            // `HandCrankBlock.neighborChanged`: a crank breaks off when its support is gone.
+            for (&pos, rec) in &st.kinetics.nodes {
+                if rec.block_id != "create:hand_crank" {
+                    continue;
+                }
+                let back = rec.facing.opposite().vector();
+                let behind = std::array::from_fn(|i| pos[i] + back[i]);
+                let loose = overworld
+                    .block_state(host, behind)
+                    .and_then(|s| overworld.block_shape(host, s, behind, BlockShapeKind::Collision))
+                    .is_some_and(|boxes| boxes.is_empty());
+                let crank = overworld
+                    .block_state(host, pos)
+                    .and_then(|s| host.block_state_string(s));
+                if loose && crank.is_some_and(|s| s.starts_with("create:hand_crank")) {
+                    breaks.push(pos);
+                }
+            }
+            saw::tick(
+                host,
+                overworld,
+                &mut st,
+                &world_items,
+                &mut absorbed_indices,
+                &mut saw_writes,
+            );
             // Kept for after the lock: `finish_deferring`.
 
             // 7. Mechanical Mixers: Exact Heated Check + Keep Output Inside Basin (`vid_actual` 02:47-02:53!)
@@ -3870,15 +3953,19 @@ impl Hooks for CreateMod {
 
             // 8. Mechanical Drills: Exact `BlockBreakingKineticBlockEntity` cracking stages (0..9)
             //    + `DrillBlock.entityInside` player & mob damage (`getDamage(speed)`)!
-            let active_drills: Vec<([i32; 3], Dir, f32)> = st
+            let active_drills: Vec<([i32; 3], Dir, f32, bool)> = st
                 .kinetics
                 .nodes
                 .iter()
-                .filter(|(_, n)| n.block_id == "create:mechanical_drill" && n.rpm.abs() > 0.1)
-                .map(|(&p, n)| (p, n.facing, n.rpm.abs()))
+                .filter(|(_, n)| n.rpm.abs() > 0.1)
+                .filter(|(_, n)| {
+                    n.block_id == "create:mechanical_drill"
+                        || (n.block_id == saw::ID && n.facing.axis() != Axis::Y)
+                })
+                .map(|(&p, n)| (p, n.facing, n.rpm.abs(), n.block_id == saw::ID))
                 .collect();
             let active_drill_set: HashSet<[i32; 3]> =
-                active_drills.iter().map(|(p, _, _)| *p).collect();
+                active_drills.iter().map(|(p, _, _, _)| *p).collect();
             // Clear crack overlays on any drill that stopped spinning or was removed!
             let stale_drills: Vec<[i32; 3]> = st
                 .drill_break_targets
@@ -3892,7 +3979,7 @@ impl Hooks for CreateMod {
                 }
                 st.drills.remove(&sp);
             }
-            for (dpos, facing, rpm) in active_drills {
+            for (dpos, facing, rpm, is_saw) in active_drills {
                 let fv = facing.vector();
                 let target = [dpos[0] + fv[0], dpos[1] + fv[1], dpos[2] + fv[2]];
                 // Stable negative breaker ID per drill position (matches `BlockBreakingKineticBlockEntity`)
@@ -3912,7 +3999,11 @@ impl Hooks for CreateMod {
                 let x1 = (dpos[0] as f64 + 1.1).max(dpos[0] as f64 + 1.0 + fv[0] as f64 * 0.95);
                 let y1 = (dpos[1] as f64 + 1.1).max(dpos[1] as f64 + 1.0 + fv[1] as f64 * 0.95);
                 let z1 = (dpos[2] as f64 + 1.1).max(dpos[2] as f64 + 1.0 + fv[2] as f64 * 0.95);
-                if let Some(ents) = overworld.entities_in(host, [x0, y0, z0], [x1, y1, z1]) {
+                // `saw::tick` hurts whoever touches a saw.
+                if let Some(ents) = overworld
+                    .entities_in(host, [x0, y0, z0], [x1, y1, z1])
+                    .filter(|_| !is_saw)
+                {
                     for ent in ents {
                         let is_item = host.item_entity(ent).is_some();
                         if !is_item {
@@ -3923,7 +4014,7 @@ impl Hooks for CreateMod {
                 // Also explicitly check online players standing directly against the spinning drill bit!
                 for player_ref in host.players().server_players() {
                     let pent = player_ref.entity();
-                    if let Some(ppos) = pent.position(host) {
+                    if let Some(ppos) = pent.position(host).filter(|_| !is_saw) {
                         // Player AABB is [x-0.3..x+0.3, y..y+1.8, z-0.3..z+0.3]
                         let hit_x = ppos[0] + 0.35 >= x0 && ppos[0] - 0.35 <= x1;
                         let hit_y = ppos[1] + 1.8 >= y0 && ppos[1] <= y1;
@@ -3945,6 +4036,7 @@ impl Hooks for CreateMod {
                         && !s.starts_with("minecraft:lava")
                         && !s.starts_with("minecraft:bedrock")
                         && !s.starts_with("minecraft:barrier")
+                        && (!is_saw || saw::is_sawable(s))
                 });
                 if !breakable {
                     if let Some((old_target, old_bid)) = st.drill_break_targets.remove(&dpos) {
@@ -3980,10 +4072,18 @@ impl Hooks for CreateMod {
                     s if s.contains("log") || s.contains("planks") || s.contains("wood") => 2.0,
                     _ => 1.5,
                 };
+                let hardness = target_bs
+                    .filter(|_| is_saw)
+                    .and_then(|bs| host.block_states().destroy_speed(bs))
+                    .map_or(hardness, |h| h.max(0.01));
                 let step_inc = ((break_speed / hardness) as i32).clamp(1, 10 - entry.0);
                 entry.0 += step_inc;
                 sounds.push((
-                    "minecraft:block.stone.hit",
+                    match target_str.as_deref() {
+                        Some(t) if is_saw && t.contains("_leaves") => "minecraft:block.grass.hit",
+                        Some(_) if is_saw => "minecraft:block.wood.hit",
+                        _ => "minecraft:block.stone.hit",
+                    },
                     [target[0] as f64 + 0.5, target[1] as f64 + 0.5, target[2] as f64 + 0.5],
                     0.25,
                     1.0,
@@ -3993,6 +4093,9 @@ impl Hooks for CreateMod {
                         break_effects.push((target, bs));
                     }
                     breaks.push(target);
+                    if let Some(s) = target_str.filter(|_| is_saw) {
+                        felled.push((dpos, target, s));
+                    }
                     break_progress_writes.push((breaker_id, target, -1));
                     st.drill_break_targets.remove(&dpos);
                     st.drills.remove(&dpos);
@@ -5040,6 +5143,11 @@ impl Hooks for CreateMod {
                 0.9,
             );
         }
+
+        for (saw_pos, cut, broken) in felled {
+            saw::fell(host, overworld, saw_pos, cut, &broken);
+        }
+        saw::apply_writes(host, overworld, saw_writes);
 
         for (bpos, new_heat) in burner_state_updates {
             if let Some(bs) = overworld.block_state(host, bpos) {

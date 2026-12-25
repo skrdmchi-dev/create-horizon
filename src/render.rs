@@ -60,6 +60,8 @@ pub struct CreateModels {
     pub deployer_hand_punching: Option<ModelRef>,
     pub speed_controller_bracket: Option<ModelRef>,
     pub fan_propeller: Option<ModelRef>,
+    /// Horizontal, then vertical: turning forwards, backwards and standing still.
+    pub saw_blades: [[Option<ModelRef>; 3]; 2],
     pub spout_top: Option<ModelRef>,
     pub spout_middle: Option<ModelRef>,
     pub spout_bottom: Option<ModelRef>,
@@ -211,6 +213,12 @@ pub const STANDALONE_MODEL_IDS: &[&str] = &[
     "create:block/deployer/hand_punching",
     "create:block/rotation_speed_controller/bracket",
     "create:block/encased_fan/propeller",
+    "create:block/mechanical_saw/blade_horizontal_active",
+    "create:block/mechanical_saw/blade_horizontal_reversed",
+    "create:block/mechanical_saw/blade_horizontal_inactive",
+    "create:block/mechanical_saw/blade_vertical_active",
+    "create:block/mechanical_saw/blade_vertical_reversed",
+    "create:block/mechanical_saw/blade_vertical_inactive",
     "create:block/spout/top",
     "create:block/spout/middle",
     "create:block/spout/bottom",
@@ -277,6 +285,30 @@ pub const STANDALONE_MODEL_IDS: &[&str] = &[
     "minecraft:block/oak_planks",
     "minecraft:block/spruce_planks",
     "minecraft:block/oak_log",
+    "minecraft:block/stripped_oak_log",
+    "minecraft:block/spruce_log",
+    "minecraft:block/stripped_spruce_log",
+    "minecraft:block/birch_log",
+    "minecraft:block/stripped_birch_log",
+    "minecraft:block/birch_planks",
+    "minecraft:block/jungle_log",
+    "minecraft:block/stripped_jungle_log",
+    "minecraft:block/jungle_planks",
+    "minecraft:block/acacia_log",
+    "minecraft:block/stripped_acacia_log",
+    "minecraft:block/acacia_planks",
+    "minecraft:block/dark_oak_log",
+    "minecraft:block/stripped_dark_oak_log",
+    "minecraft:block/dark_oak_planks",
+    "minecraft:block/mangrove_log",
+    "minecraft:block/stripped_mangrove_log",
+    "minecraft:block/mangrove_planks",
+    "minecraft:block/cherry_log",
+    "minecraft:block/stripped_cherry_log",
+    "minecraft:block/cherry_planks",
+    "minecraft:block/pale_oak_log",
+    "minecraft:block/stripped_pale_oak_log",
+    "minecraft:block/pale_oak_planks",
     "minecraft:block/dirt",
     "minecraft:block/sand",
     "minecraft:block/glass",
@@ -336,6 +368,10 @@ impl CreateModels {
         self.deployer_hand_punching = get("create:block/deployer/hand_punching");
         self.speed_controller_bracket = get("create:block/rotation_speed_controller/bracket");
         self.fan_propeller = get("create:block/encased_fan/propeller");
+        self.saw_blades = ["horizontal", "vertical"].map(|way| {
+            ["active", "reversed", "inactive"]
+                .map(|m| get(&format!("create:block/mechanical_saw/blade_{way}_{m}")))
+        });
         self.spout_top = get("create:block/spout/top");
         self.spout_middle = get("create:block/spout/middle");
         self.spout_bottom = get("create:block/spout/bottom");
@@ -562,6 +598,7 @@ pub fn draw_kinetics(
     let mut deployer_hands_punch = Vec::new();
     let mut sc_brackets = Vec::new();
     let mut fan_propellers = Vec::new();
+    let mut saw_blades: [[Vec<ModelInstance>; 3]; 2] = Default::default();
     let mut gauge_dials = Vec::new();
     let mut gauge_heads_speed = Vec::new();
     let mut gauge_heads_stress = Vec::new();
@@ -766,11 +803,37 @@ pub fn draw_kinetics(
                 ));
             }
             "create:mechanical_saw" => {
-                let fl = sample_face_light(host, client_level, pos, rec.facing.opposite());
-                half_shafts.push(make_instance(
+                // `SawRenderer.renderShaft` and `renderBlade`.
+                let vertical = rec.facing.axis() == Axis::Y;
+                if vertical {
+                    shafts.push(make_instance(
+                        pos,
+                        world_spin_y(axis_dir, shaft_deg, [0.0; 3]),
+                        light,
+                    ));
+                } else {
+                    let fl = sample_face_light(host, client_level, pos, rec.facing.opposite());
+                    half_shafts.push(make_instance(
+                        pos,
+                        world_spin_z(rec.facing.opposite(), shaft_deg, [0.0; 3]),
+                        fl,
+                    ));
+                }
+                let mut turn = face_south(rec.facing);
+                if vertical && rec.axis == Axis::X {
+                    turn = mat3_mul(rot_world_axis(Axis::Y, std::f32::consts::FRAC_PI_2), turn);
+                }
+                let motion = if rec.rpm > 0.0 {
+                    0
+                } else if rec.rpm < 0.0 {
+                    1
+                } else {
+                    2
+                };
+                saw_blades[usize::from(vertical)][motion].push(make_instance(
                     pos,
-                    world_spin_z(rec.facing.opposite(), shaft_deg, [0.0; 3]),
-                    fl,
+                    affine_centered(turn, [0.0; 3]),
+                    sample_face_light(host, client_level, pos, rec.facing),
                 ));
             }
             "create:encased_fan" => {
@@ -962,6 +1025,11 @@ pub fn draw_kinetics(
     submit(draw, models.deployer_hand_punching, &deployer_hands_punch);
     submit(draw, models.speed_controller_bracket, &sc_brackets);
     submit(draw, models.fan_propeller, &fan_propellers);
+    for (models, lists) in models.saw_blades.iter().zip(&saw_blades) {
+        for (model, list) in models.iter().zip(lists) {
+            submit(draw, *model, list);
+        }
+    }
     submit(draw, models.gauge_head_speed, &gauge_heads_speed);
     submit(draw, models.gauge_head_stress, &gauge_heads_stress);
     submit(draw, models.gauge_dial, &gauge_dials);
@@ -1849,6 +1917,85 @@ impl Pose {
             m[1][0], m[1][1], m[1][2], t[1],
             m[2][0], m[2][1], m[2][2], t[2],
         ]
+    }
+}
+
+/// `SawRenderer.renderItems`: the item sliding across an upward saw.
+pub fn draw_saw_items(
+    host: &dyn ClientHost,
+    models: &mut CreateModels,
+    world: &KineticWorld,
+    storage: &MachineStorage,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    let level = host.client_session().client_level();
+    let mut quads = Vec::new();
+    for (&pos, saw) in &storage.saws {
+        let Some(rec) = world.nodes.get(&pos).filter(|r| r.facing == Dir::Up) else {
+            continue;
+        };
+        let far = (0..3)
+            .map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2))
+            .sum::<f64>()
+            > 64.0 * 64.0;
+        if saw.is_empty() || far {
+            continue;
+        }
+        let along_z = rec.axis == Axis::Z;
+        let cycle = &saw.cycle;
+        let mut offset = 0.0;
+        if cycle.duration != 0.0 {
+            let speed = (rec.rpm.abs() / 32.0).clamp(1.0, 128.0);
+            offset = (cycle.remaining / cycle.duration + (0.5 - partial) * speed / cycle.duration)
+                .clamp(0.125, 1.0);
+            if !cycle.applied {
+                offset += 1.0;
+            }
+            offset /= 2.0;
+        }
+        if rec.rpm == 0.0 {
+            offset = 0.5;
+        }
+        if (rec.rpm < 0.0) ^ along_z {
+            offset = 1.0 - offset;
+        }
+        let outputs = saw.outputs.len();
+        let mut pose = Pose::IDENTITY;
+        if along_z {
+            pose = pose.rotate(Axis::Y, 90.0);
+        }
+        pose = pose.translate([if outputs <= 1 { 0.5 } else { 0.25 }, 0.0, offset]);
+        if along_z {
+            pose = pose.translate([-1.0, 0.0, 0.0]);
+        }
+        let light = sample_light(host, level, [pos[0], pos[1] + 1, pos[2]]);
+        for (i, item) in saw.input.iter().chain(&saw.outputs).enumerate() {
+            let (flat, model) = models.item_model(host, &item.item_id);
+            let across = if outputs > 1 { 0.5 / (outputs - 1) as f32 * i as f32 } else { 0.0 };
+            let one = pose.translate([across, if flat { 13.0 / 16.0 } else { 0.925 }, 0.0]);
+            let Some(model) = model else {
+                push_mini_box(
+                    &mut quads,
+                    std::array::from_fn(|k| f64::from(pos[k]) + f64::from(one.t[k])),
+                    [0.12, 0.12, 0.12],
+                    item_color(&item.item_id),
+                );
+                continue;
+            };
+            // `item_3d` models already lie flat; block items are half size in a FIXED display.
+            let one = if flat {
+                one.scale(0.5)
+            } else {
+                one.scale(0.25).rotate(Axis::X, 90.0)
+            };
+            let one = one.translate([-0.5; 3]).transform();
+            let _ = draw.draw_model_instances(model, &[make_instance(pos, one, light)]);
+        }
+    }
+    if !quads.is_empty() {
+        let _ = draw.quads(&quads);
     }
 }
 

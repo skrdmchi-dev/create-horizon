@@ -219,13 +219,13 @@ impl KineticRecord {
         let kind = match self.block_id.as_str() {
             "create:creative_motor" => Kind::Motor {
                 facing: self.facing.vector(),
-                rpm: self.source_rpm,
+                rpm: directed(self.source_rpm, self.facing),
                 capacity: 16384.0,
             },
             "create:hand_crank" => Kind::Motor {
                 facing: self.facing.opposite().vector(),
                 rpm: if self.crank_ticks > 0 {
-                    self.source_rpm
+                    directed(self.source_rpm, self.facing)
                 } else {
                     0.0
                 },
@@ -276,6 +276,7 @@ impl KineticRecord {
             "create:rotation_speed_controller" => Kind::SpeedController {
                 target_rpm: self.source_rpm,
             },
+            "create:mechanical_saw" if self.facing.axis() == Axis::Y => Kind::VerticalSaw,
             "create:mechanical_drill"
             | "create:mechanical_saw"
             | "create:deployer" => Kind::Consumer {
@@ -394,6 +395,9 @@ impl KineticWorld {
                 | "create:sticky_mechanical_piston"
                 | "create:stressometer"
                 | "create:speedometer" => directional_axis(facing, along_first),
+                "create:mechanical_saw" if facing.axis() == Axis::Y => {
+                    directional_axis(facing, along_first)
+                }
                 _ => match axis_prop {
                     Some(a) => axis_from_str(a),
                     None => facing.axis(),
@@ -478,7 +482,8 @@ impl KineticWorld {
             return None;
         }
         rec.source_rpm = if reverse { -32.0 } else { 32.0 };
-        rec.crank_ticks = 40;
+        // `HandCrankBlockEntity.turn`: `inUse = 10`; a held button renews it every 4 ticks.
+        rec.crank_ticks = 10;
         self.dirty = true;
         Some(rec.source_rpm)
     }
@@ -703,4 +708,8 @@ impl KineticWorld {
             }
         }
     }
+}
+/// `KineticBlockEntity.convertToDirection`: sources facing down, north or west turn the other way.
+fn directed(rpm: f32, facing: Dir) -> f32 {
+    if facing.vector().iter().sum::<i32>() > 0 { rpm } else { -rpm }
 }
