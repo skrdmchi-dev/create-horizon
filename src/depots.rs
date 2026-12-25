@@ -49,9 +49,20 @@ pub fn insert_sound(from: Option<Dir>) -> (&'static str, f32, f32) {
     }
 }
 
+/// `BeltHelper.isItemUpright`
+fn is_upright(item: &str) -> bool {
+    crate::item_models::is(item, crate::item_models::UPRIGHT)
+}
+
+/// `TransportedItemStack`: upright items lie in the middle and face the player.
+fn turn(item: &str, angle: i32) -> i32 {
+    if is_upright(item) { 180 } else { angle }
+}
+
 impl MachineStorage {
     /// `DepotBehaviour.insert` on an empty Depot.
     pub fn put_on_depot(&mut self, pos: BlockKey3, held: HeldItem, from: Option<Dir>, angle: i32) {
+        let angle = turn(&held.item_id, angle);
         self.depots.insert(pos, held);
         self.depot_slides.insert(pos, Slide::new(from, 0.0, angle));
         self.depot_sounds.push((pos, from));
@@ -70,13 +81,17 @@ impl MachineStorage {
             !outputs.is_empty()
         });
         self.depot_slides.retain(|pos, _| depots.contains_key(pos));
-        for pos in depots.keys() {
+        for (pos, held) in depots.iter() {
             let slide = self
                 .depot_slides
                 .entry(*pos)
                 .or_insert_with(|| Slide::new(None, 0.5, random.next(360) as i32));
             slide.before = slide.at;
-            (slide.at, slide.angle, slide.ready) = depot::slide(slide.at, slide.angle, false);
+            let upright = is_upright(&held.item_id);
+            if upright {
+                slide.angle = 180;
+            }
+            (slide.at, slide.angle, slide.ready) = depot::slide(slide.at, slide.angle, upright);
         }
     }
 
@@ -91,6 +106,7 @@ impl MachineStorage {
     pub fn convert_one(&mut self, pos: BlockKey3, made: HeldItem, maximum: u32, angle: i32) -> u32 {
         let Some(held) = self.depots.get_mut(&pos) else { return made.count };
         self.depot_fans.remove(&pos);
+        let angle = turn(&made.item_id, angle);
         let slide = self.depot_slides.entry(pos).or_insert(Slide::new(None, 0.5, angle));
         (slide.at, slide.before) = (0.5, 0.5);
         if held.count > 1 {

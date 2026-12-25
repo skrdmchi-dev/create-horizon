@@ -19,6 +19,7 @@ mod tunnels;
 mod goggles_hud;
 mod persistence;
 mod placement_helpers;
+mod item_models;
 mod recipes;
 mod recipes_data;
 mod render;
@@ -1245,6 +1246,7 @@ impl Hooks for CreateMod {
             event.models.push(id.to_owned());
         }
         event.models.extend(render::belt_model_ids());
+        event.models.extend(item_models::ITEMS.iter().map(|item| item.1.to_owned()));
     }
 
     fn client_setup(&self, host: &mut dyn ClientHost, _event: &mut ClientSetupEvent) {

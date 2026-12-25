@@ -14,6 +14,7 @@ use crate::deployer_hooks::DeployerState;
 use crate::engine::deployer::{self, Mode};
 use crate::belts::{BeltWorld, visual_rotation, visual_scroll};
 use crate::engine::transport::{Part, Slope};
+use crate::item_models;
 use crate::recipes::MachineStorage;
 use crate::world_kinetics::KineticWorld;
 
@@ -87,7 +88,8 @@ pub struct CreateModels {
     pub fluid_lava: Option<ModelRef>,
     pub fluid_chocolate: Option<ModelRef>,
     pub fluid_honey: Option<ModelRef>,
-    pub item_models: HashMap<String, ModelRef>,
+    /// By item id: `item_models::ITEMS`, resolved.
+    item_looks: HashMap<&'static str, ItemLook>,
     pub funnel_flap: Option<ModelRef>,
     pub belt_funnel_flap: Option<ModelRef>,
     pub tunnel_flap: Option<ModelRef>,
@@ -98,9 +100,6 @@ pub struct CreateModels {
     pub belt_pulley: Option<ModelRef>,
     /// `belt_frames[part][frame]`, parts in `BELT_PARTS` order.
     pub belt_frames: Vec<Vec<Option<ModelRef>>>,
-    /// Block items carried on belts, resolved the first time one is seen. Only registered
-    /// models resolve: `STANDALONE_MODEL_IDS` and `BELT_BLOCK_ITEMS`.
-    pub block_items: HashMap<String, Option<ModelRef>>,
 }
 
 /// Belt scroll steps per texture loop; `scripts/import_create_assets.py` generates one model each.
@@ -118,23 +117,6 @@ const BELT_PARTS: [&str; 9] = [
 ];
 
 /// Blocks likely to ride a belt, whose `block/<name>` model is a plain cube.
-const BELT_BLOCK_ITEMS: &[&str] = &[
-    "gravel", "red_sand", "clay", "netherrack", "obsidian", "crying_obsidian", "granite",
-    "diorite", "andesite", "tuff", "calcite", "dripstone_block", "blackstone", "basalt",
-    "end_stone", "soul_sand", "soul_soil", "coarse_dirt", "rooted_dirt", "mud", "packed_mud",
-    "moss_block", "snow_block", "ice", "packed_ice", "smooth_stone", "mossy_cobblestone",
-    "cobbled_deepslate", "coal_ore", "iron_ore", "copper_ore", "gold_ore", "redstone_ore",
-    "lapis_ore", "diamond_ore", "emerald_ore", "deepslate_iron_ore", "deepslate_copper_ore",
-    "deepslate_gold_ore", "nether_gold_ore", "nether_quartz_ore", "ancient_debris",
-    "coal_block", "lapis_block", "raw_iron_block", "raw_copper_block", "raw_gold_block",
-    "netherite_block", "amethyst_block", "birch_planks", "jungle_planks", "acacia_planks",
-    "dark_oak_planks", "mangrove_planks", "cherry_planks", "crimson_planks", "warped_planks",
-    "birch_log", "spruce_log", "jungle_log", "acacia_log", "dark_oak_log", "stripped_oak_log",
-    "stripped_spruce_log", "stripped_birch_log", "bookshelf", "hay_block", "pumpkin", "melon",
-    "bone_block", "dried_kelp_block", "sandstone", "nether_bricks", "quartz_block", "glowstone",
-    "sea_lantern", "white_wool", "white_concrete", "tnt",
-];
-
 /// Every belt model to register: the still originals, then the generated scroll steps.
 pub fn belt_model_ids() -> Vec<String> {
     let mut ids = vec!["create:block/belt_pulley".to_owned()];
@@ -142,71 +124,8 @@ pub fn belt_model_ids() -> Vec<String> {
         ids.push(format!("create:block/belt/{part}"));
         ids.extend((0..BELT_SCROLL_FRAMES).map(|f| format!("create:block/belt_scroll/{part}/{f}")));
     }
-    ids.extend(BELT_BLOCK_ITEMS.iter().map(|b| format!("minecraft:block/{b}")));
     ids
 }
-
-const PRELOADED_ITEM_MODELS: &[(&str, &str)] = &[
-    ("minecraft:copper_ingot", "create:block/item_3d/copper_ingot"),
-    ("minecraft:iron_ingot", "create:block/item_3d/iron_ingot"),
-    ("minecraft:gold_ingot", "create:block/item_3d/gold_ingot"),
-    ("minecraft:iron_nugget", "create:block/item_3d/iron_nugget"),
-    ("minecraft:raw_copper", "create:block/item_3d/raw_copper"),
-    ("minecraft:raw_iron", "create:block/item_3d/raw_iron"),
-    ("minecraft:raw_gold", "create:block/item_3d/raw_gold"),
-    ("minecraft:andesite", "minecraft:block/andesite"),
-    ("minecraft:wheat", "create:block/item_3d/wheat"),
-    ("minecraft:sugar_cane", "create:block/item_3d/sugar_cane"),
-    ("minecraft:paper", "create:block/item_3d/paper"),
-    ("create:zinc_ingot", "create:block/item_3d/zinc_ingot"),
-    ("create:zinc_nugget", "create:block/item_3d/zinc_nugget"),
-    ("create:raw_zinc", "create:block/item_3d/raw_zinc"),
-    ("create:brass_ingot", "create:block/item_3d/brass_ingot"),
-    ("create:iron_sheet", "create:block/item_3d/iron_sheet"),
-    ("create:golden_sheet", "create:block/item_3d/golden_sheet"),
-    ("create:copper_sheet", "create:block/item_3d/copper_sheet"),
-    ("create:brass_sheet", "create:block/item_3d/brass_sheet"),
-    ("create:andesite_alloy", "create:block/item_3d/andesite_alloy"),
-    ("create:wheat_flour", "create:block/item_3d/wheat_flour"),
-    ("create:dough", "create:block/item_3d/dough"),
-    ("create:crushed_raw_copper", "create:block/item_3d/crushed_raw_copper"),
-    ("create:crushed_raw_zinc", "create:block/item_3d/crushed_raw_zinc"),
-    ("create:crushed_raw_iron", "create:block/item_3d/crushed_raw_iron"),
-    ("create:crushed_raw_gold", "create:block/item_3d/crushed_raw_gold"),
-    ("minecraft:honeycomb", "create:block/item_3d/honeycomb"),
-    ("minecraft:string", "create:block/item_3d/string"),
-    ("minecraft:stick", "create:block/item_3d/stick"),
-    ("minecraft:shears", "create:block/item_3d/shears"),
-    ("minecraft:flint_and_steel", "create:block/item_3d/flint_and_steel"),
-    ("minecraft:bone_meal", "create:block/item_3d/bone_meal"),
-    ("minecraft:bucket", "create:block/item_3d/bucket"),
-    ("minecraft:water_bucket", "create:block/item_3d/water_bucket"),
-    ("minecraft:lava_bucket", "create:block/item_3d/lava_bucket"),
-    ("minecraft:wheat_seeds", "create:block/item_3d/wheat_seeds"),
-    ("minecraft:apple", "create:block/item_3d/apple"),
-    ("minecraft:bread", "create:block/item_3d/bread"),
-    ("minecraft:cooked_beef", "create:block/item_3d/cooked_beef"),
-    ("minecraft:iron_sword", "create:block/item_3d/iron_sword"),
-    ("minecraft:iron_pickaxe", "create:block/item_3d/iron_pickaxe"),
-    ("minecraft:iron_axe", "create:block/item_3d/iron_axe"),
-    ("minecraft:iron_shovel", "create:block/item_3d/iron_shovel"),
-    ("minecraft:iron_hoe", "create:block/item_3d/iron_hoe"),
-    ("minecraft:diamond_sword", "create:block/item_3d/diamond_sword"),
-    ("minecraft:diamond_pickaxe", "create:block/item_3d/diamond_pickaxe"),
-    ("minecraft:diamond_axe", "create:block/item_3d/diamond_axe"),
-    ("minecraft:diamond_shovel", "create:block/item_3d/diamond_shovel"),
-    ("minecraft:netherite_pickaxe", "create:block/item_3d/netherite_pickaxe"),
-    ("minecraft:netherite_sword", "create:block/item_3d/netherite_sword"),
-    ("minecraft:stone_pickaxe", "create:block/item_3d/stone_pickaxe"),
-    ("minecraft:golden_pickaxe", "create:block/item_3d/golden_pickaxe"),
-    ("minecraft:wooden_pickaxe", "create:block/item_3d/wooden_pickaxe"),
-    ("minecraft:copper_pickaxe", "create:block/item_3d/copper_pickaxe"),
-    ("create:sand_paper", "create:block/item_3d/sand_paper"),
-    ("create:red_sand_paper", "create:block/item_3d/red_sand_paper"),
-    ("create:rose_quartz", "create:block/item_3d/rose_quartz"),
-    ("create:polished_rose_quartz", "create:block/item_3d/polished_rose_quartz"),
-    ("create:sturdy_sheet", "create:block/item_3d/sturdy_sheet"),
-];
 
 pub const STANDALONE_MODEL_IDS: &[&str] = &[
     "create:block/funnel/flap",
@@ -278,65 +197,7 @@ pub const STANDALONE_MODEL_IDS: &[&str] = &[
     "create:block/fluid_surface/lava",
     "create:block/fluid_surface/chocolate",
     "create:block/fluid_surface/honey",
-    "create:block/item_3d/copper_ingot",
-    "create:block/item_3d/iron_ingot",
-    "create:block/item_3d/gold_ingot",
-    "create:block/item_3d/iron_nugget",
-    "create:block/item_3d/raw_copper",
-    "create:block/item_3d/raw_iron",
-    "create:block/item_3d/raw_gold",
     "minecraft:block/andesite",
-    "create:block/item_3d/wheat",
-    "create:block/item_3d/sugar_cane",
-    "create:block/item_3d/paper",
-    "create:block/item_3d/zinc_ingot",
-    "create:block/item_3d/zinc_nugget",
-    "create:block/item_3d/raw_zinc",
-    "create:block/item_3d/brass_ingot",
-    "create:block/item_3d/iron_sheet",
-    "create:block/item_3d/golden_sheet",
-    "create:block/item_3d/copper_sheet",
-    "create:block/item_3d/brass_sheet",
-    "create:block/item_3d/andesite_alloy",
-    "create:block/item_3d/wheat_flour",
-    "create:block/item_3d/dough",
-    "create:block/item_3d/crushed_raw_copper",
-    "create:block/item_3d/crushed_raw_zinc",
-    "create:block/item_3d/crushed_raw_iron",
-    "create:block/item_3d/crushed_raw_gold",
-    "create:block/item_3d/honeycomb",
-    "create:block/item_3d/string",
-    "create:block/item_3d/stick",
-    "create:block/item_3d/shears",
-    "create:block/item_3d/flint_and_steel",
-    "create:block/item_3d/bone_meal",
-    "create:block/item_3d/bucket",
-    "create:block/item_3d/water_bucket",
-    "create:block/item_3d/lava_bucket",
-    "create:block/item_3d/wheat_seeds",
-    "create:block/item_3d/apple",
-    "create:block/item_3d/bread",
-    "create:block/item_3d/cooked_beef",
-    "create:block/item_3d/iron_sword",
-    "create:block/item_3d/iron_pickaxe",
-    "create:block/item_3d/iron_axe",
-    "create:block/item_3d/iron_shovel",
-    "create:block/item_3d/iron_hoe",
-    "create:block/item_3d/diamond_sword",
-    "create:block/item_3d/diamond_pickaxe",
-    "create:block/item_3d/diamond_axe",
-    "create:block/item_3d/diamond_shovel",
-    "create:block/item_3d/netherite_pickaxe",
-    "create:block/item_3d/netherite_sword",
-    "create:block/item_3d/stone_pickaxe",
-    "create:block/item_3d/golden_pickaxe",
-    "create:block/item_3d/wooden_pickaxe",
-    "create:block/item_3d/copper_pickaxe",
-    "create:block/item_3d/sand_paper",
-    "create:block/item_3d/red_sand_paper",
-    "create:block/item_3d/rose_quartz",
-    "create:block/item_3d/polished_rose_quartz",
-    "create:block/item_3d/sturdy_sheet",
     // Common vanilla & Create blocks preloaded for smooth sliding Mechanical Piston contraptions!
     "minecraft:block/gold_block",
     "minecraft:block/iron_block",
@@ -388,20 +249,54 @@ pub const STANDALONE_MODEL_IDS: &[&str] = &[
     "create:block/radial_chassis/block",
 ];
 
+/// How one item is drawn in the world.
+#[derive(Clone, Copy)]
+struct ItemLook {
+    model: ModelRef,
+    tint: u32,
+    displays: [u8; 3],
+    flags: u8,
+}
+
+/// `ItemDisplayContext`, as an index into [`ItemLook::displays`].
+#[derive(Clone, Copy)]
+enum Display {
+    Fixed,
+    Ground,
+    ThirdPersonRightHand,
+}
+
+impl ItemLook {
+    fn is(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+
+    /// `!BakedModel.isGui3d`
+    fn flat(&self) -> bool {
+        self.is(item_models::FLAT)
+    }
+
+    /// `ItemRenderer.render`: one copy at `pose`, which is the middle of the item.
+    fn at(&self, pos: [i32; 3], pose: Pose, display: Display, light: LightCoords) -> ModelInstance {
+        let [by, turn, [x, y, z]] = item_models::DISPLAYS[usize::from(self.displays[display as usize])];
+        let mut pose = pose
+            .translate(by.map(|v| v / 16.0))
+            .rotate(Axis::X, turn[0])
+            .rotate(Axis::Y, turn[1])
+            .rotate(Axis::Z, turn[2]);
+        for row in &mut pose.m {
+            *row = [row[0] * x, row[1] * y, row[2] * z];
+        }
+        let mut copy = make_instance(pos, pose.translate([-0.5; 3]).transform(), light);
+        copy.tint = self.tint;
+        copy
+    }
+}
+
 impl CreateModels {
-    /// The model an item is drawn with and whether it is a flat `item_3d` one.
-    fn item_model(&mut self, host: &dyn ClientHost, id: &str) -> (bool, Option<ModelRef>) {
-        if let Some(model) = self.item_models.get(id) {
-            return (true, Some(*model));
-        }
-        if !self.block_items.contains_key(id) {
-            let model = id
-                .split_once(':')
-                .and_then(|(ns, name)| Identifier::parse(&format!("{ns}:block/{name}")).ok())
-                .and_then(|model| host.render_assets().model(&model).ok());
-            self.block_items.insert(id.to_owned(), model);
-        }
-        (false, self.block_items.get(id).copied().flatten())
+    /// What an item is drawn with; None for one that neither the game nor Create has.
+    fn item_look(&self, id: &str) -> Option<ItemLook> {
+        self.item_looks.get(id).copied()
     }
 
     pub fn resolve(&mut self, host: &dyn ClientHost) {
@@ -464,13 +359,17 @@ impl CreateModels {
         self.fluid_lava = get("create:block/fluid_surface/lava");
         self.fluid_chocolate = get("create:block/fluid_surface/chocolate");
         self.fluid_honey = get("create:block/fluid_surface/honey");
-        self.item_models.clear();
-        for &(item_id, model_id) in PRELOADED_ITEM_MODELS {
-            if let Some(m) = get(model_id) {
-                self.item_models.insert(item_id.to_owned(), m);
-            }
+        self.item_looks = item_models::ITEMS
+            .iter()
+            .filter_map(|&(item, model, tint, displays, flags)| {
+                Some((item, ItemLook { model: get(model)?, tint, displays, flags }))
+            })
+            .collect();
+        let missing = item_models::ITEMS.len() - self.item_looks.len();
+        if missing > 0 {
+            let first = item_models::ITEMS.iter().find(|i| !self.item_looks.contains_key(i.0));
+            eprintln!("[create] {missing} item models did not load, the first is {first:?}");
         }
-        self.block_items.clear();
         self.funnel_flap = get("create:block/funnel/flap");
         self.belt_funnel_flap = get("create:block/belt_funnel/flap");
         self.tunnel_flap = get("create:block/belt_tunnel/flap");
@@ -1365,28 +1264,6 @@ fn push_mini_box(out: &mut Vec<WorldQuad>, c: [f64; 3], half: [f64; 3], color: u
     );
 }
 
-/// Build a scaled affine transform centered at `pos + local_offset` for our pixel-extruded flat `item_3d/*` models!
-fn item_flat_transform(local_offset: [f32; 3], yaw_rad: f32, tilt_rad: f32, scale: f32) -> [f32; 12] {
-    // `create:block/item_3d/*` already lies horizontally in X-Z (`y: 7.5..8.5`):
-    // apply gentle tilt + yaw spin around Y, then scale around `[0.5, 0.5, 0.5]`!
-    let rx = rot_world_axis(Axis::X, tilt_rad);
-    let ry = rot_world_axis(Axis::Y, yaw_rad);
-    let mut m = mat3_mul(ry, rx);
-    for r in 0..3 {
-        for c in 0..3 {
-            m[r][c] *= scale;
-        }
-    }
-    let tx = local_offset[0] - 0.5 * (m[0][0] + m[0][1] + m[0][2]);
-    let ty = local_offset[1] - 0.5 * (m[1][0] + m[1][1] + m[1][2]);
-    let tz = local_offset[2] - 0.5 * (m[2][0] + m[2][1] + m[2][2]);
-    [
-        m[0][0], m[0][1], m[0][2], tx,
-        m[1][0], m[1][1], m[1][2], ty,
-        m[2][0], m[2][1], m[2][2], tz,
-    ]
-}
-
 /// Render fluid surfaces (Water/Lava) and REAL 3D textured item models (with colored 3D ingot fallback)
 /// resting/swirling inside every `create:basin` and on every `create:depot`!
 pub fn draw_storage_contents(
@@ -1399,7 +1276,7 @@ pub fn draw_storage_contents(
     draw: &mut dyn WorldDrawContext,
 ) {
     let mut quads = Vec::new();
-    let mut model_batches: HashMap<String, Vec<ModelInstance>> = HashMap::new();
+    let mut model_batches: HashMap<ModelRef, Vec<ModelInstance>> = HashMap::new();
     let mut fluid_water_insts = Vec::new();
     let mut fluid_lava_insts = Vec::new();
     let mut fluid_choc_insts = Vec::new();
@@ -1508,21 +1385,19 @@ pub fn draw_storage_contents(
             };
             let base_y = 0.2 + level + 0.125 + bob;
             let copies = (1 + h.count / 8).min(3);
-            if models.item_models.contains_key(&h.item_id) {
-                let batch = model_batches.entry(h.item_id.clone()).or_default();
+            if let Some(look) = models.item_look(&h.item_id) {
                 for c in 0..copies {
                     let jitter_x = if c == 0 { 0.0 } else { ((c as f64 * 1.9).cos()) * 0.04 };
                     let jitter_y = c as f64 * 0.035;
                     let jitter_z = if c == 0 { 0.0 } else { ((c as f64 * 2.3).sin()) * 0.04 };
-                    let yaw = (angle + 35.0_f64.to_radians()) as f32;
-                    let tilt = -25.0_f32.to_radians();
-                    let xf = item_flat_transform(
-                        [(lx + jitter_x) as f32, (base_y + jitter_y) as f32, (lz + jitter_z) as f32],
-                        yaw,
-                        tilt,
-                        0.40,
-                    );
-                    batch.push(make_instance(pos, xf, top_light));
+                    let pose = Pose::IDENTITY
+                        .translate([(lx + jitter_x) as f32, (base_y + jitter_y) as f32, (lz + jitter_z) as f32])
+                        .rotate(Axis::Y, angle.to_degrees() as f32 + 35.0)
+                        .rotate(Axis::X, 65.0);
+                    model_batches
+                        .entry(look.model)
+                        .or_default()
+                        .push(look.at(pos, pose, Display::Ground, top_light));
                 }
             } else {
                 let col = item_color(&h.item_id);
@@ -1744,12 +1619,8 @@ pub fn draw_storage_contents(
     submit(draw, models.spout_middle, &spout_middles);
     submit(draw, models.spout_bottom, &spout_bottoms);
 
-    for (item_id, instances) in model_batches {
-        if let Some(&m) = models.item_models.get(&item_id) {
-            if !instances.is_empty() {
-                let _ = draw.draw_model_instances(m, &instances);
-            }
-        }
+    for (model, instances) in model_batches {
+        let _ = draw.draw_model_instances(model, &instances);
     }
 
     if !quads.is_empty() {
@@ -2007,10 +1878,11 @@ pub fn draw_saw_items(
         }
         let light = sample_light(host, level, [pos[0], pos[1] + 1, pos[2]]);
         for (i, item) in saw.input.iter().chain(&saw.outputs).enumerate() {
-            let (flat, model) = models.item_model(host, &item.item_id);
+            let look = models.item_look(&item.item_id);
             let across = if outputs > 1 { 0.5 / (outputs - 1) as f32 * i as f32 } else { 0.0 };
+            let flat = look.is_some_and(|l| l.flat());
             let one = pose.translate([across, if flat { 13.0 / 16.0 } else { 0.925 }, 0.0]);
-            let Some(model) = model else {
+            let Some(look) = look else {
                 push_mini_box(
                     &mut quads,
                     std::array::from_fn(|k| f64::from(pos[k]) + f64::from(one.t[k])),
@@ -2019,14 +1891,8 @@ pub fn draw_saw_items(
                 );
                 continue;
             };
-            // `item_3d` models already lie flat; block items are half size in a FIXED display.
-            let one = if flat {
-                one.scale(0.5)
-            } else {
-                one.scale(0.25).rotate(Axis::X, 90.0)
-            };
-            let one = one.translate([-0.5; 3]).transform();
-            let _ = draw.draw_model_instances(model, &[make_instance(pos, one, light)]);
+            let one = one.scale(0.5).rotate(Axis::X, 90.0);
+            let _ = draw.draw_model_instances(look.model, &[look.at(pos, one, Display::Fixed, light)]);
         }
     }
     // `FilteringRenderer`: the filter item, and the corners of the slot aimed at.
@@ -2042,12 +1908,11 @@ pub fn draw_saw_items(
         let Some(slot) = state.as_deref().and_then(crate::saw::filter_slot) else {
             continue;
         };
-        let (flat, model) = models.item_model(host, id);
-        match model {
-            Some(model) => {
+        match models.item_look(id) {
+            Some(look) => {
                 let light = sample_light(host, level, [pos[0], pos[1] + 1, pos[2]]);
-                let pose = filter_pose(slot_pose(slot), flat).transform();
-                let _ = draw.draw_model_instances(model, &[make_instance(pos, pose, light)]);
+                let copy = filter_copy(&look, id, pos, slot_pose(slot), light);
+                let _ = draw.draw_model_instances(look.model, &[copy]);
             }
             None => push_filter_box(&mut quads, pos, slot_pose(slot), id),
         }
@@ -2072,12 +1937,6 @@ pub fn draw_saw_items(
 fn deployer_hand(dep: &DeployerState, facing: Dir, rpm: f32, partial: f32) -> Pose {
     let out = dep.machine.hand_extension(rpm, partial, dep.hand().is_some());
     Pose::IDENTITY.translate(facing.vector().map(|v| 0.5 + v as f32 * out))
-}
-
-/// Items whose model extends `item/handheld`, held like tools.
-fn handheld(id: &str) -> bool {
-    ["_sword", "_pickaxe", "_axe", "_shovel", "_hoe"].iter().any(|end| id.ends_with(end))
-        || matches!(id, "minecraft:stick" | "minecraft:bone" | "minecraft:blaze_rod" )
 }
 
 /// `DeployerRenderer.renderItem`, and `FilteringRenderer` for the filter slot.
@@ -2113,45 +1972,25 @@ pub fn draw_deployer_items(
                     })
                     .translate([0.0, 0.0, -11.0 / 16.0]);
             }
-            let (flat, model) = models.item_model(host, id);
-            // `item_3d` models lie flat; this stands them up as the item's own model is.
-            let stand = |pose: Pose| if flat { pose.rotate(Axis::X, 90.0) } else { pose };
-            pose = if on_show {
+            let look = models.item_look(id);
+            let block = look.is_none_or(|l| l.is(item_models::BLOCK) && !l.flat());
+            let display = if on_show {
                 let time = view.game_time as f32 + view.partial_tick;
-                let pose = pose.translate([0.0, if flat { 11.0 } else { 9.0 } / 16.0, 0.0]);
-                // `ItemDisplayContext.GROUND`
-                let pose = if flat {
-                    pose.rotate(Axis::Y, time).translate([0.0, 2.0 / 16.0, 0.0]).scale(0.5)
-                } else {
-                    pose.scale(1.25).rotate(Axis::Y, time).translate([0.0, 3.0 / 16.0, 0.0]).scale(0.25)
-                };
-                stand(pose)
+                pose = pose
+                    .translate([0.0, if block { 9.0 } else { 11.0 } / 16.0, 0.0])
+                    .scale(if block { 1.25 } else { 1.0 })
+                    .rotate(Axis::Y, time);
+                Display::Ground
             } else if punching {
-                // `ItemDisplayContext.THIRD_PERSON_RIGHT_HAND`
-                let pose = pose.translate([0.0, 1.0 / 8.0, -1.0 / 16.0]).scale(0.75);
-                stand(if !flat {
-                    pose.translate([0.0, 2.5 / 16.0, 0.0])
-                        .rotate(Axis::X, 75.0)
-                        .rotate(Axis::Y, 45.0)
-                        .scale(0.375)
-                } else if handheld(id) {
-                    pose.translate([0.0, 4.0 / 16.0, 0.5 / 16.0])
-                        .rotate(Axis::Y, -90.0)
-                        .rotate(Axis::Z, 55.0)
-                        .scale(0.85)
-                } else {
-                    pose.translate([0.0, 3.0 / 16.0, 1.0 / 16.0]).scale(0.55)
-                })
-            } else if flat {
-                // `ItemDisplayContext.FIXED`
-                stand(pose.scale(0.5).rotate(Axis::Y, 180.0))
+                pose = pose.translate([0.0, 1.0 / 8.0, -1.0 / 16.0]).scale(0.75);
+                Display::ThirdPersonRightHand
             } else {
-                pose.scale(0.75 - 1.0 / 64.0).scale(0.5)
+                pose = pose.scale(if block { 0.75 - 1.0 / 64.0 } else { 0.5 });
+                Display::Fixed
             };
-            match model {
-                Some(model) => {
-                    let at = pose.translate([-0.5; 3]).transform();
-                    let _ = draw.draw_model_instances(model, &[make_instance(pos, at, light)]);
+            match look {
+                Some(look) => {
+                    let _ = draw.draw_model_instances(look.model, &[look.at(pos, pose, display, light)]);
                 }
                 None => push_mini_box(
                     &mut quads,
@@ -2164,14 +2003,14 @@ pub fn draw_deployer_items(
         let filter = dep.filter.as_ref().and_then(|f| names.get(&f.item()));
         let Some(id) = filter.filter(|_| away <= 100.0) else { continue };
         let state = level.and_then(|l| crate::belt_hooks::block_string(host, l, pos));
-        let (flat, model) = models.item_model(host, id);
+        let look = models.item_look(id);
         for side in Dir::ALL {
             let slot = state.as_deref().and_then(|s| crate::deployer_hooks::filter_slot(s, side));
             let Some(slot) = slot else { continue };
-            match model {
-                Some(model) => {
-                    let pose = filter_pose(slot_pose(slot), flat).transform();
-                    let _ = draw.draw_model_instances(model, &[make_instance(pos, pose, light)]);
+            match look {
+                Some(look) => {
+                    let copy = filter_copy(&look, id, pos, slot_pose(slot), light);
+                    let _ = draw.draw_model_instances(look.model, &[copy]);
                 }
                 None => push_filter_box(&mut quads, pos, slot_pose(slot), id),
             }
@@ -2298,6 +2137,11 @@ pub fn draw_belts(
     }
 }
 
+/// The turn that makes an upright item at `at` face the player, in degrees.
+fn facing_camera(at: [f64; 3], view: &WorldRenderView) -> f32 {
+    ((at[0] - view.camera[0]).atan2(at[2] - view.camera[2]) + std::f64::consts::PI).to_degrees() as f32
+}
+
 /// `DepotRenderer.renderItemsOf`: the stack on top, and the outputs in a ring around it.
 pub fn draw_depot_items(
     host: &dyn ClientHost,
@@ -2308,7 +2152,7 @@ pub fn draw_depot_items(
     draw: &mut dyn WorldDrawContext,
 ) {
     let level = host.client_session().client_level();
-    let mut batches: HashMap<String, Vec<ModelInstance>> = HashMap::new();
+    let mut batches: HashMap<ModelRef, Vec<ModelInstance>> = HashMap::new();
     let mut quads = Vec::new();
     let mut items = Vec::new();
     for (pos, held) in &storage.depots {
@@ -2325,6 +2169,12 @@ pub fn draw_depot_items(
                 .translate([0.5, 15.0 / 16.0, 0.5])
                 .rotate(Axis::Y, 45.0 * i as f32)
                 .translate([0.35, 0.0, 0.0]);
+            let upright = models.item_look(&held.item_id).is_some_and(|l| l.is(item_models::UPRIGHT));
+            let (pose, angle) = if upright {
+                (pose.rotate(Axis::Y, -45.0 * i as f32), angle + 90)
+            } else {
+                (pose, angle)
+            };
             items.push((*pos, held, pose, angle, random));
         }
     }
@@ -2334,8 +2184,7 @@ pub fn draw_depot_items(
             continue;
         }
         let light = sample_light(host, level, [pos[0], pos[1] + 1, pos[2]]);
-        let (flat, model) = models.item_model(host, &held.item_id);
-        if model.is_none() {
+        let Some(look) = models.item_look(&held.item_id) else {
             push_mini_box(
                 &mut quads,
                 std::array::from_fn(|i| f64::from(pos[i]) + f64::from(pose.t[i]) - if i == 1 { 0.09 } else { 0.0 }),
@@ -2343,32 +2192,38 @@ pub fn draw_depot_items(
                 item_color(&held.item_id),
             );
             continue;
-        }
+        };
+        let (flat, upright) = (look.flat(), look.is(item_models::UPRIGHT));
         pose = pose.rotate(Axis::Y, angle as f32);
+        if upright {
+            pose = pose
+                .rotate(Axis::Y, facing_camera(pos.map(|v| f64::from(v) + 0.5), view))
+                .translate([0.0, 3.0 / 32.0, -1.0 / 16.0]);
+        }
         for i in 0..=held.count.ilog2() / 2 {
-            // As on belts: `item_3d` models already lie flat, blocks get their FIXED display scale.
-            let one = if flat {
-                pose.translate([0.0, -0.09375, 0.0]).scale(0.5)
-            } else {
+            let mut one = pose;
+            if !flat {
                 let x = random.next_float() * 0.0625 * i as f32;
                 let z = random.next_float() * 0.0625 * i as f32;
-                pose.translate([x, 0.0, z]).scale(0.25)
-            };
+                one = one.translate([x, 0.0, z]);
+            }
+            one = one.scale(0.5);
+            if flat && !upright {
+                one = one.translate([0.0, -3.0 / 16.0, 0.0]).rotate(Axis::X, 90.0);
+            }
             batches
-                .entry(held.item_id.clone())
+                .entry(look.model)
                 .or_default()
-                .push(make_instance(pos, one.translate([-0.5; 3]).transform(), light));
-            pose = if flat {
-                pose.rotate(Axis::Y, 10.0).translate([0.0, 1.0 / 16.0, 0.0])
-            } else {
-                pose.translate([0.0, 1.0 / 64.0, 0.0])
+                .push(look.at(pos, one, Display::Fixed, light));
+            pose = match (upright, flat) {
+                (true, _) => pose.translate([0.0, 0.0, -1.0 / 16.0]),
+                (false, true) => pose.rotate(Axis::Y, 10.0).translate([0.0, 1.0 / 16.0, 0.0]),
+                (false, false) => pose.translate([0.0, 1.0 / 64.0, 0.0]),
             };
         }
     }
-    for (id, instances) in batches {
-        if let Some(m) = models.item_model(host, &id).1 {
-            let _ = draw.draw_model_instances(m, &instances);
-        }
+    for (model, instances) in batches {
+        let _ = draw.draw_model_instances(model, &instances);
     }
     if !quads.is_empty() {
         let _ = draw.quads(&quads);
@@ -2386,7 +2241,7 @@ pub fn draw_belt_items(
     draw: &mut dyn WorldDrawContext,
 ) {
     let level = host.client_session().client_level();
-    let mut batches: HashMap<String, Vec<ModelInstance>> = HashMap::new();
+    let mut batches: HashMap<ModelRef, Vec<ModelInstance>> = HashMap::new();
     let mut quads = Vec::new();
 
     for (controller, chain) in belts.chains() {
@@ -2436,6 +2291,9 @@ pub fn draw_belt_items(
                 (true, true) => -45.0,
                 (true, false) => 45.0,
             };
+            if item_models::is(id, item_models::UPRIGHT) {
+                side = 0.0;
+            }
             // Side offset runs along X for belts facing north or south.
             if along_x {
                 side = -side;
@@ -2445,15 +2303,20 @@ pub fn draw_belt_items(
             } else {
                 [side, 0.0, 0.0]
             });
-            pose = pose.rotate(if along_x { Axis::Z } else { Axis::X }, tilt);
+            let look = models.item_look(id);
+            let upright = look.is_some_and(|l| l.is(item_models::UPRIGHT));
+            // `TransportedItemStack`: upright items ride in the middle and face the player.
+            let turn = if upright { 180 } else { item.angle };
+            if !upright {
+                pose = pose.rotate(if along_x { Axis::Z } else { Axis::X }, tilt);
+            }
             if on_slope {
                 pose = pose.translate([0.0, 1.0 / 8.0, 0.0]);
             }
 
             let segment = (offset.floor() as usize).min(chain.segments.len() - 1);
             let light = sample_light(host, level, chain.segments[segment]);
-            let (flat, model) = models.item_model(host, id);
-            if model.is_none() {
+            let Some(look) = look else {
                 push_mini_box(
                     &mut quads,
                     std::array::from_fn(|i| f64::from(controller[i]) + f64::from(pose.t[i]) - if i == 1 { 0.09 } else { 0.0 }),
@@ -2461,42 +2324,44 @@ pub fn draw_belt_items(
                     item_color(id),
                 );
                 continue;
-            }
+            };
             let copies = if distance < 16.0 * 16.0 {
                 item.stack.count.max(1).ilog2() / 2
             } else {
                 0
             };
             let mut random = JavaRandom::new(i64::from(item.angle));
+            let flat = look.flat();
+            if upright {
+                let at = std::array::from_fn(|i| f64::from(controller[i]) + f64::from(pose.t[i]));
+                pose = pose
+                    .rotate(Axis::Y, facing_camera(at, view))
+                    .translate([0.0, 3.0 / 32.0, 1.0 / 16.0]);
+            }
             for i in 0..=copies {
-                let mut one = pose.rotate(Axis::Y, item.angle as f32);
-                // `item_3d` models already lie flat, so only the source's drop is needed.
-                one = if flat {
-                    one.translate([0.0, -0.09375, 0.0]).scale(0.5)
-                } else {
+                let mut one = pose.rotate(Axis::Y, turn as f32);
+                if flat && !upright {
+                    one = one.translate([0.0, -0.09375, 0.0]).rotate(Axis::X, 90.0);
+                }
+                if !flat {
                     let x = random.next_float() * 0.0625 * i as f32;
                     let z = random.next_float() * 0.0625 * i as f32;
-                    // 0.5 from the belt renderer, 0.5 from `block/block`'s FIXED display.
-                    one.translate([x, 0.0, z]).scale(0.25)
-                };
-                let one = one.translate([-0.5; 3]);
+                    one = one.translate([x, 0.0, z]);
+                }
                 batches
-                    .entry(id.clone())
+                    .entry(look.model)
                     .or_default()
-                    .push(make_instance(controller, one.transform(), light));
-                pose = if flat {
-                    pose.rotate(Axis::Y, 10.0).translate([0.0, 1.0 / 16.0, 0.0])
-                } else {
-                    pose.translate([0.0, 1.0 / 64.0, 0.0])
+                    .push(look.at(controller, one.scale(0.5), Display::Fixed, light));
+                pose = match (upright, flat) {
+                    (true, _) => pose.translate([0.0, 0.0, -1.0 / 16.0]),
+                    (false, true) => pose.rotate(Axis::Y, 10.0).translate([0.0, 1.0 / 16.0, 0.0]),
+                    (false, false) => pose.translate([0.0, 1.0 / 64.0, 0.0]),
                 };
             }
         }
     }
-
-    for (id, instances) in batches {
-        if let Some(m) = models.item_model(host, &id).1 {
-            let _ = draw.draw_model_instances(m, &instances);
-        }
+    for (model, instances) in batches {
+        let _ = draw.draw_model_instances(model, &instances);
     }
     if !quads.is_empty() {
         let _ = draw.quads(&quads);
@@ -2550,16 +2415,14 @@ pub fn draw_funnels(
         let Some(id) = filter.and_then(|f| names.get(&f.item())) else {
             continue;
         };
-        let (flat, model) = models.item_model(host, id);
+        let look = models.item_look(id);
         for side in Dir::ALL {
             if !state.slot_side_active(side) {
                 continue;
             }
             let slot = slot_pose(state.slot(side));
-            match model {
-                Some(model) => {
-                    push(model, make_instance(pos, filter_pose(slot, flat).transform(), light));
-                }
+            match look {
+                Some(look) => push(look.model, filter_copy(&look, id, pos, slot, light)),
                 None => push_filter_box(&mut quads, pos, slot, id),
             }
         }
@@ -2609,17 +2472,8 @@ pub fn draw_chutes(
                 .scale(0.5)
                 .rotate(Axis::X, at * 180.0)
                 .rotate(Axis::Y, at * 180.0);
-            match models.item_model(host, id) {
-                (flat, Some(model)) => {
-                    // The model's FIXED display.
-                    let pose = if flat {
-                        pose.rotate(Axis::Y, 180.0).rotate(Axis::X, 90.0)
-                    } else {
-                        pose.scale(0.5)
-                    };
-                    let pose = pose.translate([-0.5; 3]);
-                    push(model, make_instance(pos, pose.transform(), light));
-                }
+            match models.item_look(id) {
+                Some(look) => push(look.model, look.at(pos, pose, Display::Fixed, light)),
                 _ => push_filter_box(&mut quads, pos, pose, id),
             }
         }
@@ -2627,14 +2481,11 @@ pub fn draw_chutes(
         let filter = chute.filter.item.as_ref().filter(|_| chute.state.smart && away <= 100.0);
         if let Some(id) = filter.and_then(|f| names.get(&f.item())) {
             let light = sample_light(host, level, pos);
-            let (flat, model) = models.item_model(host, id);
+            let look = models.item_look(id);
             for side in crate::tunnels::HORIZONTAL {
                 let slot = slot_pose(ChuteState::slot(side));
-                match model {
-                    Some(model) => {
-                        let pose = filter_pose(slot, flat);
-                        push(model, make_instance(pos, pose.transform(), light));
-                    }
+                match look {
+                    Some(look) => push(look.model, filter_copy(&look, id, pos, slot, light)),
                     None => push_filter_box(&mut quads, pos, slot, id),
                 }
             }
@@ -2681,17 +2532,19 @@ fn flap_poses(facing: Dir, flapness: f32, pivot_z: f32, offset: f32) -> [Pose; 4
     })
 }
 
-/// `ValueBoxRenderer.renderItemIntoValueBox`, then the model's FIXED display.
-fn filter_pose(slot: Pose, flat: bool) -> Pose {
-    let pose = if flat {
-        slot.scale(0.5 + 1.0 / 64.0)
-            .translate([0.0, 0.0, -0.15])
-            .rotate(Axis::Y, 180.0)
-            .rotate(Axis::X, 90.0)
-    } else {
-        slot.scale(1.0 + 1.0 / 64.0).scale(0.5)
-    };
-    pose.translate([-0.5; 3])
+/// `ValueBoxRenderer.renderItemIntoValueBox`
+fn filter_copy(look: &ItemLook, id: &str, pos: [i32; 3], slot: Pose, light: LightCoords) -> ModelInstance {
+    // `customZOffset`: thin blocks come out of the slot.
+    let thin = matches!(
+        id,
+        "create:shaft" | "create:cogwheel" | "create:large_cogwheel" | "minecraft:end_rod"
+    ) || id.ends_with("_fence")
+        || id.ends_with("_button");
+    let (scale, out) = if look.flat() { (0.5, -0.15) } else { (1.0, 0.0) };
+    let pose = slot
+        .scale(scale + 1.0 / 64.0)
+        .translate([0.0, 0.0, out - if thin { 0.1 } else { 0.0 }]);
+    look.at(pos, pose, Display::Fixed, light)
 }
 
 /// Stands in for a filter item without a registered model.
@@ -2762,11 +2615,8 @@ pub fn draw_tunnels(
                     continue;
                 };
                 let slot = slot_pose(filter_slot(*side));
-                match models.item_model(host, id) {
-                    (flat, Some(model)) => {
-                        let pose = filter_pose(slot, flat);
-                        push(model, make_instance(pos, pose.transform(), light));
-                    }
+                match models.item_look(id) {
+                    Some(look) => push(look.model, filter_copy(&look, id, pos, slot, light)),
                     _ => push_filter_box(&mut quads, pos, slot, id),
                 }
             }
