@@ -5,13 +5,13 @@
 param(
     [Parameter(Mandatory)][string]$Build,
     [string]$Tag = "after",
-    [ValidateSet("", "wheel", "row", "extra", "restart", "depot", "recipes", "feed", "wall")][string]$Part = "",
+    [ValidateSet("", "wheel", "row", "extra", "restart", "depot", "recipes", "feed", "wall", "vault")][string]$Part = "",
     [string]$Version = "nightly-2026-12-20-c666da0"
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "crafter-verify\$Tag"
-$parts = "wheel", "row", "extra", "restart", "depot", "recipes", "feed", "wall"
+$parts = "wheel", "row", "extra", "restart", "depot", "recipes", "feed", "wall", "vault"
 if (-not $Part) {
     $children = foreach ($p in $parts) {
         Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $Build -Tag $Tag -Part $p"
@@ -243,6 +243,22 @@ try {
         # Until the last chest has something, at most forty seconds.
         foreach ($n in 1..10) { Do-Ctl wait 80; if ((Ctl container $all[2].end 120 0) -match "item") { break } }
         foreach ($r in $all) { Holds $r.name "create:$($r.name)" $r.end 120 0 }
+    }
+    if ($Part -eq "vault") {
+        # Through an Item Vault, hopper to hopper, and a hopper too full to take anything.
+        foreach ($x in 0, 4) { Do-Ctl setblock $x 122 0 "create:item_vault[axis=z]"; Do-Ctl setblock $x 123 0 "minecraft:hopper[facing=down]" }
+        Do-Ctl setblock 0 120 0 minecraft:chest; Do-Ctl setblock 0 121 0 "minecraft:hopper[facing=down]"
+        Do-Ctl setblock 4 120 0 minecraft:stone; Do-Ctl setblock 4 121 0 "minecraft:hopper[facing=down]"
+        foreach ($n in 0..4) { Do-Ctl command "item replace block 4 121 0 container.$n with minecraft:dirt 64" }
+        Do-Ctl command "item replace block 0 123 0 container.0 with minecraft:cobblestone 7"
+        Do-Ctl command "item replace block 4 123 0 container.0 with minecraft:diamond 3"
+        Do-Ctl wait 200
+        Holds "all seven through the vault" 'count":7,"item":"minecraft:cobblestone' 0 120 0
+        Holds "and none left behind" '^(?!.*cobble)' 0 123 0
+        Holds "the full hopper takes nothing" '^(?!.*diamond)' 4 121 0
+        Holds "the vault took all three" '^(?!.*diamond)' 4 123 0
+        Do-Ctl command "item replace block 4 121 0 container.2 with minecraft:air"; Do-Ctl wait 100
+        Holds "exactly three come out again" 'count":3,"item":"minecraft:diamond' 4 121 0
     }
     if ($Part -eq "feed") {
         # A funnel lying on top, a vanilla hopper, and a pulse that starts a row with a gap.

@@ -18,3 +18,6 @@ Cargo.lock
 Thumbs.db
 .vscode/
 .idea/
+
+# Python caches
+__pycache__/
