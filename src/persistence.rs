@@ -32,6 +32,8 @@ use crate::crusher::Crusher;
 use crate::saw::SawState;
 use crate::tunnels::{self, SameItem};
 use crate::vaults::Part;
+use crate::redstone::{Link, redstone};
+use crate::windmills::{Bearing, Held};
 use crate::CreateState;
 
 type Pos = [i32; 3];
@@ -718,6 +720,81 @@ fn read_burner(c: &Compound, burner: &mut Burner) {
     burner.creative = flag(c, "isCreative");
 }
 
+/// `MechanicalBearingBlockEntity.write`, with the blocks that `ControlledContraptionEntity` saves.
+fn write_windmill(bearing: &Bearing) -> Option<Compound> {
+    let direction = bearing.direction as i32;
+    if !bearing.mill.running() && direction == 0 && bearing.error.is_none() {
+        return None;
+    }
+    let mut c = Compound::new();
+    put_int(&mut c, "ScrollValue", direction);
+    if let Some(error) = &bearing.error {
+        put_text(&mut c, "LastException", error);
+    }
+    if bearing.mill.running() {
+        put_bool(&mut c, "Running", true);
+        put_float(&mut c, "Angle", bearing.mill.angle());
+        put_int(&mut c, "Sails", bearing.sails as i32);
+        let blocks = bearing.blocks.iter().map(|held| {
+            let mut b = Compound::new();
+            put(&mut b, "Pos", Tag::IntArray(held.at.to_vec()));
+            put_text(&mut b, "State", &held.state);
+            if let Some(data) = &held.data {
+                put(&mut b, "Data", Tag::Compound(data.clone()));
+            }
+            b
+        });
+        put(&mut c, "Blocks", list(blocks));
+    }
+    Some(c)
+}
+
+fn read_windmill(c: &Compound, bearing: &mut Bearing) {
+    bearing.set_direction(int(c, "ScrollValue").unwrap_or(0));
+    bearing.error = text(c, "LastException");
+    if !flag(c, "Running") {
+        return;
+    }
+    bearing.sails = count(c, "Sails").unwrap_or(0) as usize;
+    bearing.blocks = children(c, "Blocks")
+        .filter_map(|b| {
+            let Some(Tag::IntArray(at)) = get(b, "Pos") else { return None };
+            let at = Pos::try_from(at.as_slice()).ok()?;
+            Some(Held { at, state: text(b, "State")?, data: child(b, "Data").cloned() })
+        })
+        .collect();
+    bearing.restore(true, float(c, "Angle").unwrap_or(0.0));
+}
+
+/// The colour of a saved stack's `minecraft:dyed_color`.
+pub fn dyed_color(stack: &Compound) -> Option<i32> {
+    let components = child(stack, "components")?;
+    int(components, "minecraft:dyed_color")
+        .or_else(|| int(child(components, "minecraft:dyed_color")?, "rgb"))
+}
+
+/// `RedstoneLinkBlockEntity.write` and `LinkBehaviour.write`
+fn write_link(items: &impl Items<ItemStack>, link: &Link) -> Compound {
+    let mut c = Compound::new();
+    put_int(&mut c, "Receive", link.received);
+    put_bool(&mut c, "ReceivedChanged", link.changed);
+    put_int(&mut c, "Transmit", link.transmitted);
+    for (key, item) in ["FrequencyFirst", "FrequencyLast"].into_iter().zip(&link.items) {
+        if let Some(item) = item.as_ref().and_then(|i| items.write(i)) {
+            put(&mut c, key, Tag::Compound(item));
+        }
+    }
+    c
+}
+
+fn read_link(host: &dyn Host, c: &Compound, link: &mut Link) {
+    link.received = int(c, "Receive").unwrap_or(0);
+    link.changed = flag(c, "ReceivedChanged");
+    link.transmitted = int(c, "Transmit").unwrap_or(0);
+    let item = |key| child(c, key).and_then(|i| host.read(i));
+    link.restore(host, [item("FrequencyFirst"), item("FrequencyLast")]);
+}
+
 /// The blocks a running piston carries are not in the world, so they are saved with it.
 fn write_piston(piston: &MovingPiston) -> Compound {
     let mut c = Compound::new();
@@ -1003,6 +1080,27 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
         add(pos, "Arm", write_arm(&host, pos, arm));
     }
 
+    // Copied out first: writing an item asks the game.
+    let (links, diodes) = {
+        let r = redstone();
+        (r.links.clone(), r.diodes.clone())
+    };
+    for (pos, link) in links {
+        add(pos, "Link", write_link(&host, &link));
+    }
+    for (pos, diode) in diodes {
+        let mut c = Compound::new();
+        put_int(&mut c, "State", diode.state);
+        put_int(&mut c, "ScrollValue", diode.interval);
+        add(pos, "Diode", c);
+    }
+
+    for (&pos, bearing) in &storage.windmills {
+        if let Some(c) = write_windmill(bearing) {
+            add(pos, "Windmill", c);
+        }
+    }
+
     for (pos, funnel) in st.funnels.iter() {
         blocks.insert(pos);
         let mut c = Compound::new();
@@ -1114,6 +1212,24 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
         crate::crusher::ID => {
             if let Some(crusher) = child(c, "Crusher") {
                 st.storage.crushers.insert(pos, read_crusher(&host, crusher));
+            }
+        }
+        crate::redstone::LINK => {
+            let old = redstone().links.get(&pos).cloned();
+            if let (Some(c), Some(mut link)) = (child(c, "Link"), old) {
+                read_link(host, c, &mut link);
+                redstone().links.insert(pos, link);
+            }
+        }
+        "create:pulse_repeater" | "create:pulse_extender" | "create:pulse_timer" => {
+            if let (Some(c), Some(diode)) = (child(c, "Diode"), redstone().diodes.get_mut(&pos)) {
+                diode.set_interval(int(c, "ScrollValue").unwrap_or(diode.interval));
+                diode.state = int(c, "State").unwrap_or(0);
+            }
+        }
+        crate::windmills::ID => {
+            if let (Some(c), Some(bearing)) = (child(c, "Windmill"), st.storage.windmills.get_mut(&pos)) {
+                read_windmill(c, bearing);
             }
         }
         "create:mechanical_piston" | "create:sticky_mechanical_piston" => {

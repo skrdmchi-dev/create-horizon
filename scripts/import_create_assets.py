@@ -417,6 +417,8 @@ TUNNEL_MODES = [
 ]
 # In `ArmBlockEntity.SelectionMode` order.
 ARM_MODES = ("round_robin", "forced_round_robin", "prefer_first")
+# `WindmillBearingBlockEntity.RotationDirection`: the icon's column and row.
+ROTATION_MODES = {"clockwise": (3, 1), "counter_clockwise": (4, 5)}
 
 
 def write_mode_icon(write, icons, folder, name, column, row):
@@ -466,6 +468,31 @@ def import_arm(source: str, create_assets: str) -> int:
         icons = decode_png(f.read())
     for index, name in enumerate(ARM_MODES):
         write_mode_icon(write, icons, "arm_mode", name, 4 + index, 4)
+    return count
+
+
+def import_windmill(source: str, create_assets: str) -> int:
+    """`--windmill <Create source>`: the icons of a Windmill Bearing's rotation direction, and
+    the light of the pulse blocks."""
+    count = 0
+
+    def write(path, body):
+        nonlocal count
+        target = os.path.join(create_assets, *path.split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "wb") as f:
+            f.write(body if isinstance(body, bytes) else json.dumps(body).encode())
+        count += 1
+
+    icons_path = os.path.join(source, "src", "main", "resources", "assets", "create", "textures", "gui", "icons.png")
+    with open(icons_path, "rb") as f:
+        icons = decode_png(f.read())
+    for name, (column, row) in ROTATION_MODES.items():
+        write_mode_icon(write, icons, "rotation_mode", name, column, row)
+    # The light of the pulse blocks, which no block state uses.
+    indicator = "models/block/diodes/indicator.json"
+    with open(os.path.join(source, "src", "main", "resources", "assets", "create", *indicator.split("/")), "rb") as f:
+        write(indicator, f.read())
     return count
 
 
@@ -727,6 +754,10 @@ def main():
     if "--arm" in sys.argv[1:]:
         n = import_arm(sys.argv[sys.argv.index("--arm") + 1], os.path.join(repo_root, "assets", "create"))
         print(f"Wrote {n} Mechanical Arm files")
+        return
+    if "--windmill" in sys.argv[1:]:
+        n = import_windmill(sys.argv[sys.argv.index("--windmill") + 1], os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote {n} Windmill Bearing files")
         return
     jar_path = find_create_jar(repo_root)
     if "--funnels" in sys.argv[1:]:

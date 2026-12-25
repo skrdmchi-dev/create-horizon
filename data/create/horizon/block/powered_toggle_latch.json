@@ -1,55 +1,12 @@
 {
-  "template": "minecraft:glass",
+  "template": "minecraft:repeater",
   "item": true,
-  "properties": {
-    "hardness": 1.5,
-    "explosion_resistance": 6.0,
-    "occludes": false
-  },
   "state_properties": {
-    "facing": {
-      "type": "enum",
-      "values": [
-        "east",
-        "north",
-        "south",
-        "west"
-      ]
-    },
-    "powered": {
-      "type": "boolean"
-    },
     "powering": {
       "type": "boolean"
     }
   },
   "default_state": {
-    "facing": "east",
-    "powered": "false",
     "powering": "false"
-  },
-  "shapes": {
-    "default": [
-      [
-        0,
-        0,
-        0,
-        1,
-        0.125,
-        1
-      ]
-    ]
-  },
-  "collision_shapes": {
-    "default": [
-      [
-        0,
-        0,
-        0,
-        1,
-        0.125,
-        1
-      ]
-    ]
   }
 }

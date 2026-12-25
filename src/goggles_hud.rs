@@ -101,11 +101,14 @@ fn hint_lines(title: &str, text: &str) -> Vec<Vec<(String, u32)>> {
     let mut lines = vec![vec![(title.to_owned(), 0xFFFF_AA00)]];
     let mut line: Vec<(String, u32)> = Vec::new();
     let mut length = 0;
-    for word in text.split(' ') {
+    for word in text.replace('\n', " \n ").split(' ') {
         let shown = word.replace('_', "");
-        if length + shown.len() >= 36 {
+        if length + shown.len() >= 36 || word == "\n" {
             lines.push(std::mem::take(&mut line));
             length = 0;
+        }
+        if word == "\n" {
+            continue;
         }
         length += shown.len() + 1;
         line.push((format!(" {shown}"), if shown == word { 0xFFAA_AAAA } else { 0xFFFF_FFFF }));
@@ -129,7 +132,7 @@ pub fn draw_goggles_overlay(
     goggles_item: Option<ItemKey>,
     rec: &KineticRecord,
     wearing_goggles: bool,
-    hint: Option<(&str, &str)>,
+    hints: &[(&str, &str)],
 ) {
     let is_gauge = matches!(
         rec.block_id.as_str(),
@@ -137,7 +140,7 @@ pub fn draw_goggles_overlay(
     );
     let is_overstressed = rec.status == Status::Overstressed;
 
-    if !wearing_goggles && !is_gauge && !is_overstressed && hint.is_none() {
+    if !wearing_goggles && !is_gauge && !is_overstressed && hints.is_empty() {
         hud.hover_frames = 0;
         return;
     }
@@ -161,6 +164,7 @@ pub fn draw_goggles_overlay(
             "create:large_water_wheel" => 128.0,
             "create:water_wheel" => 32.0,
             "create:hand_crank" => 8.0,
+            "create:windmill_bearing" => 512.0,
             _ => 0.0,
         };
         let gen_su = cap_per_rpm * rec.rpm.abs();
@@ -204,7 +208,7 @@ pub fn draw_goggles_overlay(
             (format!("{}su", format_commas(rec.stress_capacity)), 0xFF55_FFFF),
         ]);
     }
-    if let Some((title, text)) = hint {
+    for (title, text) in hints {
         if !lines.is_empty() {
             lines.push(Vec::new());
         }
