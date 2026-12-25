@@ -376,6 +376,16 @@ def generate_item_models(_create_assets):
     return models.generate()
 
 
+def import_jei(repo_root):
+    """JEI's textures and texts (MIT, kept in third_party/jei) where the game looks for them."""
+    for part in ("textures", "lang"):
+        shutil.copytree(
+            os.path.join(repo_root, "third_party", "jei", part),
+            os.path.join(repo_root, "assets", "create_jei", part),
+            dirs_exist_ok=True,
+        )
+
+
 def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if "--belt-frames" in sys.argv[1:]:
@@ -386,6 +396,10 @@ def main():
     if "--items" in sys.argv[1:]:
         n = generate_item_models(os.path.join(repo_root, "assets", "create"))
         print(f"Generated {n} extruded item models")
+        return
+    if "--jei" in sys.argv[1:]:
+        import_jei(repo_root)
+        print("Copied JEI's textures and texts into assets/create_jei")
         return
     if "--air" in sys.argv[1:]:
         n = write_air_spawn_values(os.path.join(repo_root, "assets", "create"))
@@ -431,6 +445,7 @@ def main():
                 ponder_bytes = zf.read(info)
     print(f"  Extracted {extracted} files into assets/create/")
     write_air_spawn_values(create_assets)
+    import_jei(repo_root)
 
     # Extract placement_indicator.png from embedded Ponder JAR
     gui_dir = os.path.join(create_assets, "textures", "gui")
