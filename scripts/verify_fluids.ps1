@@ -146,7 +146,7 @@ function Source($x, $y, $z) {
     Ctl setblock $x $y $z create:creative_fluid_tank | Out-Null
     Ctl setblock ($x + 1) $y $z "create:mechanical_pump[facing=east]" | Out-Null
     Ctl setblock ($x + 1) ($y + 1) $z "create:cogwheel[axis=x]" | Out-Null
-    Ctl setblock ($x + 2) ($y + 1) $z "create:creative_motor[facing=west]" | Out-Null
+    Ctl setblock $x ($y + 1) $z "create:creative_motor[facing=east]" | Out-Null
 }
 function Pour($bucket, $x, $y, $z) {
     Stand ($x + 0.5) $y ($z + 3.5)
