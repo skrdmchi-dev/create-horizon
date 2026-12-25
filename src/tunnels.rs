@@ -4,6 +4,7 @@
 //! `BrassTunnelFilterSlot` and `BrassTunnelModeSlot`.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use crate::chutes::ChuteState;
 use crate::belts::{BeltAccess, BeltSegment, BeltWorld, Ejected, Output};
 use crate::engine::kinetics::{Axis, Pos};
 use crate::engine::placement::Direction as Dir;
@@ -115,7 +116,13 @@ impl TunnelState {
         let ahead = forward(axis);
         let left = ahead.clockwise(Axis::Y);
         let output = |side: Dir| {
-            read(add(belt, side.vector())).is_some_and(|s| valid_output(&s, side))
+            let at = add(belt, side.vector());
+            let chute = |pos: Pos| read(pos).and_then(|s| ChuteState::from_state(&s));
+            match chute(at) {
+                // `ChuteBlockEntity.canDirectlyInsert`
+                Some(c) => c.open() && chute(above(at)).is_none_or(|over| over.facing != Dir::Down),
+                None => read(at).is_some_and(|s| valid_output(&s, side)),
+            }
         };
         let shape = match (output(left), output(left.opposite())) {
             (true, true) => Shape::Cross,
@@ -185,6 +192,7 @@ fn valid_output(state: &str, side: Dir) -> bool {
 pub fn takes_items(state: &str) -> bool {
     match state.split('[').next().unwrap_or(state) {
         "create:depot" | "create:basin" | "create:millstone" => true,
+        "create:mechanical_saw" => state.contains("facing=up"),
         // `FunnelBlockEntity.supportsDirectBeltInput`
         _ => FunnelState::from_state(state)
             .is_some_and(|f| f.belt.is_none() && !f.extracting && f.facing == Dir::Up),

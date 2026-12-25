@@ -1,6 +1,7 @@
 //! Horizon side of chutes: placement, block updates, clicks, inventories, the server tick and the
 //! air particles.
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Mutex;
 
 use mod_api::{
     BlockFace, BlockPart, BlockState, BlockUpdateFlags, ClientHost, Direction, EntityRef, Flow,
@@ -338,6 +339,44 @@ impl ChuteAccess<ItemStack> for Access<'_> {
     }
 }
 
+/// `SharedDepotBlockMethods.onLanded`: items that fall on a Depot go onto it.
+pub(crate) fn land_on_depots(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    st: &mut CreateState,
+    world_items: &[WorldItem],
+    taken: &mut HashSet<usize>,
+    writes: &mut ChuteWrites,
+) {
+    for (i, (entity, item, at)) in world_items.iter().enumerate() {
+        let pos = at.map(|v| v.floor() as i32);
+        if taken.contains(&i)
+            || entity.on_ground(host) != Some(true)
+            || !block_string(host, level, pos).is_some_and(|s| s.starts_with("create:depot"))
+        {
+            continue;
+        }
+        let Some(stack) = to_stack(host, item) else {
+            continue;
+        };
+        crate::ensure_item_cache(host, st);
+        let CreateState { belts, storage, item_names, .. } = &mut *st;
+        let (belts, names) = (Some(belts), &*item_names);
+        let from = above(pos);
+        let Some(mut depot) = Target::find(host, level, storage, belts, names, 0, from, Dir::Up)
+        else {
+            continue;
+        };
+        let left = insert_stacked(&mut depot, &stack, false);
+        depot.finish();
+        if left.count != stack.count {
+            taken.insert(i);
+            let left = to_item(&left).filter(|_| left.count > 0);
+            writes.entities.push((*entity, left));
+        }
+    }
+}
+
 /// `ChuteBlockEntity.tick` and `AbstractChuteBlock.updateEntityAfterFallOn`.
 pub(crate) fn tick_chutes(
     host: &mut dyn ServerHost,
@@ -632,9 +671,15 @@ pub fn collect_puffs(host: &dyn ClientHost, st: &mut CreateState) -> Puffs {
 impl Puffs {
     pub fn emit(self, host: &mut dyn ClientHost, air: Option<mod_api::ParticleKey>) {
         if let Some(options) = air.map(ParticleOptions::simple) {
-            for (at, travel, drag, speed) in self.air {
-                // `AirProvider` takes these back out of the velocity.
-                host.add_particle(&options, at, [drag, travel, speed].map(f64::from));
+            for air in self.air {
+                if let Ok(mut spawned) = SPAWNED.lock() {
+                    // Particles the settings hold back never collect theirs.
+                    if spawned.len() == 256 {
+                        spawned.pop_front();
+                    }
+                    spawned.push_back(air);
+                }
+                host.add_particle(&options, air.0, [0.0; 3]);
             }
         }
         for (at, item) in self.crumbs {
@@ -645,7 +690,11 @@ impl Puffs {
     }
 }
 
-/// `AirParticle`. The velocity it is spawned with holds its drag, travel and speed.
+/// Air whose first tick is still to come, found again by where it starts: the game rescales the
+/// velocity a particle is spawned with, so that cannot carry anything.
+static SPAWNED: Mutex<VecDeque<chutes::Air>> = Mutex::new(VecDeque::new());
+
+/// `AirParticle`. Its state holds where it started, and its travel and drag in one number.
 pub struct AirProvider;
 
 impl ParticleProvider for AirProvider {
@@ -655,9 +704,18 @@ impl ParticleProvider for AirProvider {
             let dot = origin[0] * 12.9898 + origin[1] * 78.233 + origin[2] * 37.719 + salt;
             (dot.sin() * 43758.5453).rem_euclid(1.0)
         };
-        let [drag, travel, speed] = p.velocity;
         if p.age <= 1 {
-            p.state = [p.position[0], p.position[1], p.position[2], 0.0];
+            let same = |a: &chutes::Air| (0..3).all(|i| (a.0[i] - p.position[i]).abs() < 1e-3);
+            let air = SPAWNED.lock().ok().and_then(|mut spawned| {
+                let i = spawned.iter().position(same)?;
+                spawned.remove(i)
+            });
+            let Some((_, travel, drag, speed)) = air else {
+                p.removed = true;
+                return;
+            };
+            let [travel, drag, speed] = [travel, drag, speed].map(f64::from);
+            p.state = [p.position[0], p.position[1], p.position[2], chutes::pack_air(travel, drag)];
             p.lifetime = ((travel.abs() / speed.max(1e-4)) as i32).min(60);
             let origin = p.position;
             p.size = (0.1 * (noise(origin, 1.0) * 0.5 + 0.5) * 2.0 * 0.75) as f32;
@@ -668,6 +726,7 @@ impl ParticleProvider for AirProvider {
             return;
         }
         let origin = [p.state[0], p.state[1], p.state[2]];
+        let (travel, drag) = chutes::unpack_air(p.state[3]);
         let twirl = (
             noise(origin, 2.0) / 6.0,
             noise(origin, 3.0) * 360.0,

@@ -511,13 +511,20 @@ fn consume_held_in_survival(
 ) {
     if let Some(p) = server.player(player_id) {
         if !p.is_creative(server).unwrap_or(false) {
-            if let Some(stack) = make_stack(server, held_item_id, 1) {
-                let _ = server.server_take_inventory_stack(
-                    player_id,
-                    mod_api::PlayerInventoryKind::Player,
-                    1,
-                    &stack,
-                );
+            // The selected slot, or else the off hand.
+            const OFF_HAND: u32 = 40;
+            let Some(wanted) = make_stack(server, held_item_id, 1) else {
+                return;
+            };
+            let slots = p.inventory_slots(server).unwrap_or_default();
+            let hands = [p.selected_slot(server).map(|s| s as u32), Some(OFF_HAND)];
+            for hand in hands.into_iter().flatten() {
+                let held = slots.iter().find(|(slot, _)| *slot == hand);
+                if let Some((_, stack)) = held.filter(|(_, s)| s.item() == wanted.item()) {
+                    let left = if stack.count() > 1 { stack.clone().shrink(1) } else { None };
+                    let _ = p.set_inventory_slot(server, hand, left);
+                    return;
+                }
             }
         }
     }
@@ -3926,6 +3933,14 @@ impl CreateMod {
             // 6b. Move belt items, after the presses so the belt sees them at the bottom stroke.
             st.funnels.tick_flaps();
             funnel_hooks::begin_deferring();
+            chute_hooks::land_on_depots(
+                host,
+                overworld,
+                &mut st,
+                &world_items,
+                &mut absorbed_indices,
+                &mut chute_writes,
+            );
             belt_hooks::tick_belts(
                 host,
                 overworld,

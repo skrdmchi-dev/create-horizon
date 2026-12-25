@@ -339,3 +339,13 @@ fn air_particles_rise_to_their_target() {
     // Out of the top, through the window and twice up from below.
     assert_eq!(count(&line), 4);
 }
+
+#[test]
+fn air_survives_packing() {
+    for travel in [-1.0, 1.0, 0.25, 3.0] {
+        for drag in [0.5, 1.0, 2.0] {
+            let (t, d) = unpack_air(pack_air(travel, drag));
+            assert!((t - travel).abs() < 1e-9 && d == drag, "{travel} {drag}");
+        }
+    }
+}

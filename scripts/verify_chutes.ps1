@@ -8,8 +8,8 @@ param(
     [switch]$NoBuild,
     # Tests this build instead of the newest one.
     [string]$Build = "",
-    # Without a part, both run side by side, each in its own game, world and folder.
-    [ValidateSet("", "basic", "fans", "smart")][string]$Part = "",
+    # Without a part, all run, each in its own game, world and folder.
+    [ValidateSet("", "basic", "fans", "smart", "speed", "air", "hands")][string]$Part = "",
     [string]$Launcher = "$env:USERPROFILE\Downloads\horizon-launcher.exe",
     [string]$Version = "nightly-2026-12-20-c666da0"
 )
@@ -52,11 +52,15 @@ if ($Build) {
 $game = "$versions\$name\horizon-client.exe"
 Note "Using $name"
 if (-not $Part) {
-    $children = foreach ($p in "basic", "fans", "smart") {
-        Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $name -Part $p"
+    $parts = "basic", "fans", "smart", "speed", "air", "hands"
+    # Three games at a time.
+    foreach ($first in 0, 3) {
+        $children = foreach ($p in $parts[$first..($first + 2)]) {
+            Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $name -Part $p"
+        }
+        $children | Wait-Process
     }
-    $children | Wait-Process
-    foreach ($p in "basic", "fans", "smart") {
+    foreach ($p in $parts) {
         Get-Content "$out\$p\log.txt" | Where-Object { $_ -and $_ -notmatch "^[>{]" -and $_ -notmatch "^shot" }
     }
     Write-Host "Screenshots and logs are in $out"
@@ -163,7 +167,30 @@ try {
     }
     Ctl give minecraft:iron_ingot 16 | Out-Null
 
-    if ($Part -eq "basic") {
+    if ($Part -eq "speed") {
+    # A fan at 16 RPM moves items 16 / 64 / 20 of a block a tick (`ChuteBlockEntity.getItemMotion`):
+    # 80 ticks for each of three chutes, 12 seconds in all.
+    Ctl setblock 5 120 2 "create:creative_motor[facing=up]" | Out-Null
+    Ctl setblock 5 121 2 "create:encased_fan[facing=up]" | Out-Null
+    foreach ($y in 122..124) { Ctl setblock 5 $y 2 "create:chute[shape=window]" | Out-Null }
+    Ctl setblock 5 125 2 "minecraft:chest[facing=north]" | Out-Null
+    Ctl setblock 6 122 2 "create:andesite_funnel[facing=east,extracting=false]" | Out-Null
+    View 5.5 122 6.5 5.5 123.5 2.5
+    Start-Sleep -Seconds 1
+    Ctl command "gamerule minecraft:send_command_feedback true" | Out-Null
+    # Counted in game ticks: seconds drift when the computer is busy.
+    function Ticks { if ((Ctl command "time query gametime") -match '(\d+)\D*"\]') { [int]$Matches[1] } else { throw "No game time" } }
+    foreach ($run in 1..3) {
+        $from = Ticks
+        Item 6.7 122.4 2.5 "minecraft:iron_ingot" 1
+        $end = (Get-Date).AddSeconds(30)
+        do { Start-Sleep -Milliseconds 50; $found = Ctl container 5 125 2 } while ($found -notmatch "`"count`":$run," -and (Get-Date) -lt $end)
+        $took = (Ticks) - $from
+        Note ("{0} three chutes at 16 RPM took {1} ticks (Create: 240 and a few to hand over)" -f $(if ($took -ge 238 -and $took -le 255) { "PASS" } else { "FAIL" }), $took)
+    }
+    Shot "30_speed"
+    }
+    elseif ($Part -eq "basic") {
     # 1. Chest to chest through a window, seen from the side.
     Ctl setblock 5 120 2 "minecraft:chest[facing=north]" | Out-Null
     Ctl setblock 5 121 2 "create:chute" | Out-Null
@@ -279,6 +306,12 @@ try {
     Ctl look-at block 5 125 2 south | Out-Null
     Start-Sleep -Milliseconds 900
     Shot "13_goggles_push"
+    # Air coming out of the top, against the sky.
+    Ctl setblock 5 127 2 minecraft:air | Out-Null
+    View 5.5 126 5.5 5.5 127.6 2.5
+    Start-Sleep -Milliseconds 1200
+    foreach ($n in 1..4) { Shot "13_air_$n" }
+    View 5.5 124 6.5 5.5 126 2.5
     Ctl setblock 5 127 2 minecraft:air | Out-Null
     Item 6.7 125.4 2.5 "minecraft:cobblestone" 3
     foreach ($n in 1..4) { Start-Sleep -Milliseconds 500; Shot "14_blown_out_$n" }
@@ -306,6 +339,183 @@ try {
     Stand 5.5 123 4.2
     Click 5 121 2 up
     State "fan on top faces the chute" 5 122 2 "facing=down"
+    }
+    elseif ($Part -eq "air") {
+    # 10. A fork: half the push goes up each branch, and items take the free one.
+    Ctl setblock 2 123 2 "create:encased_fan[facing=up]" | Out-Null
+    Ctl setblock 2 124 2 "create:chute[shape=window]" | Out-Null
+    Ctl setblock 3 125 2 "create:chute[facing=east,shape=intersection]" | Out-Null
+    Ctl setblock 1 125 2 "create:chute[facing=west,shape=intersection]" | Out-Null
+    foreach ($x in 1, 3) { Ctl setblock $x 126 2 "minecraft:chest[facing=north]" | Out-Null }
+    Ctl setblock 2 124 3 "create:andesite_funnel[facing=south,extracting=false]" | Out-Null
+    # Keeps waiting items in front of the funnel.
+    Ctl setblock 2 123 3 minecraft:barrier | Out-Null
+    Gear 2 123 2 -1
+    # 11. A fan above turning the wrong way pushes down.
+    Ctl setblock 8 121 2 "minecraft:chest[facing=north]" | Out-Null
+    foreach ($y in 122, 123) { Ctl setblock 8 $y 2 "create:chute[shape=window]" | Out-Null }
+    Ctl setblock 8 124 2 "create:encased_fan[facing=down]" | Out-Null
+    Ctl setblock 8 125 2 "create:creative_motor[facing=down]" | Out-Null
+    Ctl setblock 8 123 3 "create:andesite_funnel[facing=south,extracting=false]" | Out-Null
+    # 12. A fan below turning the wrong way pulls down; the item waits on it.
+    Ctl setblock 13 121 2 "create:creative_motor[facing=up]" | Out-Null
+    foreach ($x in 13, 12) { Ctl setblock $x 122 2 "create:cogwheel[axis=y]" | Out-Null }
+    Ctl setblock 12 123 2 "create:encased_fan[facing=up]" | Out-Null
+    foreach ($y in 124, 125) { Ctl setblock 12 $y 2 "create:chute[shape=window]" | Out-Null }
+    Ctl setblock 12 126 2 "minecraft:chest[facing=north]" | Out-Null
+    # 13. Lifting an item off the ground, and off a Depot.
+    foreach ($y in 122, 123) { Ctl setblock 16 $y 2 "create:chute[shape=window]" | Out-Null }
+    Ctl setblock 20 121 2 "create:depot" | Out-Null
+    Item 20.5 122.2 2.5 "minecraft:iron_ingot" 9
+    Item 16.5 120.2 2.5 "minecraft:iron_ingot" 3
+    # 14. A Smart Chute above a fan only lets its filter through.
+    Ctl setblock -3 123 2 "create:encased_fan[facing=up]" | Out-Null
+    Ctl setblock -3 124 2 "create:chute[shape=window]" | Out-Null
+    Ctl setblock -3 125 2 "create:smart_chute[powered=false]" | Out-Null
+    Ctl setblock -3 126 2 "minecraft:chest[facing=north]" | Out-Null
+    Ctl setblock -3 124 3 "create:andesite_funnel[facing=south,extracting=false]" | Out-Null
+    Stand -2.5 125 5.2
+    Ctl select minecraft:iron_ingot | Out-Null
+    Ctl look-at -2.5 125.69 2.97 | Out-Null
+    Start-Sleep -Milliseconds 700
+    Ctl mouse right click | Out-Null
+    Start-Sleep -Milliseconds 500
+    Ctl select 9 | Out-Null
+    Gear -3 123 2 -1
+
+    Item -2.5 124.4 3.7 "minecraft:iron_ingot" 4
+    Wait-Chest "smart chute lets iron up" -3 126 2 '"count":4,"item":"minecraft:iron_ingot"' 12
+    Item -2.5 124.4 3.7 "minecraft:cobblestone" 4
+    View -2.5 124 6.5 -2.5 124.5 3
+    Start-Sleep -Milliseconds 2500
+    Shot "40_smart_with_fan"
+    Chest "above the smart chute (expect no cobblestone)" -3 126 2
+
+    foreach ($id in "iron_ingot", "gold_ingot", "copper_ingot", "diamond") { Item 2.5 124.4 3.7 "minecraft:$id" 1 }
+    View 2.5 124 7.5 2.5 125.5 2.5
+    foreach ($n in 1..4) { Start-Sleep -Milliseconds 500; Shot "41_fork_$n" }
+    Wait-Chest "fork: east chest got something" 3 126 2 '"count":1' 8
+    Wait-Chest "fork: west chest got something" 1 126 2 '"count":1' 8
+    Start-Sleep -Seconds 2
+    Chest "fork: east at the end" 3 126 2
+    Chest "fork: west at the end" 1 126 2
+
+    Ctl look-at block 8 122 2 south | Out-Null
+    View 8.5 122 6.5 8.5 122.6 3
+    Start-Sleep -Milliseconds 600
+    Item 8.5 123.4 3.7 "minecraft:iron_ingot" 6
+    Shot "42_pushed_down"
+    Wait-Chest "pushed down into the chest" 8 121 2 '"count":6' 12
+
+    Ctl container 12 126 2 minecraft:iron_ingot 5 | Out-Null
+    View 12.5 124 6.5 12.5 124.6 3
+    Start-Sleep -Milliseconds 2500
+    Shot "43_pulled_down"
+    Chest "chest over the pulling fan (expect empty)" 12 126 2
+
+    View 16.5 121 6.5 16.5 123.4 3
+    Note ("on the ground before (expect 3 iron): " + (Ctl entities 5 item).Trim())
+    Ctl setblock 16 124 2 "create:encased_fan[facing=down]" | Out-Null
+    Gear 16 124 2 1
+    foreach ($n in 1..3) { Start-Sleep -Milliseconds 500; Shot "44_ground_$n" }
+    Start-Sleep -Milliseconds 1500
+    Shot "44_ground_4"
+    Note ("on the ground after (expect none): " + (Ctl entities 5 item).Trim())
+
+    Ctl setblock 20 122 2 "create:chute[shape=window]" | Out-Null
+    View 20.5 121 6.5 20.5 122.5 3
+    $loose = (Ctl entities 7 item).Trim()
+    Note ("{0} the dropped ingots went onto the Depot: {1}" -f $(if ($loose -match '"entities":\[\]') { "PASS" } else { "FAIL" }), $loose)
+    Shot "45_depot_before"
+    Ctl setblock 20 123 2 "create:encased_fan[facing=down]" | Out-Null
+    Gear 20 123 2 1
+    Start-Sleep -Milliseconds 2500
+    Shot "46_depot_after"
+    }
+    elseif ($Part -eq "hands") {
+    # 15. A Brass Tunnel shares items between two chutes beside it and one at the belt's end.
+    foreach ($at in @(6, 1), @(6, 3), @(2, 2)) {
+        Ctl setblock $at[0] 120 $at[1] "minecraft:chest[facing=north]" | Out-Null
+    }
+    Belt @(3, 121, 2) @(9, 121, 2) "z" @(6.0, 120, 5.0)
+    foreach ($at in @(6, 1), @(6, 3), @(2, 2)) { Ctl setblock $at[0] 121 $at[1] "create:chute" | Out-Null }
+    Ctl give create:brass_tunnel 1 | Out-Null
+    Stand 7.5 122 5.5
+    Ctl select create:brass_tunnel | Out-Null
+    Click 6 121 2 up
+    State "tunnel opens to both chutes" 6 122 2 "brass_tunnel.*shape=cross"
+    Ctl setblock 3 121 1 "create:creative_motor[facing=south]" | Out-Null
+    # 16. A chute drops onto a belt.
+    Belt @(13, 121, 2) @(18, 121, 2) "z" @(15.0, 120, 5.0)
+    Ctl setblock 13 121 1 "create:creative_motor[facing=south]" | Out-Null
+    Ctl setblock 12 120 2 "minecraft:chest[facing=north]" | Out-Null
+    Ctl setblock 12 121 2 "create:chute" | Out-Null
+    Ctl setblock 16 122 2 "create:chute[shape=window]" | Out-Null
+    Item 8.5 122.2 2.5 "minecraft:iron_ingot" 30
+    Item 16.5 123.3 2.5 "minecraft:iron_ingot" 11
+    View 15.5 122 6.5 15.5 121.8 2.5
+    foreach ($n in 1..3) { Shot "50_onto_belt_$n"; Start-Sleep -Milliseconds 300 }
+    Wait-Chest "off the belt again" 12 120 2 '"count":11' 12
+    View 7.5 123 6.5 6.3 121.5 2.5
+    Shot "51_tunnel"
+    foreach ($at in @(6, 1), @(6, 3), @(2, 2)) { Wait-Chest "tunnel's chute at $at" $at[0] 120 $at[1] '"count":10' 12 }
+
+    # 17. Survival: placing uses the item up, mining drops the chute and what it holds.
+    Clear-Deck
+    Ctl command "clear @s" | Out-Null
+    Ctl give create:chute 5 | Out-Null
+    Ctl give minecraft:diamond_pickaxe 1 | Out-Null
+    Ctl setblock 5 120 2 minecraft:stone | Out-Null
+    Stand 6.5 120 5
+    Ctl command "gamemode survival" | Out-Null
+    Ctl select create:chute | Out-Null
+    function Have($what, $match) {
+        $now = (Ctl inventory).Trim()
+        Note ("{0} {1}: {2}" -f $(if ($now -match $match) { "PASS" } else { "FAIL" }), $what, $now)
+    }
+    Click 5 120 2 up
+    State "placed in survival" 5 121 2 "facing=down"
+    Have "4 chutes left" '"count":4,"item":"create:chute"'
+    Click 5 121 2 east
+    State "second one bends" 6 122 2 "facing=east"
+    Have "3 chutes left" '"count":3,"item":"create:chute"'
+    Item 5.5 122.3 2.5 "minecraft:iron_ingot" 7
+    Start-Sleep -Milliseconds 1200
+    Ctl select minecraft:diamond_pickaxe | Out-Null
+    Note ("mined: " + (Ctl break 5 121 2).Trim())
+    Shot "52_mined"
+    Note ("lying there (expect a chute and 7 iron, unless picked up): " + (Ctl entities 8 item).Trim())
+    Have "inventory after mining" '"item":"create:chute"'
+
+    # A click on a Depot takes one from the hand.
+    Ctl setblock 7 120 2 "create:depot" | Out-Null
+    Ctl command "clear @s" | Out-Null
+    Ctl give minecraft:gold_ingot 5 | Out-Null
+    Stand 7.5 120 4.5
+    Ctl select minecraft:gold_ingot | Out-Null
+    Click 7 120 2 up
+    Have "4 gold left" '"minecraft:gold_ingot":4'
+    Ctl give minecraft:diamond_pickaxe 1 | Out-Null
+    Ctl give create:chute 4 | Out-Null
+
+    # 18. Under water.
+    Ctl command "gamemode creative" | Out-Null
+    Clear-Deck
+    Ctl setblock 5 118 2 minecraft:stone | Out-Null
+    foreach ($at in @(4, 2), @(6, 2), @(5, 1), @(5, 3)) { Ctl setblock $at[0] 118 $at[1] minecraft:stone | Out-Null }
+    Ctl setblock 5 119 2 minecraft:water | Out-Null
+    Ctl tp 5.5 120 3.35 | Out-Null
+    Start-Sleep -Milliseconds 300
+    Ctl select create:chute | Out-Null
+    Click 5 118 2 up
+    State "placed in water" 5 119 2 "chute.*waterlogged=true"
+    Ctl look-at 5.5 119.5 2.5 | Out-Null
+    Start-Sleep -Milliseconds 400
+    Shot "53_waterlogged"
+    Ctl command "gamemode survival" | Out-Null
+    Ctl select minecraft:diamond_pickaxe | Out-Null
+    Note ("mined under water: " + (Ctl break 5 119 2).Trim())
+    State "water stays" 5 119 2 "minecraft:water"
     }
     else {
     # 8. A smart chute sorts, counts and obeys redstone.
