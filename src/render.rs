@@ -1994,6 +1994,40 @@ pub fn draw_saw_items(
             let _ = draw.draw_model_instances(model, &[make_instance(pos, one, light)]);
         }
     }
+    // `FilteringRenderer`: the filter item, and the corners of the slot aimed at.
+    for (&pos, saw) in &storage.saws {
+        let near = (0..3)
+            .map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2))
+            .sum::<f64>()
+            <= 100.0;
+        let Some(id) = saw.filter.as_ref().filter(|_| near) else {
+            continue;
+        };
+        let state = level.and_then(|l| crate::belt_hooks::block_string(host, l, pos));
+        let Some(slot) = state.as_deref().and_then(crate::saw::filter_slot) else {
+            continue;
+        };
+        let (flat, model) = models.item_model(host, id);
+        match model {
+            Some(model) => {
+                let light = sample_light(host, level, [pos[0], pos[1] + 1, pos[2]]);
+                let pose = filter_pose(slot_pose(slot), flat).transform();
+                let _ = draw.draw_model_instances(model, &[make_instance(pos, pose, light)]);
+            }
+            None => push_filter_box(&mut quads, pos, slot_pose(slot), id),
+        }
+    }
+    if let Some(mod_api::CrosshairTarget::Block { pos, hit, state, .. }) = host.crosshair_target() {
+        let pos = [pos.x, pos.y, pos.z];
+        let state = host.block_state_string(state).unwrap_or_default();
+        if !host.is_key_down("key.keyboard.left.shift")
+            && crate::saw::hits_filter_slot(&state, pos, hit.point)
+            && let Some(slot) = crate::saw::filter_slot(&state)
+        {
+            let filled = storage.saws.get(&pos).is_some_and(|s| s.filter.is_some());
+            push_slot_corners(&mut quads, pos, slot_pose(slot), filled);
+        }
+    }
     if !quads.is_empty() {
         let _ = draw.quads(&quads);
     }

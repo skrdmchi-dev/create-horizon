@@ -7,13 +7,13 @@
 param(
     [Parameter(Mandatory)][string]$Build,
     [string]$Tag = "after",
-    [ValidateSet("", "cut", "tree")][string]$Part = "",
+    [ValidateSet("", "cut", "tree", "feed", "crank")][string]$Part = "",
     [string]$Version = "nightly-2026-12-20-c666da0"
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "saw-verify\$Tag"
-$parts = "cut", "tree"
+$parts = "cut", "tree", "feed", "crank"
 if (-not $Part) {
     $children = foreach ($p in $parts) {
         Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $Build -Tag $Tag -Part $p"
@@ -151,6 +151,83 @@ try {
         Stand 0.5 123 -2.5
         Do-Ctl look-at block 2 122 -1; Start-Sleep -Milliseconds 700; Shot "08_output"
         Do-Ctl look-at block 1 121 0; Start-Sleep -Milliseconds 700; Shot "09_input"
+    }
+
+    if ($Part -eq "feed") {
+        # The filter: slabs only, set by hand on the slot, from planks dropped on the saw.
+        Do-Ctl setblock 0 120 2 "create:creative_motor[facing=east]"
+        Do-Ctl setblock 1 120 2 "create:mechanical_saw[facing=up,axis_along_first=true,flipped=false]"
+        Do-Ctl give minecraft:oak_slab 1
+        Do-Ctl select minecraft:oak_slab
+        Stand 1.5 121 4.4; Do-Ctl look-at 1.6875 120.75 2.5; Start-Sleep -Milliseconds 500; Shot "01_slot"
+        Do-Ctl mouse right click; Do-Ctl wait 6; Shot "02_filter_set"
+        $drop = 'summon minecraft:item {0} 121.2 2.5 {{Item:{{id:\"{1}\",count:{2}}},Motion:[0.0,0.0,0.0]}}'
+        Do-Ctl command ($drop -f 1.5, "minecraft:oak_planks", 2)
+
+        # Belt -> saw -> belt, along X. The motors turn both belts the way the saw moves items.
+        Do-Ctl setblock 6 120 6 "create:shaft[axis=z]"; Do-Ctl setblock 9 120 6 "create:shaft[axis=z]"
+        Do-Ctl setblock 11 120 6 "create:shaft[axis=z]"; Do-Ctl setblock 14 120 6 "create:shaft[axis=z]"
+        Do-Ctl give create:belt_connector 16
+        foreach ($x in 6, 9, 11, 14) {
+            Stand ($x + 0.5) 121 9.0
+            Do-Ctl select create:belt_connector
+            Do-Ctl look-at block $x 120 6; Start-Sleep -Milliseconds 300
+            Do-Ctl mouse right click; Start-Sleep -Milliseconds 400
+        }
+        Do-Ctl select 9
+        Do-Ctl setblock 10 120 6 "create:mechanical_saw[facing=up,axis_along_first=false]"
+        Do-Ctl setblock 10 120 5 "create:creative_motor[facing=south]"
+        foreach ($x in 6, 14) { Do-Ctl setblock $x 120 7 "create:creative_motor[facing=north]" }
+        # Chest, funnel, saw, funnel, chest: andesite funnels stand on the saw.
+        Do-Ctl setblock 4 120 10 "create:creative_motor[facing=south]"
+        Do-Ctl setblock 4 120 11 "create:mechanical_saw[facing=up,axis_along_first=false]"
+        Do-Ctl setblock 3 121 11 "minecraft:chest"
+        Do-Ctl setblock 5 121 11 "minecraft:chest"
+        Do-Ctl command 'item replace block 3 121 11 container.0 with minecraft:oak_log 3'
+        Do-Ctl setblock 4 121 11 "create:andesite_belt_funnel[facing=east,shape=pushing]"
+        # A chute above a saw.
+        Do-Ctl setblock 9 120 10 "create:creative_motor[facing=south]"
+        Do-Ctl setblock 9 120 11 "create:mechanical_saw[facing=up,axis_along_first=false]"
+        Do-Ctl setblock 9 121 11 "create:chute"
+        Do-Ctl setblock 9 122 11 "minecraft:chest"
+        Do-Ctl command 'item replace block 9 122 11 container.0 with minecraft:oak_log 2'
+        # A pulling funnel on a saw puts the result in the chest behind it.
+        Do-Ctl setblock 14 120 10 "create:creative_motor[facing=south]"
+        Do-Ctl setblock 14 120 11 "create:mechanical_saw[facing=up,axis_along_first=false]"
+        Do-Ctl setblock 15 121 11 "minecraft:chest"
+        Do-Ctl setblock 14 121 11 "create:andesite_belt_funnel[facing=west,shape=pulling]"
+        Do-Ctl command 'summon minecraft:item 14.5 120.8 11.5 {Item:{id:\"minecraft:oak_log\",count:1},Motion:[0.0,0.0,0.0]}'
+        Do-Ctl command 'summon minecraft:item 7.5 121.3 6.5 {Item:{id:\"minecraft:oak_log\",count:1},Motion:[0.0,0.0,0.0]}'
+        Stand 7.5 124 14.5; Do-Ctl look-at 8.0 120.5 8.5; Start-Sleep -Milliseconds 300
+        foreach ($n in 1..9) { Shot "03_lines_$n"; Do-Ctl wait 20 }
+        Note ("belts: " + (Ctl block 8 120 6).Trim() + (Ctl block 12 120 6).Trim())
+        Note ("funnel: " + (Ctl block 4 121 11).Trim())
+        Do-Ctl command "execute if items block 15 121 11 container.* minecraft:stripped_oak_log run setblock 15 123 11 minecraft:gold_block"
+        Do-Ctl wait 3; Note ("gold if the pulling funnel filled its chest: " + (Ctl block 15 123 11).Trim())
+        Stand 10.5 122 9.0; Do-Ctl look-at 12.5 120.5 6.5; Start-Sleep -Milliseconds 300; Shot "03_z_belts"
+        Stand 1.5 121 4.4; Do-Ctl look-at 1.5 120.6 2.0; Start-Sleep -Milliseconds 400; Shot "04_slabs"
+    }
+
+    if ($Part -eq "crank") {
+        # One click on an upright crank, then on one lying on its side.
+        Do-Ctl setblock 1 120 2 "create:shaft[axis=y]"
+        Do-Ctl setblock 1 121 2 "create:hand_crank[facing=up]"
+        Do-Ctl setblock 5 120 2 "create:shaft[axis=x]"
+        Do-Ctl setblock 6 120 2 "create:hand_crank[facing=east]"
+        Do-Ctl wait 10
+        foreach ($c in @("up", 1, 121), @("side", 6, 120)) {
+            Stand ($c[1] + 0.5) 121 4.4
+            Do-Ctl look-at block $c[1] $c[2] 2; Start-Sleep -Milliseconds 500; Shot "01_$($c[0])_rest"
+            Do-Ctl mouse right click; Shot "02_$($c[0])_a"; Shot "02_$($c[0])_b"; Shot "02_$($c[0])_c"
+            Do-Ctl wait 25; Shot "03_$($c[0])_stopped"
+        }
+        # Turning costs food, and a spinning blade costs health: both need survival.
+        Do-Ctl command "gamemode survival"
+        Do-Ctl wait 5; Shot "04_survival_before"
+        Do-Ctl mouse right down; Do-Ctl wait 420; Shot "05_cranked"; Do-Ctl mouse right up
+        Do-Ctl setblock 9 120 2 "create:creative_motor[facing=east]"
+        Do-Ctl setblock 10 120 2 "create:mechanical_saw[facing=up,axis_along_first=true]"
+        Do-Ctl wait 5; Do-Ctl tp 10.5 120.8 2.5; Do-Ctl wait 25; Shot "06_on_the_blade"
     }
 }
 catch { Note "FAILED: $_" }

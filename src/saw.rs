@@ -9,6 +9,8 @@ use crate::engine::placement::Direction as Dir;
 use crate::engine::saw_processing::{
     Action, CuttingCycle, item_motion, source_recipe_order, stonecutting_source_id,
 };
+use crate::funnel_hooks::{self, FunnelWrites};
+use crate::funnels::Slot;
 use crate::recipes::HeldItem;
 use crate::saw_recipes::SAW_RECIPES;
 use crate::{CreateState, make_stack, parse_state_str, resolve_item_with_state, state};
@@ -22,6 +24,8 @@ pub struct SawState {
     pub input: Option<HeldItem>,
     pub outputs: Vec<HeldItem>,
     pub cycle: CuttingCycle,
+    /// The recipe filter: only recipes with this result are cut.
+    pub filter: Option<String>,
 }
 
 struct Recipe {
@@ -30,12 +34,13 @@ struct Recipe {
     duration: u32,
 }
 
-/// Every recipe for `item`, in the order Create finds them.
-fn recipes(item: &str) -> Vec<Recipe> {
+/// Every recipe for `item` whose result passes the filter, in the order Create finds them.
+fn recipes(item: &str, filter: Option<&str>) -> Vec<Recipe> {
     let first = SAW_RECIPES.partition_point(|r| r.0 < item);
     let mut found: Vec<_> = SAW_RECIPES[first..]
         .iter()
         .take_while(|r| r.0 == item)
+        .filter(|r| filter.is_none_or(|f| f == r.2))
         .filter_map(|r| Some((stonecutting_source_id(r.1)?, r)))
         .collect();
     found.sort_by_key(|(id, _)| source_recipe_order(id));
@@ -69,14 +74,14 @@ impl SawState {
 
     fn start(&mut self) {
         let Some(input) = &self.input else { return };
-        let durations: Vec<u32> = recipes(&input.item_id).iter().map(|r| r.duration).collect();
+        let durations: Vec<u32> = recipes(&input.item_id, self.filter.as_deref()).iter().map(|r| r.duration).collect();
         self.cycle.start(input.count, &durations);
     }
 
     /// `applyRecipe`: an item without a recipe stays as it is and leaves again.
     fn apply(&mut self) {
         if let Some(input) = self.input.clone() {
-            let found = recipes(&input.item_id);
+            let found = recipes(&input.item_id, self.filter.as_deref());
             if let Some(i) = self.cycle.select_current(found.len()) {
                 self.input = None;
                 self.outputs = vec![HeldItem {
@@ -93,6 +98,27 @@ impl SawState {
         self.cycle.finish_export();
         self.input.take().into_iter().chain(self.outputs.drain(..)).collect()
     }
+}
+
+/// `SawFilterSlot`, on upward saws only.
+pub fn filter_slot(state: &str) -> Option<Slot> {
+    if !state.starts_with(ID) || !state.contains("facing=up") {
+        return None;
+    }
+    let along = state.contains("axis_along_first=true");
+    let flipped = state.contains("flipped=true");
+    let side = (8.0 + if flipped { -3.0 } else { 3.0 }) / 16.0;
+    let height = 12.5 / 16.0;
+    Some(Slot {
+        centre: if along { [side, height, 0.5] } else { [0.5, height, side] },
+        y_rot: if along { 90.0 } else { 0.0 } + if flipped { 0.0 } else { 180.0 },
+        x_rot: 90.0,
+    })
+}
+
+pub fn hits_filter_slot(state: &str, pos: Pos, hit: [f64; 3]) -> bool {
+    let local = std::array::from_fn(|i| hit[i] - f64::from(pos[i]));
+    filter_slot(state).is_some_and(|slot| crate::tunnels::hits(slot, local))
 }
 
 /// Changes to make once the state lock is released.
@@ -130,6 +156,7 @@ pub(crate) fn tick(
     world_items: &[(EntityRef, ItemStack, [f64; 3])],
     taken: &mut HashSet<usize>,
     writes: &mut SawWrites,
+    funnel_writes: &mut FunnelWrites,
 ) {
     let saws: Vec<(Pos, Dir, Axis, f32)> = st
         .kinetics
@@ -207,7 +234,7 @@ pub(crate) fn tick(
                     st.pending_item_particles.push((spot, id, 10, false));
                 }
             }
-            Action::Export => export(host, level, st, pos, motion, writes),
+            Action::Export => export(host, level, st, pos, motion, writes, funnel_writes),
         }
     }
 }
@@ -219,11 +246,39 @@ fn export(
     pos: Pos,
     motion: Pos,
     writes: &mut SawWrites,
+    funnel_writes: &mut FunnelWrites,
 ) {
     let Some(side) = Dir::from_vector(motion) else { return };
     let next = std::array::from_fn(|i| pos[i] + motion[i]);
     let Some(saw) = st.storage.saws.get(&pos).cloned() else { return };
     let mut held: Vec<HeldItem> = saw.input.into_iter().chain(saw.outputs).collect();
+    // `tryExportingToBeltFunnel`: a pulling funnel on top takes the result, or holds it back.
+    for i in 0..held.len() {
+        let above = [pos[0], pos[1] + 1, pos[2]];
+        let left = funnel_hooks::export_to_belt_funnel(
+            host,
+            level,
+            st,
+            above,
+            side.opposite(),
+            &held[i],
+            funnel_writes,
+        );
+        let Some(left) = left else { continue };
+        if left != held[i].count {
+            held[i].count = left;
+            held.retain(|h| h.count > 0);
+            if let Some(saw) = st.storage.saws.get_mut(&pos) {
+                if held.is_empty() {
+                    saw.take_all();
+                } else {
+                    saw.input = None;
+                    saw.outputs = held;
+                }
+            }
+        }
+        return;
+    }
     if held.is_empty() {
         return;
     }
@@ -385,10 +440,37 @@ mod tests {
             ("minecraft:stripped_oak_log", "minecraft:oak_planks", 6),
             ("create:andesite_alloy", "create:shaft", 6),
         ] {
-            let found = recipes(input);
+            let found = recipes(input, None);
             assert!(found.iter().any(|r| r.output == output && r.count == count), "{input}");
         }
         assert!(SAW_RECIPES.is_sorted_by_key(|r| r.0));
+    }
+
+    #[test]
+    fn the_filter_picks_the_result() {
+        let mut saw = SawState {
+            filter: Some("minecraft:oak_slab".into()),
+            ..SawState::default()
+        };
+        for _ in 0..2 {
+            saw.insert("minecraft:oak_planks");
+            saw.apply();
+            let out = saw.take_all();
+            assert_eq!((out[0].item_id.as_str(), out[0].count), ("minecraft:oak_slab", 2));
+        }
+        // Nothing makes slabs out of logs, so the log passes through.
+        saw.insert("minecraft:oak_log");
+        assert_eq!(saw.cycle.duration, 10.0);
+    }
+
+    #[test]
+    fn the_filter_slot_sits_beside_the_blade() {
+        let state = |along, flipped| {
+            format!("create:mechanical_saw[axis_along_first={along},facing=up,flipped={flipped}]")
+        };
+        assert_eq!(filter_slot(&state(true, false)).unwrap().centre, [0.6875, 0.78125, 0.5]);
+        assert_eq!(filter_slot(&state(false, true)).unwrap().centre, [0.5, 0.78125, 0.3125]);
+        assert!(filter_slot("create:mechanical_saw[facing=north,flipped=false]").is_none());
     }
 
     #[test]

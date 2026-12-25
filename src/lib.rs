@@ -180,6 +180,19 @@ fn aimed_chute_slot(host: &dyn ClientHost) -> Option<[i32; 3]> {
     chute.hits_slot(Dir::from_vector(hit.face)?, local).then_some(pos)
 }
 
+/// The Mechanical Saw whose filter slot is under the crosshair.
+fn aimed_saw_slot(host: &dyn ClientHost) -> Option<[i32; 3]> {
+    let CrosshairTarget::Block {
+        pos, hit, state, ..
+    } = host.crosshair_target()?
+    else {
+        return None;
+    };
+    let pos = [pos.x, pos.y, pos.z];
+    let aimed = saw::hits_filter_slot(&host.block_state_string(state)?, pos, hit.point);
+    (aimed && !host.is_key_down("key.keyboard.left.shift")).then_some(pos)
+}
+
 /// The tunnel slot under the crosshair.
 fn aimed_tunnel_slot(host: &dyn ClientHost) -> Option<([i32; 3], tunnel_hooks::TunnelClick)> {
     let CrosshairTarget::Block {
@@ -1848,6 +1861,15 @@ impl Hooks for CreateMod {
             }
         }
 
+        // A Mechanical Saw's filter tips. Its goggle stats still follow.
+        if let Some(pos) = aimed_saw_slot(host) {
+            if let Ok(st) = state().lock() {
+                let set = st.storage.saws.get(&pos).is_some_and(|s| s.filter.is_some());
+                let tip = if set { "Click with item to replace" } else { "Click with item to set" };
+                value_settings::draw_hover_tip(event.draw, &["Recipe Filter", tip]);
+            }
+        }
+
         // A Smart Chute's filter tips, or what goggles show of a chute.
         if chutes::ChuteState::from_state(&s).is_some() {
             let slot = !host.is_key_down("key.keyboard.left.shift")
@@ -2221,6 +2243,10 @@ impl Hooks for CreateMod {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
+                if !sneaking && saw::hits_filter_slot(&state_str, event.click.pos, click_point) {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
                 if let Some(click) = chute_hooks::classify(
                     &state_str,
                     event.click.pos,
@@ -2378,7 +2404,9 @@ impl Hooks for CreateMod {
                     }
                 }
             }
-            if parsed.id == "create:hand_crank" || parsed.id == "create:depot" {
+            if (parsed.id == "create:hand_crank" && !(sneaking && held_id.is_some()))
+                || parsed.id == "create:depot"
+            {
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
@@ -2434,6 +2462,14 @@ impl Hooks for CreateMod {
                     event.click.stack,
                     click,
                 );
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if !sneaking && saw::hits_filter_slot(&state_str, pos, click_point) {
+                let player = event.click.player;
+                if let Ok(mut st) = state().lock() {
+                    st.pending_filters.push((pos, funnel_hooks::FilterChange::Item { player }));
+                }
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
@@ -2715,7 +2751,7 @@ impl Hooks for CreateMod {
         }
 
         // 3. Hand Crank: spin! (Shift = reverse)
-        if block_id == "create:hand_crank" {
+        if block_id == "create:hand_crank" && !(sneaking && held_id.is_some()) {
             if let Ok(mut st) = state().lock() {
                 if !st.kinetics.nodes.contains_key(&pos) {
                     st.kinetics.set_block(
@@ -2730,6 +2766,12 @@ impl Hooks for CreateMod {
                 }
                 st.kinetics.crank(pos, sneaking);
                 st.kinetics.recompute();
+            }
+            // `getRotationSpeed() * crankHungerMultiplier`
+            if held_id.as_deref() != Some("create:extendo_grip") {
+                if let Some(player) = server.player(event.click.player) {
+                    let _ = player.add_exhaustion(server, 32.0 * 0.01);
+                }
             }
             *event.cancellation_result = InteractionResult::Success;
             return Flow::Cancel;
@@ -3813,6 +3855,14 @@ impl Hooks for CreateMod {
                 let crank = overworld
                     .block_state(host, pos)
                     .and_then(|s| host.block_state_string(s));
+                // `AllSoundEvents.CRANKING`: a wooden thud and a button click.
+                let turning = engine::audio::crank_sound(st.tick_counter as i32, rec.crank_ticks as i32);
+                if let Some((volume, pitch)) = turning {
+                    let at = pos.map(|v| f64::from(v) + 0.5);
+                    let click = "minecraft:block.wooden_button.click_off";
+                    sounds.push(("minecraft:block.wood.place", at, 0.075 * volume, 0.5 * pitch));
+                    sounds.push((click, at, 0.025 * volume, 0.5 * pitch));
+                }
                 if loose && crank.is_some_and(|s| s.starts_with("create:hand_crank")) {
                     breaks.push(pos);
                 }
@@ -3824,6 +3874,7 @@ impl Hooks for CreateMod {
                 &world_items,
                 &mut absorbed_indices,
                 &mut saw_writes,
+                &mut funnel_writes,
             );
             // Kept for after the lock: `finish_deferring`.
 

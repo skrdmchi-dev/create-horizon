@@ -885,6 +885,40 @@ fn try_insert(
     left
 }
 
+/// `DirectBeltInputBehaviour.tryExportingToBeltFunnel`: how many are left, or None without a
+/// pulling funnel at `pos` that faces `side`.
+pub(crate) fn export_to_belt_funnel(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    st: &mut CreateState,
+    pos: Pos,
+    side: Dir,
+    item: &HeldItem,
+    writes: &mut FunnelWrites,
+) -> Option<u32> {
+    let funnel = st.funnels.get(pos)?.state;
+    if funnel.belt != Some(funnels::Shape::Pulling) || funnel.facing != side {
+        return None;
+    }
+    if funnel.powered {
+        return Some(item.count);
+    }
+    crate::ensure_item_cache(host, st);
+    let stack = make_stack(host, &item.item_id, item.count).and_then(|s| to_stack(host, &s))?;
+    let CreateState {
+        funnels,
+        storage,
+        belts,
+        item_names,
+        belt_random,
+        ..
+    } = st;
+    let left = try_insert(
+        host, level, storage, belts, item_names, belt_random, funnels, pos, &stack, writes,
+    );
+    Some(left.count)
+}
+
 /// `DepotBehaviour.handleBeltFunnelOutput` for the depot below a pulling funnel.
 #[allow(clippy::too_many_arguments)]
 fn empty_depot(
@@ -930,8 +964,13 @@ fn push_to_belt(
     let under = below(pos);
     let on_belt = belts.segment(under).is_some();
     let probe = |stack: &Stack<ItemStack>| Transported::new(stack.clone(), angle);
-    if !on_belt {
-        let depot = block_string(host, level, under).is_some_and(|s| s.starts_with("create:depot"));
+    let below = block_string(host, level, under).unwrap_or_default();
+    let on_saw = below.starts_with(crate::saw::ID) && below.contains("facing=up");
+    if on_saw && storage.saws.get(&under).is_some_and(|s| !s.is_empty()) {
+        return false;
+    }
+    if !on_belt && !on_saw {
+        let depot = below.starts_with("create:depot");
         if !depot || storage.depots.get(&under).is_some_and(|h| h.count > 0) {
             return false;
         }
@@ -965,7 +1004,12 @@ fn push_to_belt(
     }
     let stack = extract(
         &mut target,
-        |s| funnel.passes(s.payload.item()) && (on_belt || allowed.contains(&s.payload)),
+        |s| {
+            funnel.passes(s.payload.item())
+                && (on_belt || allowed.contains(&s.payload))
+                // A saw holds one item, and a funnel only gives what fits whole.
+                && (!on_saw || s.count.min(amount) == 1)
+        },
         exact,
         amount,
         false,
@@ -975,6 +1019,9 @@ fn push_to_belt(
     if on_belt {
         belts.insert_direct(under, &probe(&stack), facing, false);
     } else if let Some(id) = names.get(&stack.payload.item()) {
+        if on_saw {
+            return storage.saws.entry(under).or_default().insert(id);
+        }
         storage.depots.insert(
             under,
             HeldItem {
@@ -1290,6 +1337,12 @@ fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut Funne
                     if !filter.up_to && filter.item.is_some() {
                         filter.count = filter.count.min(filter.max);
                     }
+                    writes.filter_sounds.push(pos);
+                    continue;
+                }
+                let is_saw = st.kinetics.nodes.get(&pos).is_some_and(|n| n.block_id == crate::saw::ID);
+                if is_saw && (held.is_none() || id.is_some()) {
+                    st.storage.saws.entry(pos).or_default().filter = id;
                     writes.filter_sounds.push(pos);
                     continue;
                 }
