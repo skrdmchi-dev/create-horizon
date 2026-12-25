@@ -347,6 +347,7 @@ enum Place {
     Crafters(Vec<Pos>),
     /// The blocks of an Item Vault, 20 slots each.
     Vault(Vec<Pos>),
+    Packager,
 }
 
 /// What a funnel hangs on, as `InvManipulationBehaviour` reaches it.
@@ -359,6 +360,8 @@ pub struct Target<'a> {
     pos: Pos,
     place: Place,
     level: LevelRef,
+    /// `packagerMode`: a Basin takes the same item in more than one slot.
+    packages: bool,
     /// Container blocks whose contents moved.
     changed: Vec<Pos>,
 }
@@ -390,6 +393,7 @@ impl<'a> Target<'a> {
             crate::saw::ID if state.contains("facing=up") && facing != Dir::Down => Place::Saw,
             crate::crusher::ID => Place::Crusher,
             crate::spout_hooks::DRAIN if facing.axis() != Axis::Y => Place::Drain(facing.opposite()),
+            crate::packager::ID => Place::Packager,
             "create:belt" => {
                 belts.as_ref()?;
                 Place::Belt
@@ -405,8 +409,17 @@ impl<'a> Target<'a> {
             pos,
             place,
             level,
+            packages: false,
             changed: Vec::new(),
         })
+    }
+
+    pub fn for_packages(self) -> Self {
+        Self { packages: true, ..self }
+    }
+
+    pub fn is_packager(&self) -> bool {
+        matches!(self.place, Place::Packager)
     }
 
     /// Whether this is one of the game's own containers.
@@ -478,7 +491,7 @@ impl Slots<ItemStack> for Target<'_> {
     fn slots(&mut self) -> usize {
         match &self.place {
             Place::Container(items) => items.size(self.host),
-            Place::Depot | Place::Belt | Place::Chute | Place::Saw | Place::Crusher | Place::Drain(_) => 1,
+            Place::Depot | Place::Belt | Place::Chute | Place::Saw | Place::Crusher | Place::Drain(_) | Place::Packager => 1,
             Place::Basin => crate::basin_hooks::SLOTS,
             Place::Deployer => self.storage.deployers.get(&self.pos).map_or(0, |d| d.slots()),
             Place::Millstone => 10,
@@ -500,6 +513,7 @@ impl Slots<ItemStack> for Target<'_> {
             }
             Place::Belt => self.belts.as_ref()?.stack_at(self.pos),
             Place::Chute => self.storage.chutes.get(self.pos)?.item.clone(),
+            Place::Packager => self.storage.packagers.get(&self.pos)?.held.clone(),
             Place::Basin => {
                 let item = self.storage.basins.get(&self.pos)?.core.item(slot)?;
                 let stack = to_stack(self.host, &HeldItem::from_kind(item.key.clone(), 1).stack(self.host)?)?;
@@ -558,6 +572,7 @@ impl Slots<ItemStack> for Target<'_> {
                 all.get(block).map_or(0, |&p| self.storage.vaults.extract(p, slot, amount, simulate))
             }
             Place::Basin => self.storage.basin(self.pos).take(slot, amount, simulate),
+            Place::Packager => self.storage.packagers.get_mut(&self.pos).map_or(0, |p| p.extract(amount, simulate)),
             _ => {
                 let n = self.held(slot).map_or(0, |h| h.count).min(amount);
                 if !simulate && n > 0 {
@@ -634,7 +649,26 @@ impl Slots<ItemStack> for Target<'_> {
             Place::Basin => {
                 let key = self.to_held(stack, 1).kind();
                 let item = crate::engine::basin::Item { key, count: stack.count, maximum: stack.maximum };
-                stack.count - self.storage.basin(self.pos).put(slot, item, simulate).count
+                stack.count - self.storage.basin(self.pos).put(slot, item, self.packages, simulate).count
+            }
+            // `PackagerItemHandler.insertItem`
+            Place::Packager => {
+                let package = self.names.get(&stack.payload.item()).is_some_and(|id| crate::packages::is_package(id));
+                let empty = self.storage.packagers.get(&self.pos).is_some_and(|p| p.held.is_none());
+                if !package || !empty || stack.count == 0 {
+                    return 0;
+                }
+                let mut unwrap = |simulate| {
+                    crate::packager_hooks::unwrap(
+                        self.host, self.level, self.storage, self.belts.as_deref_mut(), self.names, self.angle,
+                        self.pos, stack, simulate,
+                    )
+                };
+                let fits = unwrap(true);
+                if fits && !simulate {
+                    unwrap(false);
+                }
+                u32::from(fits)
             }
             Place::Saw => {
                 let held = self.to_held(stack, 1);
@@ -866,6 +900,14 @@ fn touched_funnel(funnels: &Funnels, at: [f64; 3]) -> Option<Pos> {
         }
     }
     None
+}
+
+impl Funnels {
+    /// The way a funnel faces that takes loose packages, and how much higher than its middle they go in.
+    pub fn takes_package(&self, pos: Pos) -> Option<(Dir, f64)> {
+        let facing = self.get(pos).filter(|f| f.state.accepts_items())?.state.facing;
+        Some((facing, if facing == Dir::Up { 0.25 } else { -0.5 }))
+    }
 }
 
 /// `FunnelPoint.insert`: how many a Mechanical Arm keeps.
@@ -1136,7 +1178,7 @@ fn drop_item(
         .entities_in(host, low, high)
         .unwrap_or_default()
         .into_iter()
-        .find(|e| host.item_entity(*e).is_some());
+        .find(|e| host.item_entity(*e).is_some() || crate::package_entity::is(*e));
     if let Some(blocker) = blocker {
         funnel.last_observed = Some(blocker);
         return false;
@@ -1440,6 +1482,11 @@ fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut Funne
             }
             FilterChange::BearingSetting(index) => {
                 if st.storage.windmills.get_mut(&pos).is_some_and(|m| m.set_setting(index)) {
+                    writes.amount_sounds.push(pos);
+                }
+                let engine = st.storage.steam.engines.get_mut(&pos).filter(|e| e.ccw != (index == 1));
+                if let Some(engine) = engine {
+                    engine.ccw = index == 1;
                     writes.amount_sounds.push(pos);
                 }
             }

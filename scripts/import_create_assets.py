@@ -565,6 +565,64 @@ def import_windmill(source: str, create_assets: str) -> int:
     return count
 
 
+def import_steam(source: str, create_assets: str) -> int:
+    """`--steam <Create source>`: the moving parts of a Steam Engine, its powered shaft, the boiler
+    gauges, and the sheets of steam `SteamJetParticle` draws, as a model for each frame."""
+    main = os.path.join(source, "src", "main", "resources", "assets", "create")
+    made = os.path.join(source, "src", "generated", "resources", "assets", "create")
+    copies = [(main, f"models/block/steam_engine/{n}.json", None)
+              for n in ("piston", "linkage", "shaft_connector", "gauge", "gauge_dial")]
+    copies += [(main, "models/block/powered_shaft.json", None), (made, "blockstates/powered_shaft.json", None),
+               (main, "textures/block/boiler_gauge.png", None)]
+    frames = range(23)
+    copies += [(main, f"textures/particle/steam_jet_{n}.png", f"textures/block/steam_jet/{n}.png") for n in frames]
+    for root, name, to in copies:
+        target = os.path.join(create_assets, *(to or name).split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copy(os.path.join(root, *name.split("/")), target)
+    face = {"uv": [0, 0, 16, 16], "texture": "#jet"}
+    models = os.path.join(create_assets, "models", "block", "steam_jet")
+    os.makedirs(models, exist_ok=True)
+    for n in frames:
+        texture = f"create:block/steam_jet/{n}"
+        # Two crossed sheets, seen from both sides. quadSize is 0.375.
+        model = {
+            "ambientocclusion": False,
+            "textures": {"jet": texture, "particle": texture},
+            "elements": [
+                {"from": [2, 0, 8], "to": [14, 12, 8], "shade": False, "faces": {"north": face, "south": face}},
+                {"from": [8, 0, 2], "to": [8, 12, 14], "shade": False, "faces": {"east": face, "west": face}},
+            ],
+        }
+        with open(os.path.join(models, f"{n}.json"), "w") as f:
+            json.dump(model, f)
+    return len(copies) + len(frames)
+
+
+def import_packages(source: str, create_assets: str) -> int:
+    """`--packages <Create source>`: package models and textures, and the Packager's moving parts."""
+    main = os.path.join(source, "src", "main", "resources", "assets", "create")
+    made = os.path.join(source, "src", "generated", "resources", "assets", "create")
+    copies = [(main, f"textures/item/package/{os.path.basename(p)}")
+              for p in glob.glob(os.path.join(main, "textures", "item", "package", "*.png"))]
+    copies += [(main, f"models/item/package/{os.path.basename(p)}")
+               for p in glob.glob(os.path.join(main, "models", "item", "package", "*.json"))]
+    copies.append((main, "models/item/package_transforms.json"))
+    copies += [(main, f"models/block/packager/{n}.json") for n in ("tray", "hatch_open", "hatch_closed")]
+    copies += [(main, f"textures/block/{os.path.basename(p)}")
+               for p in glob.glob(os.path.join(main, "textures", "block", "packager_*.png"))]
+    items = [os.path.basename(p)[:-5] for p in glob.glob(os.path.join(made, "models", "item", "*_package*.json"))]
+    copies += [(made, f"models/item/{n}.json") for n in items]
+    for root, name in copies:
+        target = os.path.join(create_assets, *name.split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copy(os.path.join(root, *name.split("/")), target)
+    for name in items:
+        with open(os.path.join(create_assets, "items", f"{name}.json"), "w") as f:
+            json.dump({"model": {"type": "minecraft:model", "model": f"create:item/{name}"}}, f)
+    return len(copies) + len(items)
+
+
 def import_tunnels(jar_path: str, create_assets: str) -> int:
     """Copies the tunnel and belt casing files, and makes the models Create builds in code:
     cased belts, connected tunnel tops and distribution mode icons."""
@@ -833,6 +891,15 @@ def main():
     if "--windmill" in sys.argv[1:]:
         n = import_windmill(sys.argv[sys.argv.index("--windmill") + 1], os.path.join(repo_root, "assets", "create"))
         print(f"Wrote {n} Windmill Bearing files")
+        return
+    if "--steam" in sys.argv[1:]:
+        n = import_steam(sys.argv[sys.argv.index("--steam") + 1], os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote {n} Steam Engine files")
+        return
+    if "--packages" in sys.argv[1:]:
+        n = import_packages(sys.argv[sys.argv.index("--packages") + 1], os.path.join(repo_root, "assets", "create"))
+        generate_item_models(os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote {n} package files")
         return
     jar_path = find_create_jar(repo_root)
     if "--funnels" in sys.argv[1:]:

@@ -135,6 +135,7 @@ pub fn compute_helper(
     // Case 1: Shaft aimed at Shaft/Cogwheel -> extend coaxially along target_axis
     if held_id == "create:shaft"
         && (target_id == "create:shaft"
+            || target_id == "create:powered_shaft"
             || target_id == "create:cogwheel"
             || target_id == "create:large_cogwheel")
     {

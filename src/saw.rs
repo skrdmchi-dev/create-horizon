@@ -214,7 +214,17 @@ pub(crate) fn tick(
             }
             Action::Apply => {
                 let cut = saw.input.as_ref().map(|i| i.item_id.clone());
-                saw.apply();
+                let package = saw.input.take_if(|i| crate::packages::is_package(&i.item_id));
+                match package.map(|i| i.stack(&*host)) {
+                    // A package is cut open.
+                    Some(package) => {
+                        let items = package.map(|p| crate::packages::contents(&*host, &p)).unwrap_or_default();
+                        let items = items.iter().filter_map(crate::belt_hooks::to_item);
+                        saw.outputs = items.map(|s| HeldItem::of(&*host, &s)).collect();
+                        saw.cycle.finish_application();
+                    }
+                    None => saw.apply(),
+                }
                 if let Some(id) = cut {
                     // `SAW_ACTIVATE_WOOD` / `SAW_ACTIVATE_STONE`, played at volume 3.
                     writes.sounds.push(if wooden(&id) {
@@ -311,6 +321,10 @@ pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: SawWrite
         }
     }
     for (entity, amount) in writes.hurts {
+        if crate::package_entity::is(entity) {
+            crate::package_entity::destroy(host, entity);
+            continue;
+        }
         let _ = entity.hurt(host, "create:mechanical_saw", amount, None, None);
     }
     for (sound, at, volume, pitch) in writes.sounds {

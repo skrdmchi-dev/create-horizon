@@ -1,6 +1,7 @@
 {
   "values": [
     "create:shaft",
+    "create:powered_shaft",
     "create:cogwheel",
     "create:large_cogwheel",
     "create:andesite_encased_shaft",

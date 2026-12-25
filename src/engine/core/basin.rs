@@ -346,6 +346,21 @@ impl<I: Clone + PartialEq, F: Clone + PartialEq> Basin<I, F> {
         }
         insert_slot(&mut self.input, slot, stack, simulate)
     }
+    /// `BasinInventory.packagerMode`: without looking at the other slots.
+    pub fn insert_from_package(&mut self, slot: usize, stack: Item<I>, simulate: bool) -> Item<I> {
+        let Some(place) = self.input.get_mut(slot) else { return stack };
+        let current = place.as_ref().filter(|s| s.count > 0);
+        if stack.count == 0 || current.is_some_and(|s| s.key != stack.key) {
+            return stack;
+        }
+        let inside = current.map_or(0, |s| s.count);
+        let accepted = stack.count.min(stack.maximum.saturating_sub(inside));
+        let left = Item { count: stack.count - accepted, ..stack.clone() };
+        if !simulate && accepted > 0 {
+            *place = Some(Item { count: inside + accepted, ..stack });
+        }
+        left
+    }
     pub fn match_recipe(
         &mut self,
         recipe: &Recipe<I, F>,

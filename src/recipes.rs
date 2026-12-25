@@ -208,6 +208,8 @@ pub struct MachineStorage {
     pub sequencers: HashMap<BlockKey3, crate::sequenced_gearshift::Sequencer>,
     /// Boxes of Super Glue, `SuperGlueEntity` in Create.
     pub glue: Vec<crate::engine::contraption::glue::Volume>,
+    pub steam: crate::steam_hooks::Steam,
+    pub packagers: HashMap<BlockKey3, crate::packager_hooks::Packager>,
     /// The controllers between Crushing Wheels.
     pub crushers: HashMap<BlockKey3, crate::crusher::Crusher>,
 }

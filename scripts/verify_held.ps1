@@ -5,13 +5,13 @@
 param(
     [Parameter(Mandatory)][string]$Build,
     [string]$Tag = "after",
-    [ValidateSet("", "hands", "moving", "restart", "machines", "looks")][string]$Part = "",
+    [ValidateSet("", "hands", "moving", "restart", "machines", "looks", "more", "old")][string]$Part = "",
     [string]$Version = "nightly-2026-12-20-c666da0"
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "held-verify\$Tag"
-$parts = "hands", "moving", "restart", "machines", "looks"
+$parts = "hands", "moving", "restart", "machines", "looks", "more", "old"
 if (-not $Part) {
     $children = foreach ($p in $parts) {
         Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $Build -Tag $Tag -Part $p"
@@ -28,6 +28,7 @@ $out = Join-Path $out $Part
 $versions = "$env:APPDATA\horizon-launcher\versions"
 $ctl = "$versions\$Version\horizon-ctl.exe"
 $game = "$versions\$Build\horizon-client.exe"
+if ($Part -eq "old") { $game = "$versions\native-c666da0-5d040f3b1051\horizon-client.exe" }
 $world = "HeldVerify$Part"
 # The game keeps its options and saves in the folder it starts in.
 $run = Join-Path $out "run"
@@ -185,6 +186,35 @@ try {
         Do-Ctl command "kill @e[type=item]"
         Do-Ctl setblock 12 120 0 minecraft:air; Do-Ctl wait 5
         Check "named wheat out of a broken Millstone" "entity @e[type=minecraft:item,nbt={Item:$wheat}]"
+    }
+    if ($Part -eq "more") {
+        # The other places that show items: a chute's window, a tunnel's and a Saw's filter, and the top of a Saw.
+        $glint = 'minecraft:diamond_sword[enchantments={sharpness:5}]'; $boots = 'minecraft:leather_boots[dyed_color=255]'
+        function Put($item, $x, $y, $z) { Do-Ctl command ("item replace entity @s hotbar.0 with $item" -replace '"', '\"'); Do-Ctl select 1; Do-Ctl wait 2; Click $x $y $z }
+        Do-Ctl setblock 0 120 0 minecraft:stone
+        foreach ($y in 121..124) { Do-Ctl setblock 0 $y 0 "create:chute[shape=window]" }
+        Do-Ctl setblock 3 120 0 "create:shaft[axis=z]"; Do-Ctl setblock 7 120 0 "create:shaft[axis=z]"
+        Do-Ctl command "item replace entity @s hotbar.0 with create:belt_connector 1"; Do-Ctl select 1; Stand 5.5 121 3.5; Click 3.5 120.5 0.6; Click 7.5 120.5 0.6; Do-Ctl wait 10
+        Do-Ctl command "item replace entity @s hotbar.0 with create:brass_tunnel 1"; Do-Ctl wait 2; Do-Ctl look-at 5.5 120.8 0.6; Start-Sleep -Milliseconds 250; Do-Ctl mouse right click; Do-Ctl wait 5
+        Stand 8.3 121 0.5; Put $glint 5.97 121.81 0.5; Put $boots 5.97 121.81 0.5
+        Do-Ctl setblock 10 120 0 "create:mechanical_saw[facing=up,axis_along_first=true]"; Do-Ctl command "summon minecraft:item 10.5 121.2 0.5 {Item:$nbt}"
+        Do-Ctl command "summon minecraft:item 0.5 125.4 0.5 {Item:$nbt}"
+        Do-Ctl command "clear @s"; Do-Ctl select 5; Do-Ctl command "gamerule minecraft:send_command_feedback false"; Do-Ctl wait 160
+        Stand 0.5 121 2.6; Do-Ctl look-at 0.5 121.6 0.5; Do-Ctl wait 10; Shot "01_chute"
+        Stand 7.6 121 1.6; Do-Ctl look-at 5.9 121.7 0.5; Do-Ctl wait 10; Shot "02_tunnel"
+        Stand 10.5 122 2.2; Do-Ctl look-at 10.5 120.9 0.5; Do-Ctl wait 10; Shot "03_saw"
+    }
+    if ($Part -eq "old") {
+        # A world made with the build before items were drawn by the game, opened with this one.
+        Do-Ctl setblock 0 120 0 create:depot; Do-Ctl setblock 2 120 0 create:basin; Do-Ctl setblock 4 121 0 "create:mechanical_crafter[facing=south,pointing=down]"
+        Give; Stand 0.5 121 2.5; Click 0.5 120.8 0.5
+        Do-Ctl command "summon minecraft:item 2.5 121.3 0.5 {Item:$nbt}"
+        Give; Stand 4.5 121 3.5; Click 4.5 121.5 1.0; Do-Ctl command "clear @s"; Do-Ctl select 5; Do-Ctl wait 20
+        Stand 2.5 122 3.4; Do-Ctl look-at 2.5 120.9 0.5; Do-Ctl wait 10; Shot "01_old_build"
+        $script:game = "$versions\$Build\horizon-client.exe"
+        Restart
+        Do-Ctl select 5; Stand 2.5 122 3.4; Do-Ctl look-at 2.5 120.9 0.5; Do-Ctl wait 20; Shot "02_new_build"
+        Do-Ctl setblock 1 120 0 create:depot; Give; Click 1.5 120.8 0.5; Do-Ctl command "clear @s"; Do-Ctl select 5; Do-Ctl look-at 2.5 120.9 0.5; Do-Ctl wait 20; Shot "03_old_and_new"
     }
     if ($Part -eq "looks") {
         # Glint, dye, potion colours and trims, in every machine that shows items.

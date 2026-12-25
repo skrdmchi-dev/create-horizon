@@ -62,6 +62,7 @@ pub struct CreateModels {
     pub crafter_casings: Vec<Vec<Option<ModelRef>>>,
     /// The cog, base, lower and upper body, claw, claw with goggles, upper and lower grip.
     pub arm_parts: [Option<ModelRef>; 8],
+    pub packager_parts: [Option<ModelRef>; 3],
     /// In `SelectionMode::ALL` order.
     pub arm_modes: [Option<ModelRef>; 3],
     rotation_modes: [Option<ModelRef>; 2],
@@ -72,6 +73,8 @@ pub struct CreateModels {
     /// The frame and the white sail, for the next one to place.
     sails: [Option<ModelRef>; 2],
     diode_indicator: Option<ModelRef>,
+    steam_parts: [Option<ModelRef>; 6],
+    steam_jets: Vec<Option<ModelRef>>,
     pub crafter_lid: Option<ModelRef>,
     pub crafter_arrow: Option<ModelRef>,
     pub crafter_belt_frame: Option<ModelRef>,
@@ -167,7 +170,19 @@ const WINDMILL_MODELS: [&str; 10] = [
     "create:block/bearing/top",
     "create:block/super_glue_face",
 ];
+/// The piston, linkage and connector of a Steam Engine, a boiler's gauge and needle, the shaft.
+const STEAM_PARTS: [&str; 6] = [
+    "create:block/steam_engine/piston",
+    "create:block/steam_engine/linkage",
+    "create:block/steam_engine/shaft_connector",
+    "create:block/steam_engine/gauge",
+    "create:block/steam_engine/gauge_dial",
+    "create:block/powered_shaft",
+];
 const DIODE_INDICATOR: &str = "create:block/diodes/indicator";
+/// The tray, and the hatch when it is shut and open.
+const PACKAGER_PARTS: [&str; 3] =
+    ["create:block/packager/tray", "create:block/packager/hatch_closed", "create:block/packager/hatch_open"];
 const ARM_MODES: [&str; 3] = [
     "create:block/arm_mode/round_robin",
     "create:block/arm_mode/forced_round_robin",
@@ -177,7 +192,8 @@ const ARM_MODES: [&str; 3] = [
 /// Every belt model to register: the still originals, then the generated scroll steps.
 pub fn belt_model_ids() -> Vec<String> {
     let mut ids = vec!["create:block/belt_pulley".to_owned()];
-    ids.extend(ARM_PARTS.iter().chain(&ARM_MODES).chain(&WINDMILL_MODELS).chain(&[DIODE_INDICATOR]).map(|id| (*id).to_owned()));
+    ids.extend(ARM_PARTS.iter().chain(&ARM_MODES).chain(&PACKAGER_PARTS).chain(&WINDMILL_MODELS).chain(&STEAM_PARTS).chain(&[DIODE_INDICATOR]).map(|id| (*id).to_owned()));
+    ids.extend((0..crate::steam_hooks::JET_FRAMES).map(|n| format!("create:block/steam_jet/{n}")));
     for part in BELT_PARTS {
         ids.push(format!("create:block/belt/{part}"));
         ids.extend((0..BELT_SCROLL_FRAMES).map(|f| format!("create:block/belt_scroll/{part}/{f}")));
@@ -427,6 +443,7 @@ impl CreateModels {
             })
             .collect();
         self.arm_parts = ARM_PARTS.map(get);
+        self.packager_parts = PACKAGER_PARTS.map(get);
         self.arm_modes = ARM_MODES.map(get);
         self.rotation_modes = [get(WINDMILL_MODELS[0]), get(WINDMILL_MODELS[1])];
         self.wooden_top = get(WINDMILL_MODELS[2]);
@@ -434,6 +451,9 @@ impl CreateModels {
         self.bearing_top = get(WINDMILL_MODELS[8]);
         self.glue_face = get(WINDMILL_MODELS[9]);
         self.diode_indicator = get(DIODE_INDICATOR);
+        self.steam_parts = STEAM_PARTS.map(get);
+        self.steam_jets =
+            (0..crate::steam_hooks::JET_FRAMES).map(|n| get(&format!("create:block/steam_jet/{n}"))).collect();
         self.sails = [get(WINDMILL_MODELS[3]), get(WINDMILL_MODELS[4])];
         self.crafter_lid = get("create:block/mechanical_crafter/lid");
         self.crafter_arrow = get("create:block/mechanical_crafter/arrow");
@@ -479,6 +499,11 @@ impl CreateModels {
         self.fluid_honey = get("create:block/fluid_surface/honey");
         self.fluid_tea = get("create:block/fluid_surface/tea");
         self.fluid_milk = get("create:block/fluid_surface/milk");
+        let mut find = |id: &str| {
+            let look = item_models::ITEMS.iter().find(|i| i.0 == id)?;
+            get(look.1)
+        };
+        crate::package_entity::set_models(&mut find);
         self.item_looks = item_models::ITEMS
             .iter()
             .filter_map(|&(item, model, tint, displays, flags)| {
@@ -669,6 +694,7 @@ pub fn draw_kinetics(
     let mut large_cogs_shaftless = Vec::new();
     let mut shafts = Vec::new();
     let mut half_shafts = Vec::new();
+    let mut powered_shafts = Vec::new();
     let mut water_wheels = Vec::new();
     let mut large_water_wheels = Vec::new();
     let mut large_water_wheels_ext = Vec::new();
@@ -941,6 +967,10 @@ pub fn draw_kinetics(
                     fl_front,
                 ));
             }
+            crate::steam_hooks::POWERED => {
+                let turn = crate::steam_hooks::shaft_angle(time_ticks, rec.rpm, pos, axis);
+                powered_shafts.push(make_instance(pos, world_spin_y(axis_dir, turn, [0.0; 3]), light));
+            }
             crate::windmills::ID | crate::windmills::MECHANICAL => {
                 let back = rec.facing.opposite();
                 half_shafts.push(make_instance(
@@ -1097,6 +1127,7 @@ pub fn draw_kinetics(
     submit(draw, models.large_cogwheel, &large_cogs);
     submit(draw, models.large_cogwheel_shaftless, &large_cogs_shaftless);
     submit(draw, models.shaft, &shafts);
+    submit(draw, models.steam_parts[5], &powered_shafts);
     submit(draw, models.shaft_half, &half_shafts);
     submit(draw, models.water_wheel, &water_wheels);
     submit(draw, models.large_water_wheel, &large_water_wheels);
@@ -1713,7 +1744,11 @@ pub fn draw_saw_items(
                 );
                 continue;
             };
-            let one = one.scale(0.5).rotate(Axis::X, 90.0);
+            let one = if crate::packages::is_package(&item.item_id) {
+                one.translate([0.0, 4.0 / 16.0, 0.0]).scale(1.5)
+            } else {
+                one.scale(0.5).rotate(Axis::X, 90.0)
+            };
             if models.real(host, &item.item_id, item.data.as_deref(), pos, one, Display::Fixed, light) {
                 continue;
             }
@@ -2133,6 +2168,60 @@ fn submit_parts(draw: &mut dyn WorldDrawContext, model: Option<ModelRef>, instan
     }
 }
 
+/// `PackagerRenderer` and `PackagerVisual`.
+pub fn draw_packagers(
+    host: &dyn ClientHost,
+    models: &mut CreateModels,
+    names: &HashMap<mod_api::ItemKey, String>,
+    storage: &MachineStorage,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    let level = host.client_session().client_level();
+    let mut parts: [Vec<ModelInstance>; 3] = Default::default();
+    for (&pos, packager) in &storage.packagers {
+        let away: f64 = (0..3).map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).sum();
+        if away > 96.0 * 96.0 {
+            continue;
+        }
+        let light = sample_light(host, level, pos);
+        // Everything faces the inventory.
+        let facing = packager.facing.opposite();
+        let toward = |by: f32| facing.vector().map(|v| v as f32 * by);
+        let middle = Pose::IDENTITY.translate([0.5; 3]);
+        let pitch = match facing {
+            Dir::Up => -90.0,
+            Dir::Down => 90.0,
+            _ => 0.0,
+        };
+        let hatch = middle
+            .translate(toward(0.49999))
+            .rotate(Axis::Y, crate::funnels::horizontal_angle(facing))
+            .rotate(Axis::X, pitch)
+            .translate([-0.5; 3]);
+        parts[1 + usize::from(packager.open())].push(make_instance(pos, hatch.transform(), light));
+        // `Direction.toYRot`
+        let turn = match facing {
+            Dir::South => 0.0,
+            Dir::West => 90.0,
+            Dir::North => 180.0,
+            _ => 270.0,
+        };
+        let tray = middle.translate(toward(packager.tray(partial))).rotate(Axis::Y, turn);
+        parts[0].push(make_instance(pos, tray.translate([-0.5; 3]).transform(), light));
+        if let Some(look) =
+            packager.shown().and_then(|s| names.get(&s.payload.item())).and_then(|id| models.item_look(id))
+        {
+            let at = tray.translate([0.0, 2.0 / 16.0, 0.0]).scale(1.49);
+            let _ = draw.draw_model_instances(look.model, &[look.at(pos, at, Display::Fixed, light)]);
+        }
+    }
+    for (model, instances) in models.packager_parts.into_iter().zip(&parts) {
+        submit_parts(draw, model, instances);
+    }
+}
+
 /// `MechanicalCrafterRenderer`, and `EdgeInteractionRenderer` while a wrench aims at an edge.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_crafters(
@@ -2431,6 +2520,110 @@ pub fn draw_arms(
 pub fn packed_light(host: &dyn ClientHost, level: Option<LevelRef>, pos: [i32; 3]) -> u32 {
     let light = sample_light(host, level, pos);
     16 * u32::from(light.sky) | 16 * u32::from(light.block) << 8
+}
+
+/// `SteamEngineRenderer`, `FluidTankRenderer.renderAsBoiler`, `SteamJetParticle` and the slot of an
+/// engine's direction.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_steam(
+    host: &dyn ClientHost,
+    models: &CreateModels,
+    world: &KineticWorld,
+    storage: &MachineStorage,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    use crate::steam_hooks as steam;
+    let level = host.client_session().client_level();
+    let time = view.game_time as f64 + f64::from(view.partial_tick);
+    let near = |pos: [i32; 3]| {
+        (0..3).map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).sum::<f64>() < 128.0 * 128.0
+    };
+    let mut parts: [Vec<ModelInstance>; 5] = Default::default();
+    for (&pos, engine) in storage.steam.engines.iter().filter(|(p, _)| near(**p)) {
+        let at = steam::shaft_pos(pos, engine.out);
+        let Some(shaft) = world.nodes.get(&at).filter(|r| r.block_id == steam::POWERED) else { continue };
+        let Some(angle) = steam::crank_angle(time, shaft.rpm, at, shaft.axis, engine.out) else { continue };
+        let (piston, tilt) = crate::engine::boiler::crank(angle.to_radians());
+        let roll = if engine.out.axis() == Axis::Y { shaft.axis == Axis::Z } else { shaft.axis == Axis::Y };
+        let base = Pose::IDENTITY
+            .translate([0.5; 3])
+            .rotate(Axis::Y, crate::funnels::horizontal_angle(engine.out))
+            .rotate(Axis::X, steam::vertical_angle(engine.out) + 90.0)
+            .rotate(Axis::Y, if roll { -90.0 } else { 0.0 })
+            .translate([-0.5; 3]);
+        let light = sample_light(host, level, pos);
+        let head = base.translate([0.0, piston + 1.25, 0.0]);
+        let rod = head
+            .translate([0.0, 1.25, 0.5])
+            .rotate(Axis::X, tilt.to_degrees())
+            .translate([0.0, -0.25, -0.5]);
+        let crank = base
+            .translate([0.5, 2.5, 0.5])
+            .rotate(Axis::X, -(angle + 90.0))
+            .translate([-0.5; 3]);
+        for (list, pose) in parts.iter_mut().zip([head, rod, crank]) {
+            list.push(make_instance(pos, pose.transform(), light));
+        }
+    }
+    for (&pos, dial) in storage.steam.dials.iter().filter(|(p, _)| near(**p)) {
+        let Some((_, tank)) = storage.tanks.tank(pos) else { continue };
+        let half = tank.width as f32 / 2.0;
+        let light = sample_light(host, level, pos);
+        // `-d.toYRot() - 90` for the south, west, north and east.
+        for (turn, _) in [-90.0, -180.0, -270.0, -360.0].into_iter().zip(dial.hidden).filter(|(_, h)| !h) {
+            let gauge = Pose::IDENTITY
+                .translate([half, 0.5, half])
+                .rotate(Axis::Y, turn)
+                .translate([half - 0.875, -0.5, -0.5]);
+            let needle = gauge
+                .translate([0.0, 0.375, 0.5])
+                .rotate(Axis::X, -145.0 * dial.at(partial) + 90.0)
+                .translate([0.0, -0.375, -0.5]);
+            parts[3].push(make_instance(pos, gauge.transform(), light));
+            parts[4].push(make_instance(pos, needle.transform(), light));
+        }
+    }
+    for (model, instances) in models.steam_parts.into_iter().zip(&parts) {
+        submit_parts(draw, model, instances);
+    }
+    for jet in &storage.steam.jets {
+        let cell = jet.at.map(|v| v.floor() as i32);
+        if !near(cell) {
+            continue;
+        }
+        let pose = Pose::IDENTITY
+            .translate(std::array::from_fn(|i| (jet.at[i] - f64::from(cell[i])) as f32))
+            .rotate(Axis::Y, jet.yaw)
+            .rotate(Axis::X, jet.pitch)
+            .rotate(Axis::Y, jet.roll * 2.0)
+            .translate([-0.5, 0.0, -0.5]);
+        let sheet = make_instance(cell, pose.transform(), sample_light(host, level, cell));
+        submit_parts(draw, models.steam_jets.get(jet.frame()).copied().flatten(), &[sheet]);
+    }
+
+    if host.current_screen().is_some() || host.is_key_down("key.keyboard.left.shift") {
+        return;
+    }
+    if let Some((pos, out, facing, side)) = steam::aimed_slot(host)
+        && steam::slot_active(&storage.steam, world, pos)
+        && let (Some(engine), Some((middle, [y, x, roll]))) =
+            (storage.steam.engines.get(&pos), steam::slot(out, facing, side))
+    {
+        let slot = Pose::IDENTITY
+            .translate(middle)
+            .rotate(Axis::Y, y)
+            .rotate(Axis::X, x)
+            .rotate(Axis::Y, roll)
+            .scale(0.5);
+        let icon = slot.translate([-0.25, -0.25, -5.0 / 64.0]).scale(0.5);
+        let icon = make_instance(pos, icon.transform(), LightCoords::FULL_BRIGHT);
+        submit_parts(draw, models.rotation_modes[usize::from(engine.ccw)], &[icon]);
+        let mut quads = Vec::new();
+        push_slot_corners(&mut quads, pos, slot.translate([0.0, 0.0, -0.01]), true);
+        let _ = draw.quads(&quads);
+    }
 }
 
 /// `BearingRenderer`'s top, the direction slot, and where a sail in hand would go. The
@@ -2780,7 +2973,11 @@ pub fn draw_depot_items(
                 let z = random.next_float() * 0.0625 * i as f32;
                 one = one.translate([x, 0.0, z]);
             }
-            one = one.scale(0.5);
+            one = if crate::packages::is_package(&held.item_id) {
+                one.translate([0.0, 0.25, 0.0]).scale(1.5)
+            } else {
+                one.scale(0.5)
+            };
             if flat && !upright {
                 let down = if angle.is_some() { -3.0 / 16.0 } else { 0.0 };
                 one = one.translate([0.0, down, 0.0]).rotate(Axis::X, 90.0);
@@ -2882,7 +3079,7 @@ pub fn draw_belt_items(
             let look = models.item_look(id);
             let upright = look.is_some_and(|l| l.is(item_models::UPRIGHT));
             // `TransportedItemStack`: upright items ride in the middle and face the player.
-            let turn = if upright { 180 } else { item.angle };
+            let turn = crate::depots::turn(id, item.angle);
             if !upright {
                 pose = pose.rotate(if along_x { Axis::Z } else { Axis::X }, tilt);
             }
@@ -2924,7 +3121,11 @@ pub fn draw_belt_items(
                     let z = random.next_float() * 0.0625 * i as f32;
                     one = one.translate([x, 0.0, z]);
                 }
-                let one = one.scale(0.5);
+                let one = if crate::packages::is_package(id) {
+                    one.translate([0.0, 0.25, 0.0]).scale(1.5)
+                } else {
+                    one.scale(0.5)
+                };
                 if !models.real(host, id, Some(&item.stack.payload), controller, one, Display::Fixed, light) {
                     batches
                         .entry(look.model)
@@ -3051,11 +3252,12 @@ pub fn draw_chutes(
         let item = chute.item.as_ref().filter(|_| chute.shows_item(at));
         if let Some(id) = item.and_then(|i| names.get(&i.payload.item())) {
             let light = sample_light(host, level, pos);
-            let pose = Pose::IDENTITY
-                .translate([0.5, at, 0.5])
-                .scale(0.5)
-                .rotate(Axis::X, at * 180.0)
-                .rotate(Axis::Y, at * 180.0);
+            let pose = Pose::IDENTITY.translate([0.5, at, 0.5]);
+            let pose = if crate::packages::is_package(id) {
+                pose.scale(1.5)
+            } else {
+                pose.scale(0.5).rotate(Axis::X, at * 180.0).rotate(Axis::Y, at * 180.0)
+            };
             let stack = item.map(|i| &i.payload);
             match models.item_look(id) {
                 Some(_) if models.real(host, id, stack, pos, pose, Display::Fixed, light) => {}

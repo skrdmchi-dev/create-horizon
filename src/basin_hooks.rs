@@ -153,14 +153,18 @@ impl BasinState {
             if left.count == 0 {
                 break;
             }
-            left = self.put(slot, left, simulate);
+            left = self.put(slot, left, false, simulate);
         }
         left.count
     }
 
-    pub fn put(&mut self, slot: usize, stack: Item<ItemKind>, simulate: bool) -> Item<ItemKind> {
+    pub fn put(&mut self, slot: usize, stack: Item<ItemKind>, packages: bool, simulate: bool) -> Item<ItemKind> {
         let before = stack.count;
-        let left = self.core.insert_input(slot, stack, simulate);
+        let left = if packages {
+            self.core.insert_from_package(slot, stack, simulate)
+        } else {
+            self.core.insert_input(slot, stack, simulate)
+        };
         self.changed |= !simulate && left.count != before;
         left
     }
