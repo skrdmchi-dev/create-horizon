@@ -10,15 +10,13 @@
             {
               "type": "minecraft:item",
               "name": "create:gearbox",
-              "conditions": [
-                {
-                  "type": "minecraft:block_state_property",
-                  "block": "create:gearbox",
-                  "properties": {
-                    "axis": "y"
-                  }
+              "condition": {
+                "type": "minecraft:match_block",
+                "blocks": "create:gearbox",
+                "state": {
+                  "axis": "y"
                 }
-              ]
+              }
             },
             {
               "type": "minecraft:item",

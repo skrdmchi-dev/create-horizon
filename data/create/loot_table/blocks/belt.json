@@ -12,18 +12,16 @@
     },
     {
       "rolls": 1,
-      "conditions": [
-        {
-          "type": "minecraft:inverted",
-          "term": {
-            "type": "minecraft:block_state_property",
-            "block": "create:belt",
-            "properties": {
-              "part": "middle"
-            }
+      "condition": {
+        "type": "minecraft:inverted",
+        "term": {
+          "type": "minecraft:match_block",
+          "blocks": "create:belt",
+          "state": {
+            "part": "middle"
           }
         }
-      ],
+      },
       "entries": [
         {
           "type": "minecraft:item",

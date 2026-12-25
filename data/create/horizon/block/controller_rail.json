@@ -31,27 +31,71 @@
     "waterlogged": "false"
   },
   "shapes": {
-    "default": [
-      [
-        0,
-        0,
-        0,
-        1,
-        0.125,
-        1
+    "property": "shape",
+    "values": {
+      "ascending_east": [
+        [
+          0,
+          0,
+          0,
+          1,
+          0.5,
+          1
+        ]
+      ],
+      "ascending_north": [
+        [
+          0,
+          0,
+          0,
+          1,
+          0.5,
+          1
+        ]
+      ],
+      "ascending_south": [
+        [
+          0,
+          0,
+          0,
+          1,
+          0.5,
+          1
+        ]
+      ],
+      "ascending_west": [
+        [
+          0,
+          0,
+          0,
+          1,
+          0.5,
+          1
+        ]
+      ],
+      "east_west": [
+        [
+          0,
+          0,
+          0,
+          1,
+          0.125,
+          1
+        ]
+      ],
+      "north_south": [
+        [
+          0,
+          0,
+          0,
+          1,
+          0.125,
+          1
+        ]
       ]
-    ]
+    }
   },
   "collision_shapes": {
-    "default": [
-      [
-        0,
-        0,
-        0,
-        1,
-        0.125,
-        1
-      ]
-    ]
+    "default": []
   }
 }

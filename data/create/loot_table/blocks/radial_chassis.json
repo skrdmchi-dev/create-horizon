@@ -11,11 +11,9 @@
           "name": "create:radial_chassis"
         }
       ],
-      "conditions": [
-        {
-          "type": "minecraft:survives_explosion"
-        }
-      ]
+      "condition": {
+        "type": "minecraft:survives_explosion"
+      }
     }
   ]
 }
