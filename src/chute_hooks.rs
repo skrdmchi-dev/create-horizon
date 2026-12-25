@@ -25,7 +25,7 @@ use crate::funnels::{FunnelState, extract, insert_stacked};
 use crate::recipes::MachineStorage;
 use crate::tunnels::{add, above, below};
 use crate::world_kinetics::KineticWorld;
-use crate::{CreateState, dir_from_api, is_replaceable_state, make_stack, state};
+use crate::{CreateState, dir_from_api, is_replaceable_state, state};
 
 pub const CHUTE_BLOCKS: [&str; 2] = ["create:chute", "create:smart_chute"];
 pub type Chutes = chutes::Chutes<ItemStack>;
@@ -299,7 +299,7 @@ impl ChuteAccess<ItemStack> for Access<'_> {
             return self.belts.take_centred(pos, test);
         }
         let held = self.storage.depots.get(&pos).filter(|h| h.count > 0)?;
-        let item = make_stack(self.host, &held.item_id, held.count)?;
+        let item = held.stack(self.host)?;
         let stack = to_stack(self.host, &item).filter(|s| test(&s.payload))?;
         self.storage.depots.remove(&pos);
         Some(stack)

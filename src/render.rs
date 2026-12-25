@@ -58,6 +58,13 @@ pub struct CreateModels {
     pub mixer_head: Option<ModelRef>,
     pub drill_head: Option<ModelRef>,
     pub millstone_inner: Option<ModelRef>,
+    /// Per side in `CRAFTER_SIDES` order, then per tile.
+    pub crafter_casings: Vec<Vec<Option<ModelRef>>>,
+    pub crafter_lid: Option<ModelRef>,
+    pub crafter_arrow: Option<ModelRef>,
+    pub crafter_belt_frame: Option<ModelRef>,
+    /// `MECHANICAL_CRAFTER_BELT` at each of its four texture offsets.
+    pub crafter_belts: [Option<ModelRef>; 4],
     pub deployer_pole: Option<ModelRef>,
     /// Pointing, holding and punching.
     pub deployer_hands: [Option<ModelRef>; 3],
@@ -119,12 +126,19 @@ const BELT_PARTS: [&str; 9] = [
 ];
 
 /// Blocks likely to ride a belt, whose `block/<name>` model is a plain cube.
+/// The joined casing models of a Mechanical Crafter, and how many tiles each side has.
+const CRAFTER_SIDES: [(&str, usize); 6] =
+    [("north", 64), ("south", 64), ("up", 4), ("down", 4), ("east", 4), ("west", 4)];
+
 /// Every belt model to register: the still originals, then the generated scroll steps.
 pub fn belt_model_ids() -> Vec<String> {
     let mut ids = vec!["create:block/belt_pulley".to_owned()];
     for part in BELT_PARTS {
         ids.push(format!("create:block/belt/{part}"));
         ids.extend((0..BELT_SCROLL_FRAMES).map(|f| format!("create:block/belt_scroll/{part}/{f}")));
+    }
+    for (side, tiles) in CRAFTER_SIDES {
+        ids.extend((0..tiles).map(|t| format!("create:block/mechanical_crafter/connected/{side}_{t}")));
     }
     ids
 }
@@ -164,6 +178,13 @@ pub const STANDALONE_MODEL_IDS: &[&str] = &[
     "create:block/mechanical_mixer/head",
     "create:block/mechanical_drill/head",
     "create:block/millstone/inner",
+    "create:block/mechanical_crafter/lid",
+    "create:block/mechanical_crafter/arrow",
+    "create:block/mechanical_crafter/belt",
+    "create:block/mechanical_crafter/belt_animated_0",
+    "create:block/mechanical_crafter/belt_animated_1",
+    "create:block/mechanical_crafter/belt_animated_2",
+    "create:block/mechanical_crafter/belt_animated_3",
     "create:block/deployer/pole",
     "create:block/deployer/hand_pointing",
     "create:block/deployer/hand_holding",
@@ -330,6 +351,20 @@ impl CreateModels {
         self.mixer_pole = get("create:block/mechanical_mixer/pole");
         self.mixer_head = get("create:block/mechanical_mixer/head");
         self.drill_head = get("create:block/mechanical_drill/head");
+        self.crafter_casings = CRAFTER_SIDES
+            .iter()
+            .map(|(side, tiles)| {
+                (0..*tiles)
+                    .map(|t| get(&format!("create:block/mechanical_crafter/connected/{side}_{t}")))
+                    .collect()
+            })
+            .collect();
+        self.crafter_lid = get("create:block/mechanical_crafter/lid");
+        self.crafter_arrow = get("create:block/mechanical_crafter/arrow");
+        self.crafter_belt_frame = get("create:block/mechanical_crafter/belt");
+        self.crafter_belts = std::array::from_fn(|i| {
+            get(&format!("create:block/mechanical_crafter/belt_animated_{i}"))
+        });
         self.millstone_inner = get("create:block/millstone/inner");
         self.deployer_pole = get("create:block/deployer/pole");
         self.deployer_hands = ["pointing", "holding", "punching"]
@@ -735,6 +770,9 @@ pub fn draw_kinetics(
                     world_spin_y(Dir::Up, horizontal_yaw_deg(rec.facing), [0.0, drop, 0.0]),
                     head_light,
                 ));
+            }
+            crate::crafter_hooks::ID => {
+                cogs_shaftless.push(make_instance(pos, world_spin_y(axis_dir, deg, [0.0; 3]), light));
             }
             "create:mechanical_mixer" => {
                 let cog_deg =
@@ -1951,7 +1989,7 @@ pub fn draw_basins(
                 .rotate(Axis::X, 65.0);
             for _ in 0..=stack.count / 8 {
                 let by = [0; 3].map(|_| (random.next_float() - 0.5) * 2.0 / 16.0);
-                item(&stack.key, pose.translate(by));
+                item(&stack.key.id, pose.translate(by));
             }
         }
         if let Some(side) = basin.facing {
@@ -2128,6 +2166,173 @@ pub fn draw_belts(
         if !pulleys.is_empty() {
             let _ = draw.draw_model_instances(m, &pulleys);
         }
+    }
+}
+
+fn submit_parts(draw: &mut dyn WorldDrawContext, model: Option<ModelRef>, instances: &[ModelInstance]) {
+    if let Some(model) = model.filter(|_| !instances.is_empty()) {
+        let _ = draw.draw_model_instances(model, instances);
+    }
+}
+
+/// `MechanicalCrafterRenderer`, and `EdgeInteractionRenderer` while a wrench aims at an edge.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_crafters(
+    host: &dyn ClientHost,
+    models: &mut CreateModels,
+    names: &HashMap<mod_api::ItemKey, String>,
+    world: &KineticWorld,
+    storage: &MachineStorage,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    use crate::engine::crafter::{Phase, Pointing, belt_u_offset, countdown_speed, craft_pose};
+    let level = host.client_session().client_level();
+    let mut quads = Vec::new();
+    let mut parts: [Vec<ModelInstance>; 7] = Default::default();
+    let mut batches: HashMap<&str, Vec<ModelInstance>> = HashMap::new();
+    for (pos, crafter) in storage.crafters.iter() {
+        let away: f64 = (0..3).map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).sum();
+        if away > 96.0 * 96.0 {
+            continue;
+        }
+        let light = sample_light(host, level, pos);
+        let rpm = world.nodes.get(&pos).map_or(0.0, |n| n.rpm);
+        let (facing, pointing) = (crafter.layout.facing, crafter.layout.pointing);
+        let phase = crafter.cycle.phase;
+        let turn = crate::funnels::horizontal_angle(facing);
+        // `renderAndTransform`
+        let x_rot = match pointing {
+            Pointing::Up => 0.0,
+            Pointing::Right => 90.0,
+            Pointing::Down => 180.0,
+            Pointing::Left => 270.0,
+        };
+        let part = Pose::IDENTITY
+            .translate([0.5; 3])
+            .rotate(Axis::Y, turn + 90.0)
+            .rotate(Axis::X, x_rot)
+            .translate([-0.5; 3]);
+        let part = make_instance(pos, part.transform(), light);
+        if (crafter.covered || phase != Phase::Idle) && !matches!(phase, Phase::Crafting | Phase::Inserting) {
+            parts[0].push(part);
+        }
+        if storage.crafters.shows_belt(pos) {
+            let shift = belt_u_offset(phase, rpm, view.game_time.max(0) as u64).unwrap_or(0.0);
+            parts[2].push(part);
+            parts[3 + (shift * 4.0) as usize].push(part);
+        } else {
+            parts[1].push(part);
+        }
+
+        for (side, face, tile) in storage.crafters.connected_faces(pos) {
+            let i = CRAFTER_SIDES.iter().position(|s| s.0 == side).unwrap_or(0);
+            let Some(Some(model)) = models.crafter_casings.get(i).and_then(|t| t.get(tile)) else { continue };
+            let turned = Pose::IDENTITY
+                .translate([0.5; 3])
+                .rotate(Axis::Y, turn + 180.0)
+                .translate([-0.5; 3]);
+            let v = face.vector();
+            let light = sample_light(host, level, std::array::from_fn(|k| pos[k] + v[k]));
+            let _ = draw.draw_model_instances(*model, &[make_instance(pos, turned.transform(), light)]);
+        }
+
+        // `renderItems`
+        if away > 64.0 * 64.0 {
+            continue;
+        }
+        let remaining = crafter.cycle.countdown as f32 - countdown_speed(rpm) as f32 * partial;
+        let out = facing.vector();
+        let to = crafter.layout.target_direction().vector();
+        let along = match phase {
+            Phase::Exporting => ((1000.0 - remaining) / 1000.0).clamp(0.0, 1.0) * 0.75,
+            _ => 0.0,
+        };
+        let base = Pose::IDENTITY
+            .translate(std::array::from_fn(|i| 0.5 + out[i] as f32 * 0.58 + to[i] as f32 * along))
+            .scale(0.5)
+            .rotate(Axis::Y, turn);
+        let mut items = Vec::new();
+        let made = crafter.cycle.countdown < 1000;
+        if phase == Phase::Idle {
+            items.extend(crafter.slot.as_ref().map(|s| {
+                (s, base.translate([0.0, 0.0, -1.0 / 256.0]).rotate(Axis::Y, 180.0))
+            }));
+        } else {
+            let craft = craft_pose(remaining);
+            let (mut pose, mut spacing, mut shown) = (base, 0.5, &crafter.grid);
+            if phase == Phase::Crafting {
+                shown = &crafter.before;
+                let span = |pick: fn(&(i32, i32)) -> i32| {
+                    let at = shown.grid.keys().map(pick);
+                    // `GroupedItems.calcStats` always counts the crafter's own cell.
+                    let (low, high) = (at.clone().min().unwrap_or(0).min(0), at.max().unwrap_or(0).max(0));
+                    -(low + high) as f32 / 2.0
+                };
+                let middle = [span(|c| c.0), span(|c| c.1)].map(|v| v * craft.center * 0.5);
+                pose = pose.scale(craft.input_scale).translate([middle[0], middle[1], 0.0]);
+                spacing = craft.spacing;
+            }
+            let only_first = phase == Phase::Inserting || phase == Phase::Crafting && made;
+            let offset = match (phase, pointing) {
+                (Phase::Exporting, Pointing::Up) => -1,
+                (Phase::Exporting, Pointing::Left) => 2,
+                (Phase::Exporting, Pointing::Right) => -2,
+                (Phase::Exporting, Pointing::Down) => 1,
+                _ => 0,
+            };
+            let hidden = phase == Phase::Crafting && craft.input_scale <= 0.0;
+            for (&(x, y), item) in shown.grid.iter().filter(|_| !hidden) {
+                let Some(item) = item.as_ref().filter(|_| !only_first || (x, y) == (0, 0)) else { continue };
+                let at = pose
+                    .translate([x as f32 * spacing, y as f32 * spacing, 0.0])
+                    .rotate(Axis::Y, 180.0)
+                    .translate([0.0, 0.0, (x + y * 3 + offset * 9) as f32 / 1024.0]);
+                items.push((item, at));
+            }
+            if phase == Phase::Crafting
+                && craft.result_scale > 0.0
+                && let Some(Some(item)) = crafter.grid.grid.get(&(0, 0))
+            {
+                let at = base
+                    .rotate(Axis::Z, craft.result_angle)
+                    .scale(craft.result_scale)
+                    .rotate(Axis::Y, 180.0);
+                items.push((item, at));
+            }
+        }
+        for (item, pose) in items {
+            let Some(id) = names.get(&item.item()) else { continue };
+            let Some(look) = models.item_look(id) else {
+                push_mini_box(
+                    &mut quads,
+                    std::array::from_fn(|i| f64::from(pos[i]) + f64::from(pose.t[i])),
+                    [0.12; 3],
+                    item_color(id),
+                );
+                continue;
+            };
+            batches.entry(id).or_default().push(look.at(pos, pose, Display::Fixed, light));
+        }
+    }
+    submit_parts(draw, models.crafter_lid, &parts[0]);
+    submit_parts(draw, models.crafter_arrow, &parts[1]);
+    submit_parts(draw, models.crafter_belt_frame, &parts[2]);
+    for (belt, instances) in models.crafter_belts.into_iter().zip(&parts[3..]) {
+        submit_parts(draw, belt, instances);
+    }
+    for (id, instances) in batches {
+        submit_parts(draw, models.item_look(id).map(|l| l.model), &instances);
+    }
+    let held = host.local_held_stack(mod_api::Hand::Main).and_then(|s| names.get(&s.item()));
+    if let Some(edge) =
+        crate::crafter_hooks::aimed_edge(host, &storage.crafters, held.map(String::as_str))
+    {
+        push_slot_corners(&mut quads, edge.pos, slot_pose(edge.slot), true);
+    }
+    if !quads.is_empty() {
+        let _ = draw.quads(&quads);
     }
 }
 

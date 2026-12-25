@@ -3,11 +3,67 @@ use std::collections::HashMap;
 use crate::kinetics::Pos as BlockKey3;
 use crate::basin_hooks::BasinState;
 use crate::basin_recipes::PRESSING;
+use crate::make_stack;
+use mod_api::{Host, ItemStack};
 
+/// What an item is, without its count. `data` is as in `HeldItem`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemKind {
+    pub id: String,
+    pub data: Option<Box<ItemStack>>,
+}
+
+impl<T: Into<String>> From<T> for ItemKind {
+    fn from(id: T) -> Self {
+        Self { id: id.into(), data: None }
+    }
+}
+
+/// A stack inside a machine.
 #[derive(Clone, Debug)]
 pub struct HeldItem {
     pub item_id: String,
     pub count: u32,
+    /// One of the item, if it has a name, enchantments, damage or anything else a new one lacks.
+    pub data: Option<Box<ItemStack>>,
+}
+
+impl HeldItem {
+    pub fn new(id: impl Into<String>, count: u32) -> Self {
+        Self { item_id: id.into(), count, data: None }
+    }
+
+    pub fn of(host: &dyn Host, stack: &ItemStack) -> Self {
+        let mut held = Self::new(stack.item().id(host), stack.count());
+        let mut one = stack.clone();
+        if one.set_count(1).is_ok() && make_stack(host, &held.item_id, 1).as_ref() != Some(&one) {
+            held.data = Some(Box::new(one));
+        }
+        held
+    }
+
+    pub fn stack(&self, host: &dyn Host) -> Option<ItemStack> {
+        let Some(data) = &self.data else { return make_stack(host, &self.item_id, self.count) };
+        let mut stack = data.as_ref().clone();
+        (self.count > 0 && stack.set_count(self.count).is_ok()).then_some(stack)
+    }
+
+    pub fn from_kind(kind: ItemKind, count: u32) -> Self {
+        Self { item_id: kind.id, count, data: kind.data }
+    }
+
+    pub fn kind(self) -> ItemKind {
+        ItemKind { id: self.item_id, data: self.data }
+    }
+
+    pub fn with_count(&self, count: u32) -> Self {
+        Self { count, ..self.clone() }
+    }
+
+    /// `ItemStack.isSameItemSameComponents`
+    pub fn same(&self, other: &Self) -> bool {
+        self.item_id == other.item_id && self.data == other.data
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -112,6 +168,7 @@ pub struct MachineStorage {
     pub deployer_sounds: Vec<(&'static str, [f64; 3], f32, f32)>,
     pub chutes: crate::chutes::Chutes<mod_api::ItemStack>,
     pub saws: HashMap<BlockKey3, crate::saw::SawState>,
+    pub crafters: crate::crafter_hooks::Crafters<mod_api::ItemStack>,
     /// The controllers between Crushing Wheels.
     pub crushers: HashMap<BlockKey3, crate::crusher::Crusher>,
 }

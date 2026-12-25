@@ -19,9 +19,9 @@ use crate::engine::pressing::{PressCycle, PressMode};
 use crate::fan_hooks::unit;
 use crate::funnel_hooks::Target;
 use crate::funnels::{FunnelState, Slot, insert_stacked};
-use crate::recipes::{HeldItem, MachineStorage};
+use crate::recipes::{HeldItem, ItemKind, MachineStorage};
 use crate::tunnels::{HORIZONTAL, above, add, below};
-use crate::{CreateState, consume_held_in_survival, make_stack, resolve_item_with_state, state};
+use crate::{CreateState, consume_held_in_survival, make_stack, state};
 
 pub const ID: &str = "create:basin";
 pub const MIXER: &str = "create:mechanical_mixer";
@@ -98,7 +98,7 @@ pub struct Segment {
 
 #[derive(Clone, Debug)]
 pub struct BasinState {
-    pub core: Basin<String, String>,
+    pub core: Basin<ItemKind, String>,
     /// The recipe filter: only recipes with this result are made.
     pub filter: Option<String>,
     /// The side it pours out of, as its block shows. `None` is down: things stay inside.
@@ -145,8 +145,8 @@ impl BasinState {
     }
 
     /// `ItemHandlerHelper.insertItem` into the input: how many are left.
-    pub fn insert(&mut self, id: &str, count: u32, maximum: u32, simulate: bool) -> u32 {
-        let mut left = Item { key: id.to_owned(), count, maximum };
+    pub fn insert(&mut self, kind: impl Into<ItemKind>, count: u32, maximum: u32, simulate: bool) -> u32 {
+        let mut left = Item { key: kind.into(), count, maximum };
         for slot in 0..ITEM_SLOTS {
             if left.count == 0 {
                 break;
@@ -156,7 +156,7 @@ impl BasinState {
         left.count
     }
 
-    pub fn put(&mut self, slot: usize, stack: Item<String>, simulate: bool) -> Item<String> {
+    pub fn put(&mut self, slot: usize, stack: Item<ItemKind>, simulate: bool) -> Item<ItemKind> {
         let before = stack.count;
         let left = self.core.insert_input(slot, stack, simulate);
         self.changed |= !simulate && left.count != before;
@@ -262,7 +262,7 @@ impl BasinState {
             None => emptied(filter).is_some_and(|e| recipe.fluid_results.first().is_some_and(|f| f.0 == e.2)),
         });
         // Most recipes fail here, before anything is looked up.
-        let present = |any: &&[&str]| (0..SLOTS).any(|s| self.core.item(s).is_some_and(|i| any.contains(&i.key.as_str())));
+        let present = |any: &&[&str]| (0..SLOTS).any(|s| self.core.item(s).is_some_and(|i| any.contains(&i.key.id.as_str())));
         if !passes || !recipe.items.iter().all(present) {
             return false;
         }
@@ -271,8 +271,8 @@ impl BasinState {
     }
 }
 
-fn held(item: Item<String>) -> HeldItem {
-    HeldItem { item_id: item.key, count: item.count }
+fn held(item: Item<ItemKind>) -> HeldItem {
+    HeldItem::from_kind(item.key, item.count)
 }
 
 fn max_stack(host: &dyn Host, id: &str) -> u32 {
@@ -280,9 +280,9 @@ fn max_stack(host: &dyn Host, id: &str) -> u32 {
 }
 
 impl BasinRecipe {
-    fn engine(&self, host: &dyn Host) -> Recipe<String, String> {
+    fn engine(&self, host: &dyn Host) -> Recipe<ItemKind, String> {
         let roll = |(id, count): &(&str, u32)| Roll {
-            stack: Item { key: (*id).to_owned(), count: *count, maximum: max_stack(host, id) },
+            stack: Item { key: (*id).into(), count: *count, maximum: max_stack(host, id) },
             chance: 1.0,
         };
         Recipe {
@@ -303,18 +303,18 @@ struct Kitchen<'a> {
     random: &'a mut BeltRandom,
 }
 
-impl Context<String, String> for Kitchen<'_> {
-    fn item_matches(&mut self, ingredient: usize, stack: &Item<String>) -> bool {
-        self.recipe.items[ingredient].contains(&stack.key.as_str())
+impl Context<ItemKind, String> for Kitchen<'_> {
+    fn item_matches(&mut self, ingredient: usize, stack: &Item<ItemKind>) -> bool {
+        self.recipe.items[ingredient].contains(&stack.key.id.as_str())
     }
 
     fn fluid_matches(&mut self, ingredient: usize, stack: &Fluid<String>) -> bool {
         self.recipe.fluids[ingredient].0 == stack.key
     }
 
-    fn remainder(&mut self, unit: &Item<String>) -> Option<Item<String>> {
-        let id = remainder(&unit.key)?;
-        Some(Item { key: id.to_owned(), count: 1, maximum: max_stack(self.host, id) })
+    fn remainder(&mut self, unit: &Item<ItemKind>) -> Option<Item<ItemKind>> {
+        let id = remainder(&unit.key.id)?;
+        Some(Item { key: id.into(), count: 1, maximum: max_stack(self.host, id) })
     }
 
     fn random(&mut self) -> f32 {
@@ -498,7 +498,7 @@ fn clear_overflow(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateSta
     let mut waiting = std::mem::take(&mut basin.core.overflow);
     for item in &mut waiting {
         crate::ensure_item_cache(host, st);
-        let Some(stack) = make_stack(host, &item.key, 1).and_then(|s| to_stack(host, &s)) else { continue };
+        let Some(stack) = HeldItem::from_kind(item.key.clone(), 1).stack(host).and_then(|s| to_stack(host, &s)) else { continue };
         if st.funnels.get(output).is_some_and(|f| !f.passes(stack.payload.item())) {
             continue;
         }
@@ -508,7 +508,7 @@ fn clear_overflow(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateSta
         target.finish();
         if left != item.count {
             if basin.leaving.len() < 3 {
-                basin.leaving.push((item.key.clone(), OUTPUT_TIME));
+                basin.leaving.push((item.key.id.clone(), OUTPUT_TIME));
             }
             item.count = left;
             basin.changed = true;
@@ -539,13 +539,9 @@ fn pick_up(
         if !landed || taken.contains(&i) || !st.known_basins.contains(&pos) {
             continue;
         }
-        let Some(id) = resolve_item_with_state(host, st, stack.item()) else { continue };
-        // Basins keep items by id only, so one with extra data stays out rather than lose it.
-        if make_stack(host, &id, stack.count()).as_ref() != Some(stack) {
-            continue;
-        }
+        let kind = HeldItem::of(host, stack).kind();
         let maximum = host.max_stack_size(stack.item()).unwrap_or(64);
-        let left = st.storage.basins.entry(pos).or_default().insert(&id, stack.count(), maximum, false);
+        let left = st.storage.basins.entry(pos).or_default().insert(kind, stack.count(), maximum, false);
         if left == 0 {
             writes.discards.push(*entity);
             taken.insert(i);
@@ -736,7 +732,7 @@ fn spill(st: &mut CreateState, mixer: Pos, basin: Pos, rpm: f32) {
         let target = add_f(turned(offset, if rpm > 0.0 { 25.0 } else { -25.0 }), [0.0, 0.25, 0.0]);
         let at = std::array::from_fn(|i| f64::from(mixer[i]) + 0.5 + offset[i] - if i == 1 { 1.75 } else { 0.0 });
         let motion = std::array::from_fn(|i| target[i] - offset[i] + jitter(belt_random, 1.0 / 128.0));
-        basin_crumbs.push((item.key.clone(), at, motion));
+        basin_crumbs.push((item.key.id.clone(), at, motion));
     }
 }
 
@@ -765,7 +761,7 @@ pub fn press(host: &dyn Host, st: &mut CreateState, press: Pos) {
     for item in basin.core.input.iter().flatten().filter(|i| i.count > 0) {
         for _ in 0..20 {
             let motion = [jitter(belt_random, 0.175), 0.25, jitter(belt_random, 0.175)];
-            basin_crumbs.push((item.key.clone(), pos.map(|v| f64::from(v) + 0.5), motion));
+            basin_crumbs.push((item.key.id.clone(), pos.map(|v| f64::from(v) + 0.5), motion));
         }
     }
 }
@@ -872,11 +868,11 @@ pub fn click_server(server: &mut dyn ServerHost, level: LevelRef, pos: Pos, play
                 };
                 if let Some(e) = poured {
                     used = true;
-                    give.push(HeldItem { item_id: e.1.to_owned(), count: 1 });
+                    give.push(HeldItem::new(e.1, 1));
                 } else if let Some((fluid, (result, amount))) = drawn() {
                     basin.drain(&fluid, amount);
                     used = true;
-                    give.push(HeldItem { item_id: result.to_owned(), count: 1 });
+                    give.push(HeldItem::new(result, 1));
                 }
             }
             (BasinClick::Sponge, _) => {

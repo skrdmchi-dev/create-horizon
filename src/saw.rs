@@ -13,7 +13,7 @@ use crate::funnel_hooks::{self, FunnelWrites};
 use crate::funnels::Slot;
 use crate::recipes::HeldItem;
 use crate::saw_recipes::SAW_RECIPES;
-use crate::{CreateState, make_stack, parse_state_str, resolve_item_with_state, state};
+use crate::{CreateState, parse_state_str, state};
 use mod_api::*;
 
 pub const ID: &str = "create:mechanical_saw";
@@ -60,14 +60,11 @@ impl SawState {
     }
 
     /// Takes one item, the slot limit while `bulkCutting` is off, and starts cutting it.
-    pub fn insert(&mut self, item: &str) -> bool {
+    pub fn insert(&mut self, item: HeldItem) -> bool {
         if !self.is_empty() {
             return false;
         }
-        self.input = Some(HeldItem {
-            item_id: item.to_owned(),
-            count: 1,
-        });
+        self.input = Some(HeldItem { count: 1, ..item });
         self.start();
         true
     }
@@ -84,10 +81,7 @@ impl SawState {
             let found = recipes(&input.item_id, self.filter.as_deref());
             if let Some(i) = self.cycle.select_current(found.len()) {
                 self.input = None;
-                self.outputs = vec![HeldItem {
-                    item_id: found[i].output.to_owned(),
-                    count: found[i].count * input.count,
-                }];
+                self.outputs = vec![HeldItem::new(found[i].output, found[i].count * input.count)];
             }
         }
         self.cycle.finish_application();
@@ -186,11 +180,9 @@ pub(crate) fn tick(
                     && (0.70..0.85).contains(&(p[1] - at[1]))
             });
             if let Some((i, (entity, stack, _))) = lying
-                && let Some(id) = resolve_item_with_state(host, st, stack.item())
             {
                 let mut rest = stack.clone();
-                let plain = rest.set_count(1).is_ok() && make_stack(host, &id, 1).as_ref() == Some(&rest);
-                if plain && st.storage.saws.entry(pos).or_default().insert(&id) {
+                if st.storage.saws.entry(pos).or_default().insert(HeldItem::of(host, stack)) {
                     taken.insert(i);
                     if stack.count() > 1 && rest.set_count(stack.count() - 1).is_ok() {
                         writes.shrinks.push((*entity, rest));
@@ -314,7 +306,7 @@ pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: SawWrite
         }
     }
     for (item, at, velocity) in writes.ejected {
-        if let Some(stack) = make_stack(host, &item.item_id, item.count) {
+        if let Some(stack) = item.stack(host) {
             let _ = level.spawn_item_with_motion(host, at[0], at[1], at[2], stack, velocity, 10);
         }
     }
@@ -335,7 +327,7 @@ pub fn take_items(host: &mut dyn ServerHost, pos: Pos, player: u128) {
         .unwrap_or_default();
     let Some(player) = host.player(player) else { return };
     for item in items {
-        if let Some(stack) = make_stack(host, &item.item_id, item.count) {
+        if let Some(stack) = item.stack(host) {
             let _ = player.give_stack(host, stack);
         }
     }
@@ -453,13 +445,13 @@ mod tests {
             ..SawState::default()
         };
         for _ in 0..2 {
-            saw.insert("minecraft:oak_planks");
+            saw.insert(HeldItem::new("minecraft:oak_planks", 1));
             saw.apply();
             let out = saw.take_all();
             assert_eq!((out[0].item_id.as_str(), out[0].count), ("minecraft:oak_slab", 2));
         }
         // Nothing makes slabs out of logs, so the log passes through.
-        saw.insert("minecraft:oak_log");
+        saw.insert(HeldItem::new("minecraft:oak_log", 1));
         assert_eq!(saw.cycle.duration, 10.0);
     }
 
@@ -476,8 +468,8 @@ mod tests {
     #[test]
     fn one_item_at_a_time_and_unknown_items_pass_through() {
         let mut saw = SawState::default();
-        assert!(saw.insert("minecraft:diamond"));
-        assert!(!saw.insert("minecraft:diamond"));
+        assert!(saw.insert(HeldItem::new("minecraft:diamond", 1)));
+        assert!(!saw.insert(HeldItem::new("minecraft:diamond", 1)));
         assert_eq!(saw.cycle.duration, 10.0);
         saw.apply();
         assert_eq!(saw.take_all()[0].item_id, "minecraft:diamond");

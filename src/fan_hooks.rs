@@ -592,7 +592,7 @@ fn tick_handlers(
             } else if let Some(held) = storage.depots.get(&at).filter(|h| h.count > 0).cloned() {
                 let center = at.map(|v| f64::from(v) + 0.5);
                 fan_puffs.push((center, kind));
-                let Some(stack) = make_stack(recipes.host, &held.item_id, held.count)
+                let Some(stack) = held.stack(recipes.host)
                     .and_then(|s| to_stack(recipes.host, &s))
                 else {
                     continue;
@@ -613,18 +613,15 @@ fn tick_handlers(
                 storage.depots.remove(&at);
                 storage.depot_fans.remove(&at);
                 for output in outputs {
-                    let made = HeldItem {
-                        item_id: output.stack.payload.item().id(recipes.host),
-                        count: output.stack.count,
-                    };
+                    let made = HeldItem::of(recipes.host, &output.stack.payload).with_count(output.stack.count);
                     if !storage.depots.contains_key(&at) {
                         storage.depot_fans.insert(at, (made.item_id.clone(), output.fan));
                         storage.depots.insert(at, made);
                         continue;
                     }
                     let slots = storage.depot_outputs.entry(at).or_default();
-                    let left = add_to_slots(slots, made, output.stack.maximum);
-                    if let Some(stack) = make_stack(recipes.host, &output_id(&output.stack, recipes.host), left) {
+                    let left = add_to_slots(slots, made.clone(), output.stack.maximum);
+                    if let Some(stack) = made.with_count(left).stack(recipes.host) {
                         writes.dropped.push((stack, [center[0], center[1] + 0.5, center[2]]));
                     }
                 }
@@ -633,10 +630,6 @@ fn tick_handlers(
     }
     let depots = &st.storage.depots;
     st.storage.depot_fans.retain(|p, _| depots.contains_key(p));
-}
-
-fn output_id(stack: &Stack<ItemStack>, host: &dyn Host) -> String {
-    stack.payload.item().id(host)
 }
 
 pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: FanWrites) {
@@ -1049,7 +1042,7 @@ mod tests {
 
     #[test]
     fn eight_output_slots_and_no_more() {
-        let item = |n| HeldItem { item_id: "a".into(), count: n };
+        let item = |n| HeldItem::new("a", n);
         let mut slots = vec![item(60)];
         assert_eq!(add_to_slots(&mut slots, item(10), 64), 0);
         assert_eq!(slots.iter().map(|s| s.count).collect::<Vec<_>>(), [64, 6]);
