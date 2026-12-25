@@ -322,6 +322,58 @@ TUNNEL_MODES = [
     "randomize",
     "synchronize",
 ]
+# In `ArmBlockEntity.SelectionMode` order.
+ARM_MODES = ("round_robin", "forced_round_robin", "prefer_first")
+
+
+def write_mode_icon(write, icons, folder, name, column, row):
+    """An icon of `AllIcons` for a value box in the world and for the board's cursor."""
+    icon = [line[column * 16 : (column + 1) * 16] for line in icons[row * 16 : (row + 1) * 16]]
+
+    def tinted(tint):
+        return encode_png([[(*(c * t // 255 for c, t in zip(p, tint)), p[3]) for p in line] for line in icon])
+
+    # The world icon is tinted 0x592424, the screen's cursor icon (0.265625, 0.125, 0).
+    write(f"textures/block/{folder}/{name}.png", tinted((0x59, 0x24, 0x24)))
+    write(f"textures/gui/sprites/{folder}/{name}.png", tinted((68, 32, 0)))
+    face = {"uv": [0, 0, 16, 16], "texture": "#icon"}
+    texture = f"create:block/{folder}/{name}"
+    model = {
+        "ambientocclusion": False,
+        "textures": {"icon": texture, "particle": texture},
+        "elements": [{"from": [0, 0, 0], "to": [16, 16, 0], "shade": False, "faces": {"north": face}}],
+    }
+    write(f"models/block/{folder}/{name}.json", model)
+
+
+def import_arm(source: str, create_assets: str) -> int:
+    """`--arm <Create source>`: the Mechanical Arm's models, their textures and the mode icons."""
+    source = os.path.join(source, "src", "main", "resources", "assets", "create")
+    count = 0
+
+    def write(path, body):
+        nonlocal count
+        target = os.path.join(create_assets, *path.split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "wb") as f:
+            f.write(body if isinstance(body, bytes) else json.dumps(body).encode())
+        count += 1
+
+    for path in glob.glob(os.path.join(source, "models", "block", "mechanical_arm", "*.json")):
+        with open(path, "rb") as f:
+            body = f.read()
+        write(f"models/block/mechanical_arm/{os.path.basename(path)}", body)
+        for texture in json.loads(body).get("textures", {}).values():
+            name = f"textures/{texture.removeprefix('create:')}.png"
+            origin = os.path.join(source, *name.split("/"))
+            if not os.path.exists(os.path.join(create_assets, *name.split("/"))) and os.path.exists(origin):
+                with open(origin, "rb") as f:
+                    write(name, f.read())
+    with open(os.path.join(source, "textures", "gui", "icons.png"), "rb") as f:
+        icons = decode_png(f.read())
+    for index, name in enumerate(ARM_MODES):
+        write_mode_icon(write, icons, "arm_mode", name, 4 + index, 4)
+    return count
 
 
 def import_tunnels(jar_path: str, create_assets: str) -> int:
@@ -416,28 +468,8 @@ def import_tunnels(jar_path: str, create_assets: str) -> int:
         }
         write(f"models/block/tunnel/brass_tunnel/top_{index}.json", model)
 
-    # The world icon is tinted 0x592424, the screen's cursor icon (0.265625, 0.125, 0).
     for index, name in enumerate(TUNNEL_MODES):
-        x = (4 + index) * 16
-        icon = [row[x : x + 16] for row in icons[3 * 16 : 4 * 16]]
-
-        def tinted(tint):
-            return encode_png(
-                [[(*(c * t // 255 for c, t in zip(p, tint)), p[3]) for p in row] for row in icon]
-            )
-
-        write(f"textures/block/tunnel_mode/{name}.png", tinted((0x59, 0x24, 0x24)))
-        write(f"textures/gui/sprites/tunnel_mode/{name}.png", tinted((68, 32, 0)))
-        face = {"uv": [0, 0, 16, 16], "texture": "#icon"}
-        texture = f"create:block/tunnel_mode/{name}"
-        model = {
-            "ambientocclusion": False,
-            "textures": {"icon": texture, "particle": texture},
-            "elements": [
-                {"from": [0, 0, 0], "to": [16, 16, 0], "shade": False, "faces": {"north": face}}
-            ],
-        }
-        write(f"models/block/tunnel_mode/{name}.json", model)
+        write_mode_icon(write, icons, "tunnel_mode", name, 4 + index, 3)
     return count
 
 
@@ -592,6 +624,10 @@ def main():
                 shutil.copy(path, target)
         write_fluid_models(os.path.join(repo_root, "assets"))
         print("Wrote the fluid models")
+        return
+    if "--arm" in sys.argv[1:]:
+        n = import_arm(sys.argv[sys.argv.index("--arm") + 1], os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote {n} Mechanical Arm files")
         return
     jar_path = find_create_jar(repo_root)
     if "--funnels" in sys.argv[1:]:

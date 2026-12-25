@@ -406,6 +406,11 @@ impl<'a> Target<'a> {
         })
     }
 
+    /// Whether this is one of the game's own containers.
+    pub fn is_container(&self) -> bool {
+        matches!(self.place, Place::Container(_))
+    }
+
     fn to_held(&self, stack: &Stack<ItemStack>, count: u32) -> HeldItem {
         HeldItem::of(self.host, &stack.payload).with_count(count)
     }
@@ -771,7 +776,7 @@ pub(crate) fn tick_funnels(
         let Some(stack) = to_stack(host, stack) else {
             continue;
         };
-        let left = try_insert(host, level, storage, belts, item_names, belt_random, funnels, pos, &stack, writes);
+        let left = try_insert(host, level, storage, belts, item_names, belt_random, funnels, pos, &stack, false, writes);
         if left.count != stack.count {
             taken.insert(i);
             writes
@@ -848,6 +853,23 @@ fn touched_funnel(funnels: &Funnels, at: [f64; 3]) -> Option<Pos> {
     None
 }
 
+/// `FunnelPoint.insert`: how many a Mechanical Arm keeps.
+pub(crate) fn insert_from_arm(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    st: &mut CreateState,
+    pos: Pos,
+    stack: &Stack<ItemStack>,
+    simulate: bool,
+    writes: &mut FunnelWrites,
+) -> u32 {
+    if st.funnels.get(pos).is_none_or(|f| f.state.powered) {
+        return stack.count;
+    }
+    let CreateState { belts, storage, item_names, belt_random, funnels, .. } = st;
+    try_insert(host, level, storage, belts, item_names, belt_random, funnels, pos, stack, simulate, writes).count
+}
+
 /// `AbstractFunnelBlock.tryInsert`.
 #[allow(clippy::too_many_arguments)]
 fn try_insert(
@@ -860,6 +882,7 @@ fn try_insert(
     funnels: &mut Funnels,
     pos: Pos,
     stack: &Stack<ItemStack>,
+    simulate: bool,
     writes: &mut FunnelWrites,
 ) -> Stack<ItemStack> {
     let Some(funnel) = funnels
@@ -876,9 +899,9 @@ fn try_insert(
     else {
         return stack.clone();
     };
-    let left = insert_stacked(&mut target, stack, false);
+    let left = insert_stacked(&mut target, stack, simulate);
     target.finish();
-    if left.count != stack.count && funnel.state.has_flap() {
+    if !simulate && left.count != stack.count && funnel.state.has_flap() {
         funnel.flap.swing(true);
         writes.sounds.push(pos);
     }
@@ -914,7 +937,7 @@ pub(crate) fn export_to_belt_funnel(
         ..
     } = st;
     let left = try_insert(
-        host, level, storage, belts, item_names, belt_random, funnels, pos, &stack, writes,
+        host, level, storage, belts, item_names, belt_random, funnels, pos, &stack, false, writes,
     );
     Some(left.count)
 }
@@ -947,7 +970,8 @@ fn empty_depot(
             continue;
         };
         let left =
-            try_insert(host, level, storage, belts, names, random, funnels, pos, &stack, writes).count;
+            try_insert(host, level, storage, belts, names, random, funnels, pos, &stack, false, writes)
+                .count;
         if left == held.count {
             continue;
         }
@@ -1264,7 +1288,7 @@ pub fn click_server(
                 funnels.set_state(pos, Some(old));
                 left = try_insert(
                     host, level, storage, belts, item_names, belt_random, funnels, pos, &stack,
-                    &mut writes,
+                    false, &mut writes,
                 );
             });
             if left.count != stack.count {
@@ -1290,6 +1314,7 @@ pub enum FilterChange {
     /// A short click on one side of a brass tunnel.
     TunnelItem { player: u128, side: Dir },
     TunnelMode(tunnels::Mode),
+    ArmMode(crate::engine::mechanical_arm::SelectionMode),
 }
 
 fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut FunnelWrites) {
@@ -1366,6 +1391,12 @@ fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut Funne
             FilterChange::TunnelMode(mode) => {
                 if st.tunnels.get(pos).is_some_and(|t| t.mode != mode) {
                     st.tunnels.set_mode(pos, mode);
+                    writes.amount_sounds.push(pos);
+                }
+            }
+            FilterChange::ArmMode(mode) => {
+                if let Some(arm) = st.storage.arms.get_mut(&pos).filter(|a| a.mode != mode) {
+                    arm.mode = mode;
                     writes.amount_sounds.push(pos);
                 }
             }

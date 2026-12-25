@@ -60,6 +60,10 @@ pub struct CreateModels {
     pub millstone_inner: Option<ModelRef>,
     /// Per side in `CRAFTER_SIDES` order, then per tile.
     pub crafter_casings: Vec<Vec<Option<ModelRef>>>,
+    /// The cog, base, lower and upper body, claw, claw with goggles, upper and lower grip.
+    pub arm_parts: [Option<ModelRef>; 8],
+    /// In `SelectionMode::ALL` order.
+    pub arm_modes: [Option<ModelRef>; 3],
     pub crafter_lid: Option<ModelRef>,
     pub crafter_arrow: Option<ModelRef>,
     pub crafter_belt_frame: Option<ModelRef>,
@@ -99,6 +103,7 @@ pub struct CreateModels {
     pub fluid_milk: Option<ModelRef>,
     /// By item id: `item_models::ITEMS`, resolved.
     item_looks: HashMap<&'static str, ItemLook>,
+    pub real_items: crate::real_items::RealItems,
     pub funnel_flap: Option<ModelRef>,
     pub belt_funnel_flap: Option<ModelRef>,
     pub tunnel_flap: Option<ModelRef>,
@@ -130,9 +135,26 @@ const BELT_PARTS: [&str; 9] = [
 const CRAFTER_SIDES: [(&str, usize); 6] =
     [("north", 64), ("south", 64), ("up", 4), ("down", 4), ("east", 4), ("west", 4)];
 
+const ARM_PARTS: [&str; 8] = [
+    "create:block/mechanical_arm/cog",
+    "create:block/mechanical_arm/base",
+    "create:block/mechanical_arm/lower_body",
+    "create:block/mechanical_arm/upper_body",
+    "create:block/mechanical_arm/claw_base",
+    "create:block/mechanical_arm/claw_base_goggles",
+    "create:block/mechanical_arm/upper_claw_grip",
+    "create:block/mechanical_arm/lower_claw_grip",
+];
+const ARM_MODES: [&str; 3] = [
+    "create:block/arm_mode/round_robin",
+    "create:block/arm_mode/forced_round_robin",
+    "create:block/arm_mode/prefer_first",
+];
+
 /// Every belt model to register: the still originals, then the generated scroll steps.
 pub fn belt_model_ids() -> Vec<String> {
     let mut ids = vec!["create:block/belt_pulley".to_owned()];
+    ids.extend(ARM_PARTS.iter().chain(&ARM_MODES).map(|id| (*id).to_owned()));
     for part in BELT_PARTS {
         ids.push(format!("create:block/belt/{part}"));
         ids.extend((0..BELT_SCROLL_FRAMES).map(|f| format!("create:block/belt_scroll/{part}/{f}")));
@@ -324,6 +346,26 @@ impl CreateModels {
         self.item_looks.get(id).copied()
     }
 
+    /// Leaves an item that its plain model gets wrong to the game's own renderer.
+    #[allow(clippy::too_many_arguments)]
+    fn real(
+        &mut self,
+        host: &dyn ClientHost,
+        id: &str,
+        stack: Option<&ItemStack>,
+        pos: [i32; 3],
+        pose: Pose,
+        display: Display,
+        light: LightCoords,
+    ) -> bool {
+        let display = match display {
+            Display::Fixed => "fixed",
+            Display::Ground => "ground",
+            Display::ThirdPersonRightHand => "thirdperson_righthand",
+        };
+        self.real_items.show(host, id, stack, pos, (pose.m, pose.t), display, light)
+    }
+
     pub fn resolve(&mut self, host: &dyn ClientHost) {
         let assets = host.render_assets();
         let get = |id: &str| -> Option<ModelRef> {
@@ -359,6 +401,8 @@ impl CreateModels {
                     .collect()
             })
             .collect();
+        self.arm_parts = ARM_PARTS.map(get);
+        self.arm_modes = ARM_MODES.map(get);
         self.crafter_lid = get("create:block/mechanical_crafter/lid");
         self.crafter_arrow = get("create:block/mechanical_crafter/arrow");
         self.crafter_belt_frame = get("create:block/mechanical_crafter/belt");
@@ -1785,6 +1829,9 @@ pub fn draw_saw_items(
                 continue;
             };
             let one = one.scale(0.5).rotate(Axis::X, 90.0);
+            if models.real(host, &item.item_id, item.data.as_deref(), pos, one, Display::Fixed, light) {
+                continue;
+            }
             let _ = draw.draw_model_instances(look.model, &[look.at(pos, one, Display::Fixed, light)]);
         }
     }
@@ -1804,8 +1851,9 @@ pub fn draw_saw_items(
         match models.item_look(id) {
             Some(look) => {
                 let light = sample_light(host, level, [pos[0], pos[1] + 1, pos[2]]);
-                let copy = filter_copy(&look, id, pos, slot_pose(slot), light);
-                let _ = draw.draw_model_instances(look.model, &[copy]);
+                if let Some(copy) = filter_copy(host, models, &look, (id, None), pos, slot_pose(slot), light) {
+                    let _ = draw.draw_model_instances(look.model, &[copy]);
+                }
             }
             None => push_filter_box(&mut quads, pos, slot_pose(slot), id),
         }
@@ -1882,6 +1930,7 @@ pub fn draw_deployer_items(
                 Display::Fixed
             };
             match look {
+                Some(_) if models.real(host, id, dep.hand(), pos, pose, display, light) => {}
                 Some(look) => {
                     let _ = draw.draw_model_instances(look.model, &[look.at(pos, pose, display, light)]);
                 }
@@ -1902,8 +1951,10 @@ pub fn draw_deployer_items(
             let Some(slot) = slot else { continue };
             match look {
                 Some(look) => {
-                    let copy = filter_copy(&look, id, pos, slot_pose(slot), light);
-                    let _ = draw.draw_model_instances(look.model, &[copy]);
+                    let filter = (id.as_str(), dep.filter.as_ref());
+                    if let Some(copy) = filter_copy(host, models, &look, filter, pos, slot_pose(slot), light) {
+                        let _ = draw.draw_model_instances(look.model, &[copy]);
+                    }
                 }
                 None => push_filter_box(&mut quads, pos, slot_pose(slot), id),
             }
@@ -1954,8 +2005,9 @@ pub fn draw_basins(
             continue;
         }
         let light = sample_light(host, level, pos);
-        let mut item = |id: &str, pose: Pose| {
+        let mut item = |id: &str, data: Option<&ItemStack>, pose: Pose| {
             match models.item_look(id) {
+                Some(_) if models.real(host, id, data, pos, pose, Display::Ground, light) => {}
                 Some(look) => push(&mut batches, look.model, look.at(pos, pose, Display::Ground, light)),
                 None => push_filter_box(&mut quads, pos, pose, id),
             }
@@ -1989,7 +2041,7 @@ pub fn draw_basins(
                 .rotate(Axis::X, 65.0);
             for _ in 0..=stack.count / 8 {
                 let by = [0; 3].map(|_| (random.next_float() - 0.5) * 2.0 / 16.0);
-                item(&stack.key.id, pose.translate(by));
+                item(&stack.key.id, stack.key.data.as_deref(), pose.translate(by));
             }
         }
         if let Some(side) = basin.facing {
@@ -2007,7 +2059,7 @@ pub fn draw_basins(
                     .translate([0.5 + out[0] * far, fall, 0.5 + out[2] * far])
                     .rotate(Axis::Y, crate::funnels::horizontal_angle(side))
                     .rotate(Axis::X, progress * 180.0);
-                item(id, pose);
+                item(id, None, pose);
             }
         }
         if let Some(id) = basin.filter.as_deref().filter(|_| away <= 100.0) {
@@ -2017,7 +2069,9 @@ pub fn draw_basins(
                 match look {
                     Some(look) => {
                         let light = sample_face_light(host, level, pos, side);
-                        push(&mut batches, look.model, filter_copy(&look, id, pos, slot, light));
+                        if let Some(copy) = filter_copy(host, models, &look, (id, None), pos, slot, light) {
+                            push(&mut batches, look.model, copy);
+                        }
                     }
                     None => push_filter_box(&mut quads, pos, slot, id),
                 }
@@ -2313,7 +2367,9 @@ pub fn draw_crafters(
                 );
                 continue;
             };
-            batches.entry(id).or_default().push(look.at(pos, pose, Display::Fixed, light));
+            if !models.real(host, id, Some(item), pos, pose, Display::Fixed, light) {
+                batches.entry(id).or_default().push(look.at(pos, pose, Display::Fixed, light));
+            }
         }
     }
     submit_parts(draw, models.crafter_lid, &parts[0]);
@@ -2333,6 +2389,153 @@ pub fn draw_crafters(
     }
     if !quads.is_empty() {
         let _ = draw.quads(&quads);
+    }
+}
+
+/// `ArmRenderer`, the mode slot (`ScrollValueRenderer`) and the outlines of
+/// `ArmInteractionPointHandler`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_arms(
+    host: &dyn ClientHost,
+    models: &mut CreateModels,
+    names: &HashMap<mod_api::ItemKey, String>,
+    world: &KineticWorld,
+    storage: &MachineStorage,
+    selection: &crate::arm_hooks::Selection,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    use crate::engine::mechanical_arm::{Phase, dance, rainbow};
+    let level = host.client_session().client_level();
+    let time = view.game_time.max(0) as f32 % 24000.0 + partial;
+    let mut quads = Vec::new();
+    let mut parts: [Vec<ModelInstance>; 8] = Default::default();
+    let mut batches: HashMap<&str, Vec<ModelInstance>> = HashMap::new();
+    for (&pos, arm) in &storage.arms {
+        let away: f64 = (0..3).map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).sum();
+        if away > 96.0 * 96.0 {
+            continue;
+        }
+        let light = sample_light(host, level, pos);
+        let rpm = world.nodes.get(&pos).map_or(0.0, |n| n.rpm);
+        let middle = Pose::IDENTITY.translate([0.5; 3]);
+        let turn = create_angle(f64::from(time), rpm, rotation_offset(pos, Axis::Y, false));
+        let cog = middle.rotate(Axis::Y, turn).translate([-0.5; 3]);
+        parts[0].push(make_instance(pos, cog.transform(), light));
+
+        let rave = arm.phase == Phase::Dancing && rpm != 0.0;
+        let (angles, color) = if rave {
+            let own = pos[0].wrapping_mul(31).wrapping_add(pos[2]).rem_euclid(64);
+            (dance(time + own as f32), rainbow(view.game_time.wrapping_mul(100)))
+        } else {
+            (arm.motion.at(partial), 0xFFFF_FFFF)
+        };
+        let held = arm.held.as_ref().and_then(|s| names.get(&s.payload.item()));
+        let block_item = held.and_then(|id| models.item_look(id)).is_some_and(|l| !l.flat());
+
+        let mut pose = middle;
+        if arm.ceiling {
+            pose = pose.rotate(Axis::X, 180.0);
+        }
+        pose = pose.translate([0.0, 4.0 / 16.0, 0.0]).rotate(Axis::Y, angles.base);
+        parts[1].push(make_instance(pos, pose.transform(), light));
+        pose = pose.translate([0.0, 2.0 / 16.0, 0.0]).rotate(Axis::X, angles.lower);
+        parts[2].push(make_instance(pos, pose.transform(), light).with_color(color));
+        pose = pose.translate([0.0, 0.0, -14.0 / 16.0]).rotate(Axis::X, angles.upper - 180.0);
+        parts[3].push(make_instance(pos, pose.transform(), light).with_color(color));
+        pose = pose.translate([0.0, 0.0, -15.0 / 16.0]).rotate(Axis::X, angles.head - 45.0);
+        let upright = arm.ceiling && arm.goggles;
+        let claw = if upright { pose.rotate(Axis::Z, 180.0) } else { pose };
+        parts[if arm.goggles { 5 } else { 4 }].push(make_instance(pos, claw.transform(), light));
+        let open = match (held.is_some(), block_item) {
+            (true, true) => 3.0 / 16.0,
+            (true, false) => 5.0 / 64.0,
+            _ => 1.0 / 16.0,
+        };
+        for (part, flip) in [(7, 1.0), (6, -1.0)] {
+            let grip = pose.translate([0.0, -flip * open, -6.0 / 16.0]);
+            parts[part].push(make_instance(pos, grip.transform(), light));
+        }
+
+        let Some(id) = held else { continue };
+        let at = pose
+            .rotate(Axis::X, 90.0)
+            .translate([0.0, if block_item { -9.0 / 16.0 } else { -10.0 / 16.0 }, 0.0])
+            .scale(if block_item { 0.5 } else { 0.625 });
+        let stack = arm.held.as_ref().map(|s| &s.payload);
+        match models.item_look(id) {
+            Some(_) if models.real(host, id, stack, pos, at, Display::Fixed, light) => {}
+            Some(look) => batches.entry(id).or_default().push(look.at(pos, at, Display::Fixed, light)),
+            None => push_mini_box(
+                &mut quads,
+                std::array::from_fn(|i| f64::from(pos[i]) + f64::from(at.t[i])),
+                [0.12; 3],
+                item_color(id),
+            ),
+        }
+    }
+    for (model, instances) in models.arm_parts.into_iter().zip(&parts) {
+        submit_parts(draw, model, instances);
+    }
+    for (id, instances) in batches {
+        submit_parts(draw, models.item_look(id).map(|l| l.model), &instances);
+    }
+
+    if !host.is_key_down("key.keyboard.left.shift")
+        && let Some((pos, ceiling, side)) = crate::arm_hooks::aimed_slot(host)
+        && let Some(arm) = storage.arms.get(&pos)
+    {
+        let slot = slot_pose(crate::arm_hooks::mode_slot(ceiling, side));
+        if let Some(model) = models.arm_modes[arm.mode as usize] {
+            let pose = slot.translate([-0.25, -0.25, -5.0 / 64.0]).scale(0.5);
+            let icon = make_instance(pos, pose.transform(), LightCoords::FULL_BRIGHT);
+            let _ = draw.draw_model_instances(model, &[icon]);
+        }
+        push_slot_corners(&mut quads, pos, slot.translate([0.0, 0.0, -0.01]), true);
+    }
+
+    // The points of the arm in hand, or of the one a wrench is aimed at.
+    let aimed = || {
+        let held = host.local_held_stack(mod_api::Hand::Main)?;
+        let mod_api::CrosshairTarget::Block { pos, .. } = host.crosshair_target()? else { return None };
+        let arm = storage.arms.get(&[pos.x, pos.y, pos.z])?;
+        (names.get(&held.item())? == crate::crafter_hooks::WRENCH).then_some(arm)
+    };
+    let points: Vec<_> = match aimed() {
+        Some(arm) => arm.inputs.iter().chain(&arm.outputs).collect(),
+        None if selection.holding => selection.points.iter().collect(),
+        None => Vec::new(),
+    };
+    for point in points {
+        let shape = level
+            .and_then(|l| l.block_state(host, point.pos).map(|b| (l, b)))
+            .and_then(|(l, b)| l.block_shape(host, b, point.pos, mod_api::BlockShapeKind::Outline))
+            .filter(|boxes| !boxes.is_empty())
+            .unwrap_or_else(|| vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]);
+        let edge = |i: usize, pick: fn(f64, f64) -> f64| shape.iter().map(|b| b[i]).reduce(pick).unwrap_or(0.0);
+        let low: [f64; 3] = std::array::from_fn(|i| f64::from(point.pos[i]) + edge(i, f64::min));
+        let high: [f64; 3] = std::array::from_fn(|i| f64::from(point.pos[i]) + edge(i + 3, f64::max));
+        push_outline(&mut quads, low, high, crate::arm_hooks::point_color(point));
+    }
+    if !quads.is_empty() {
+        let _ = draw.quads(&quads);
+    }
+}
+
+/// `AABBOutline` with lines a sixteenth of a block wide.
+fn push_outline(quads: &mut Vec<WorldQuad>, low: [f64; 3], high: [f64; 3], color: u32) {
+    let half = 1.0 / 32.0;
+    for along in 0..3 {
+        for corner in 0..4 {
+            let (u, v) = ((along + 1) % 3, (along + 2) % 3);
+            let (mut centre, mut size) = ([0.0; 3], [half; 3]);
+            centre[along] = (low[along] + high[along]) / 2.0;
+            size[along] = (high[along] - low[along]) / 2.0 + half;
+            centre[u] = if corner & 1 == 0 { low[u] } else { high[u] };
+            centre[v] = if corner & 2 == 0 { low[v] } else { high[v] };
+            push_mini_box(quads, centre, size, color);
+        }
     }
 }
 
@@ -2410,10 +2613,12 @@ pub fn draw_depot_items(
             if flat && !upright {
                 one = one.translate([0.0, -3.0 / 16.0, 0.0]).rotate(Axis::X, 90.0);
             }
-            batches
-                .entry(look.model)
-                .or_default()
-                .push(look.at(pos, one, Display::Fixed, light));
+            if !models.real(host, &held.item_id, held.data.as_deref(), pos, one, Display::Fixed, light) {
+                batches
+                    .entry(look.model)
+                    .or_default()
+                    .push(look.at(pos, one, Display::Fixed, light));
+            }
             pose = match (upright, flat) {
                 (true, _) => pose.translate([0.0, 0.0, -1.0 / 16.0]),
                 (false, true) => pose.rotate(Axis::Y, 10.0).translate([0.0, 1.0 / 16.0, 0.0]),
@@ -2547,10 +2752,13 @@ pub fn draw_belt_items(
                     let z = random.next_float() * 0.0625 * i as f32;
                     one = one.translate([x, 0.0, z]);
                 }
-                batches
-                    .entry(look.model)
-                    .or_default()
-                    .push(look.at(controller, one.scale(0.5), Display::Fixed, light));
+                let one = one.scale(0.5);
+                if !models.real(host, id, Some(&item.stack.payload), controller, one, Display::Fixed, light) {
+                    batches
+                        .entry(look.model)
+                        .or_default()
+                        .push(look.at(controller, one, Display::Fixed, light));
+                }
                 pose = match (upright, flat) {
                     (true, _) => pose.translate([0.0, 0.0, -1.0 / 16.0]),
                     (false, true) => pose.rotate(Axis::Y, 10.0).translate([0.0, 1.0 / 16.0, 0.0]),
@@ -2615,13 +2823,18 @@ pub fn draw_funnels(
             continue;
         };
         let look = models.item_look(id);
+        let named = (id.as_str(), filter);
         for side in Dir::ALL {
             if !state.slot_side_active(side) {
                 continue;
             }
             let slot = slot_pose(state.slot(side));
             match look {
-                Some(look) => push(look.model, filter_copy(&look, id, pos, slot, light)),
+                Some(look) => {
+                    if let Some(copy) = filter_copy(host, models, &look, named, pos, slot, light) {
+                        push(look.model, copy);
+                    }
+                }
                 None => push_filter_box(&mut quads, pos, slot, id),
             }
         }
@@ -2671,7 +2884,9 @@ pub fn draw_chutes(
                 .scale(0.5)
                 .rotate(Axis::X, at * 180.0)
                 .rotate(Axis::Y, at * 180.0);
+            let stack = item.map(|i| &i.payload);
             match models.item_look(id) {
+                Some(_) if models.real(host, id, stack, pos, pose, Display::Fixed, light) => {}
                 Some(look) => push(look.model, look.at(pos, pose, Display::Fixed, light)),
                 _ => push_filter_box(&mut quads, pos, pose, id),
             }
@@ -2684,7 +2899,11 @@ pub fn draw_chutes(
             for side in crate::tunnels::HORIZONTAL {
                 let slot = slot_pose(ChuteState::slot(side));
                 match look {
-                    Some(look) => push(look.model, filter_copy(&look, id, pos, slot, light)),
+                    Some(look) => {
+                        if let Some(copy) = filter_copy(host, models, &look, (id, filter), pos, slot, light) {
+                            push(look.model, copy);
+                        }
+                    }
                     None => push_filter_box(&mut quads, pos, slot, id),
                 }
             }
@@ -2732,7 +2951,15 @@ fn flap_poses(facing: Dir, flapness: f32, pivot_z: f32, offset: f32) -> [Pose; 4
 }
 
 /// `ValueBoxRenderer.renderItemIntoValueBox`
-fn filter_copy(look: &ItemLook, id: &str, pos: [i32; 3], slot: Pose, light: LightCoords) -> ModelInstance {
+fn filter_copy(
+    host: &dyn ClientHost,
+    models: &mut CreateModels,
+    look: &ItemLook,
+    (id, stack): (&str, Option<&ItemStack>),
+    pos: [i32; 3],
+    slot: Pose,
+    light: LightCoords,
+) -> Option<ModelInstance> {
     // `customZOffset`: thin blocks come out of the slot.
     let thin = matches!(
         id,
@@ -2743,7 +2970,8 @@ fn filter_copy(look: &ItemLook, id: &str, pos: [i32; 3], slot: Pose, light: Ligh
     let pose = slot
         .scale(scale + 1.0 / 64.0)
         .translate([0.0, 0.0, out - if thin { 0.1 } else { 0.0 }]);
-    look.at(pos, pose, Display::Fixed, light)
+    let real = models.real(host, id, stack, pos, pose, Display::Fixed, light);
+    (!real).then(|| look.at(pos, pose, Display::Fixed, light))
 }
 
 /// Stands in for a filter item without a registered model.
@@ -2815,7 +3043,11 @@ pub fn draw_tunnels(
                 };
                 let slot = slot_pose(filter_slot(*side));
                 match models.item_look(id) {
-                    Some(look) => push(look.model, filter_copy(&look, id, pos, slot, light)),
+                    Some(look) => {
+                        if let Some(copy) = filter_copy(host, models, &look, (id, Some(filter)), pos, slot, light) {
+                            push(look.model, copy);
+                        }
+                    }
                     _ => push_filter_box(&mut quads, pos, slot, id),
                 }
             }

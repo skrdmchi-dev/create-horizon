@@ -696,6 +696,17 @@ impl<T: Clone + PartialEq + SameItem> BeltWorld<T> {
         });
     }
 
+    /// `BeltPoint.keepAlive`: an arm on its way holds the first item it finds there.
+    pub fn hold_item(&mut self, pos: Pos) {
+        let mut found = false;
+        self.process_at(pos, |item, _| {
+            if !std::mem::replace(&mut found, true) {
+                item.externally_locked = true;
+            }
+            TransportedResult::DoNothing
+        });
+    }
+
     /// `BeltBlockEntity.tick` for every controller.
     pub fn tick(
         &mut self,

@@ -13,10 +13,13 @@ use mod_api::{
 use crate::belts::BeltWorld;
 use crate::engine::burner::{Burner, Fuel};
 use crate::engine::fan::{Processing, ProcessingType};
+use crate::belt_hooks::{to_item, to_stack};
+use crate::engine::mechanical_arm::{Phase as ArmPhase, Point, PointKind, SelectionMode};
 use crate::engine::placement::Direction as Dir;
 use crate::engine::pressing::PressMode;
 use crate::engine::transport::{Inventory, Stack, Transported};
 use crate::basin_hooks::BasinState;
+use crate::arm_hooks::Arm;
 use crate::crafter_hooks::{ConnectedInput, Crafter};
 use crate::deployer_hooks::DeployerState;
 use crate::engine::basin::{Fluid, Item};
@@ -537,6 +540,86 @@ fn read_crafter<T>(items: &impl Items<T>, c: &Compound, crafter: &mut Crafter<T>
     crafter.covered = flag(c, "Cover");
 }
 
+/// `ArmBlockEntity.write`. The points are saved relative to the arm at `pos`.
+fn write_arm<T: Items<ItemStack>>(items: &T, pos: Pos, arm: &Arm) -> Compound {
+    let mut c = Compound::new();
+    let points = arm.inputs.iter().chain(&arm.outputs).map(|p| {
+        let mut point = Compound::new();
+        put_text(&mut point, "Type", p.kind.id());
+        put(&mut point, "Pos", Tag::IntArray((0..3).map(|i| p.pos[i] - pos[i]).collect()));
+        put_text(&mut point, "Mode", if p.take { "TAKE" } else { "DEPOSIT" });
+        point
+    });
+    put(&mut c, "InteractionPoints", list(points));
+    put_text(&mut c, "Phase", arm.phase.name());
+    put_bool(&mut c, "Powered", arm.powered);
+    put_bool(&mut c, "Goggles", arm.goggles);
+    if let Some(held) = arm.held.as_ref().and_then(to_item).and_then(|s| items.write(&s)) {
+        put(&mut c, "HeldItem", Tag::Compound(held));
+    }
+    put_int(&mut c, "TargetPointIndex", arm.index.map_or(-1, |i| i as i32));
+    put_float(&mut c, "MovementProgress", arm.progress);
+    put_int(&mut c, "ScrollValue", arm.mode as i32);
+    c
+}
+
+fn read_arm(host: &dyn Host, pos: Pos, c: &Compound, arm: &mut Arm) {
+    let points: Vec<_> = children(c, "InteractionPoints")
+        .filter_map(|p| {
+            let Some(Tag::IntArray(at)) = get(p, "Pos") else { return None };
+            Some(Point {
+                pos: [pos[0] + at.first()?, pos[1] + at.get(1)?, pos[2] + at.get(2)?],
+                kind: PointKind::from_id(&text(p, "Type")?)?,
+                take: text(p, "Mode")? == "TAKE",
+            })
+        })
+        .collect();
+    arm.set_points(&points);
+    arm.phase = text(c, "Phase").and_then(|p| ArmPhase::from_name(&p)).unwrap_or_default();
+    arm.powered = flag(c, "Powered");
+    arm.goggles = flag(c, "Goggles");
+    arm.held = child(c, "HeldItem").and_then(|i| host.read(i)).and_then(|s: ItemStack| to_stack(host, &s));
+    arm.index = int(c, "TargetPointIndex").and_then(|i| usize::try_from(i).ok());
+    arm.progress = float(c, "MovementProgress").unwrap_or(0.0);
+    arm.mode = SelectionMode::from_index(int(c, "ScrollValue").unwrap_or(0));
+}
+
+/// The slots `key` has items in, as `ContainerHelper` saves them.
+pub fn item_slots(c: &Compound, key: &str) -> Vec<i32> {
+    children(c, key)
+        .filter_map(|i| match get(i, "Slot")? {
+            Tag::Byte(v) => Some(i32::from(*v)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `CampfireBlockEntity.placeFood`, as data to merge into the block entity.
+pub fn with_campfire_item(
+    host: &dyn Host,
+    data: &Compound,
+    slot: i32,
+    item: &ItemStack,
+    time: i32,
+) -> Option<Compound> {
+    let mut placed = host.write(item)?;
+    put(&mut placed, "Slot", Tag::Byte(slot as i8));
+    let times = |key: &str, value: i32| {
+        let mut all = match get(data, key) {
+            Some(Tag::IntArray(v)) => v.to_vec(),
+            _ => Vec::new(),
+        };
+        all.resize(4, 0);
+        all[slot as usize] = value;
+        Tag::IntArray(all)
+    };
+    let mut c = Compound::new();
+    put(&mut c, "Items", list(children(data, "Items").cloned().chain([placed])));
+    put(&mut c, "CookingTimes", times("CookingTimes", 0));
+    put(&mut c, "CookingTotalTimes", times("CookingTotalTimes", time));
+    Some(c)
+}
+
 /// `DeployerBlockEntity.write`.
 fn write_deployer<T: Items<ItemStack>>(items: &T, deployer: &DeployerState) -> Compound {
     let mut c = Compound::new();
@@ -879,6 +962,10 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
         blocks.insert(pos);
         add(pos, "Crafter", write_crafter(&host, crafter));
     }
+    for (&pos, arm) in &storage.arms {
+        blocks.insert(pos);
+        add(pos, "Arm", write_arm(&host, pos, arm));
+    }
 
     for (pos, funnel) in st.funnels.iter() {
         blocks.insert(pos);
@@ -1055,6 +1142,11 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
                 (child(c, "Crafter"), st.storage.crafters.get_mut(pos))
             {
                 read_crafter(&host, saved, crafter);
+            }
+        }
+        crate::arm_hooks::ID => {
+            if let (Some(saved), Some(arm)) = (child(c, "Arm"), st.storage.arms.get_mut(&pos)) {
+                read_arm(host, pos, saved, arm);
             }
         }
         "create:deployer" => {

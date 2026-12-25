@@ -96,6 +96,32 @@ fn render_goggle_box(
     }
 }
 
+/// `TooltipHelper.addHint`: gray text with the words between underscores in white.
+fn hint_lines(title: &str, text: &str) -> Vec<Vec<(String, u32)>> {
+    let mut lines = vec![vec![(title.to_owned(), 0xFFFF_AA00)]];
+    let mut line: Vec<(String, u32)> = Vec::new();
+    let mut length = 0;
+    for word in text.split(' ') {
+        let shown = word.replace('_', "");
+        if length + shown.len() >= 36 {
+            lines.push(std::mem::take(&mut line));
+            length = 0;
+        }
+        length += shown.len() + 1;
+        line.push((format!(" {shown}"), if shown == word { 0xFFAA_AAAA } else { 0xFFFF_FFFF }));
+    }
+    lines.push(line);
+    lines
+}
+
+/// `ArmBlockEntity.addToTooltip`
+pub const ARM_HINT: (&str, &str) = (
+    "No Targets",
+    "It appears this _Mechanical_ _Arm_ has not been assigned any _targets._ Select belts, depots, \
+     funnels and other blocks by _right-clicking_ them while _holding_ the _Mechanical_ _Arm_ in your \
+     _hand_.",
+);
+
 /// Exact 1:1 Create 6.0.10 GoggleOverlayRenderer for Kinetic blocks!
 pub fn draw_goggles_overlay(
     hud: &mut GogglesHudState,
@@ -103,6 +129,7 @@ pub fn draw_goggles_overlay(
     goggles_item: Option<ItemKey>,
     rec: &KineticRecord,
     wearing_goggles: bool,
+    hint: Option<(&str, &str)>,
 ) {
     let is_gauge = matches!(
         rec.block_id.as_str(),
@@ -110,7 +137,7 @@ pub fn draw_goggles_overlay(
     );
     let is_overstressed = rec.status == Status::Overstressed;
 
-    if !wearing_goggles && !is_gauge && !is_overstressed {
+    if !wearing_goggles && !is_gauge && !is_overstressed && hint.is_none() {
         hud.hover_frames = 0;
         return;
     }
@@ -176,6 +203,12 @@ pub fn draw_goggles_overlay(
             (" / ".to_owned(), 0xFF55_5555),
             (format!("{}su", format_commas(rec.stress_capacity)), 0xFF55_FFFF),
         ]);
+    }
+    if let Some((title, text)) = hint {
+        if !lines.is_empty() {
+            lines.push(Vec::new());
+        }
+        lines.extend(hint_lines(title, text));
     }
 
     render_goggle_box(hud, draw, goggles_item, &lines);

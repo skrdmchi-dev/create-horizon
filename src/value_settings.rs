@@ -1,6 +1,7 @@
 use mod_api::{DrawContext, ScreenView, WorldDepth, WorldDrawContext, WorldQuad};
 
 use crate::engine::kinetics::{Axis, Pos};
+use crate::engine::mechanical_arm::SelectionMode;
 use crate::engine::placement::Direction as Dir;
 use crate::tunnels::Mode;
 
@@ -43,6 +44,9 @@ impl Setting {
         if board == Board::Tunnel {
             return Mode::from_index(self.value).label().to_owned();
         }
+        if board == Board::Arm {
+            return SelectionMode::from_index(self.value).label().to_owned();
+        }
         if let Board::Filter { max } = board {
             // `FilteringBehaviour.formatValue`
             return match self.row {
@@ -65,6 +69,8 @@ pub enum Board {
     Filter { max: i32 },
     /// `ScrollOptionBehaviour.createBoard` of a brass tunnel: icons instead of rows.
     Tunnel,
+    /// The same for a Mechanical Arm.
+    Arm,
 }
 
 impl Board {
@@ -73,27 +79,28 @@ impl Board {
             Self::Motor => "Generated Speed in RPM",
             Self::Controller => "Targeted Speed in RPM",
             Self::Filter { .. } => "Extracted Amount",
-            Self::Tunnel => "Distribution Method",
+            Self::Tunnel | Self::Arm => "Distribution Method",
         }
     }
 
     fn rows(self) -> &'static [&'static str] {
         match self {
             Self::Filter { .. } => &["Up to", "Exactly"],
-            Self::Tunnel => &["Select"],
+            Self::Tunnel | Self::Arm => &["Select"],
             _ => &["↺", "↻"],
         }
     }
 
     /// `ValueSettingsScreen.iconMode`
     fn icons(self) -> bool {
-        self == Self::Tunnel
+        matches!(self, Self::Tunnel | Self::Arm)
     }
 
     pub fn max(self) -> i32 {
         match self {
             Self::Filter { max } => max,
             Self::Tunnel => Mode::ALL.len() as i32 - 1,
+            Self::Arm => SelectionMode::ALL.len() as i32 - 1,
             _ => 256,
         }
     }
@@ -101,7 +108,7 @@ impl Board {
     pub fn milestone(self) -> i32 {
         match self {
             Self::Filter { .. } => 16,
-            Self::Tunnel => 1,
+            Self::Tunnel | Self::Arm => 1,
             _ => 32,
         }
     }
@@ -120,7 +127,7 @@ impl Board {
 
     /// The lowest value the board can be left on.
     fn min(self) -> i32 {
-        i32::from(self != Self::Tunnel)
+        i32::from(!self.icons())
     }
 
     /// `ValueSettingsScreen.mouseScrolled` for the filter and tunnel boards.
@@ -216,7 +223,7 @@ impl Layout {
     fn coordinate(&self, s: Setting) -> [f32; 2] {
         let val = s.value.clamp(0, self.board.max());
         let y = (self.y + s.row * 11 + 5) as f32;
-        if matches!(self.board, Board::Filter { .. } | Board::Tunnel) {
+        if matches!(self.board, Board::Filter { .. } | Board::Tunnel | Board::Arm) {
             // `getCoordinateOfValue`
             let interval = self.board.milestone();
             let mut x = (self.x + self.label + 18) as f32
@@ -497,7 +504,10 @@ pub fn draw_screen(
         // `VALUE_SETTINGS_CURSOR_ICON` with the option's icon, and its name below the bar.
         let (x, y) = (coord[0] as i32 - 19 / 2, coord[1] as i32 - 7);
         draw_crop(draw, [0, 44], [x - 2, y - 3], [22, 20], CURSOR);
-        let icon = format!("create:tunnel_mode/{}", Mode::from_index(hovered.value).icon());
+        let icon = match board {
+            Board::Arm => format!("create:arm_mode/{}", SelectionMode::from_index(hovered.value).icon()),
+            _ => format!("create:tunnel_mode/{}", Mode::from_index(hovered.value).icon()),
+        };
         let at = [(x + 1) as f32, (y - 1) as f32, 16.0, 16.0];
         draw.sprite(&icon, [0.0, 0.0, 16.0, 16.0], at, None);
         if fade_width > fattest {

@@ -1,3 +1,4 @@
+mod arm_hooks;
 mod basin_hooks;
 mod basin_recipes;
 mod belt_hooks;
@@ -23,7 +24,9 @@ mod tunnels;
 mod goggles_hud;
 mod persistence;
 mod placement_helpers;
+mod hopper_hooks;
 mod item_models;
+mod real_items;
 mod jei;
 mod recipes;
 mod recipes_data;
@@ -95,6 +98,8 @@ struct CreateState {
     goggles_hud: GogglesHudState,
     wearing_goggles: bool,
     tick_counter: u64,
+    arm_selection: arm_hooks::Selection,
+    hoppers: hopper_hooks::Hoppers,
     last_basin_bucket_tick: u64,
     camera_pos: Option<[i32; 3]>,
     last_scan_cell: Option<[i32; 3]>,
@@ -207,6 +212,9 @@ impl CreateState {
         } else if panel.board == value_settings::Board::Tunnel {
             let mode = tunnels::Mode::from_index(panel.hovered.value);
             self.pending_filters.push((panel.pos, funnel_hooks::FilterChange::TunnelMode(mode)));
+        } else if panel.board == value_settings::Board::Arm {
+            let mode = engine::mechanical_arm::SelectionMode::from_index(panel.hovered.value);
+            self.pending_filters.push((panel.pos, funnel_hooks::FilterChange::ArmMode(mode)));
         } else {
             self.kinetics.set_motor_rpm(panel.pos, panel.hovered.to_rpm());
             self.kinetics.recompute();
@@ -526,6 +534,35 @@ fn is_replaceable_state(s: &str) -> bool {
     )
 }
 
+/// `BlazeBurnerBlockEntity.tryUpdateFuel`: what an item burns as.
+fn burner_fuel(host: &dyn Host, item: mod_api::ItemKey, id: &str) -> Candidate {
+    if id == "create:blaze_cake" {
+        return Candidate { fuel: Fuel::Special, burn_time: 3200 };
+    }
+    let burn_time = host.item_burn_time(item).unwrap_or_else(|| match id {
+        "minecraft:coal" | "minecraft:charcoal" => 1600,
+        "minecraft:coal_block" => 16000,
+        "minecraft:blaze_rod" => 2400,
+        "minecraft:lava_bucket" => 20000,
+        s if s.ends_with("_planks") || s.ends_with("_log") => 300,
+        _ => 0,
+    });
+    if burn_time > 0 {
+        Candidate { fuel: Fuel::Normal, burn_time }
+    } else {
+        Candidate { fuel: Fuel::None, burn_time: 0 }
+    }
+}
+
+fn set_burner_heat(host: &mut dyn ServerHost, level: mod_api::LevelRef, pos: [i32; 3], heat: Heat) {
+    let Some(old) = belt_hooks::block_string(host, level, pos).filter(|s| s.starts_with("create:blaze_burner")) else {
+        return;
+    };
+    if let Some(new) = host.block_state_id(&replace_prop_in_state_str(&old, "blaze", heat_to_str(heat))) {
+        let _ = level.set_block(host, pos, new, BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS);
+    }
+}
+
 fn sync_burner_record(
     st: &mut CreateState,
     pos: [i32; 3],
@@ -686,6 +723,7 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     "create:speedometer",
     "create:mechanical_pump",
     crafter_hooks::ID,
+    arm_hooks::ID,
     vaults::ID,
 ];
 
@@ -933,6 +971,16 @@ impl BlockPart for CreatePlacementPart {
                     s = ns;
                 }
             }
+            arm_hooks::ID => {
+                // `ArmBlock.getStateForPlacement`
+                if let Ok(mut st) = state().lock() {
+                    st.arm_selection.place(dest);
+                }
+                let ceiling = if face == Dir::Down { "true" } else { "false" };
+                if let Ok(ns) = s.with(&meta, "ceiling", ceiling) {
+                    s = ns;
+                }
+            }
             crafter_hooks::ID => {
                 // `MechanicalCrafterBlock.getStateForPlacement`
                 let back = face.vector();
@@ -1047,8 +1095,13 @@ fn apply_block_change(
         tunnels::TunnelState::from_props(id, |key| new.property(meta, key).ok().flatten());
     let chute = chutes::ChuteState::from_props(id, |key| new.property(meta, key).ok().flatten());
     let crafter = crafter_hooks::layout_from(id, |key| new.property(meta, key).ok().flatten());
+    let ceiling = new.property(meta, "ceiling").ok().flatten();
+    let arm = (id == arm_hooks::ID).then_some(ceiling == Some("true"));
     if let Ok(mut st) = state().lock() {
         if dimension == LevelDimension::Overworld {
+            if let Some(held) = arm_hooks::set_state(&mut st, pos, arm) {
+                st.dropped_stacks.push((pos, held));
+            }
             if st.storage.crafters.set_state(pos, crafter) {
                 st.dropped_items.push((pos, HeldItem::new("create:crafter_slot_cover", 1)));
             }
@@ -1186,6 +1239,9 @@ fn adopt_block(
                 st.storage
                     .chutes
                     .set_state(pos, chutes::ChuteState::from_state(&s));
+                if p.id == arm_hooks::ID {
+                    let _ = arm_hooks::set_state(st, pos, Some(s.contains("ceiling=true")));
+                }
                 if let Some(axis) = vaults::axis_of(&s) {
                     st.storage.vaults.set_state(pos, Some(axis));
                 }
@@ -1261,6 +1317,7 @@ impl Hooks for CreateMod {
             let key = registrar.block_key(id);
             registrar.attach_block_part(key, "create_funnel", Arc::clone(&funnel));
         }
+        real_items::register(registrar);
         let tunnel: Arc<dyn BlockPart> = Arc::new(tunnel_hooks::TunnelPart);
         for id in tunnel_hooks::TUNNEL_BLOCKS {
             let key = registrar.block_key(id);
@@ -1366,6 +1423,7 @@ impl Hooks for CreateMod {
         let partial = st.server_clock.partial();
 
         // 1. Render all spinning Create kinetic machines & shafts with REAL world lighting!
+        st.models.real_items.frame();
         render::draw_kinetics(
             host,
             &st.models,
@@ -1393,11 +1451,13 @@ impl Hooks for CreateMod {
                 item_names,
                 kinetics,
                 storage,
+                arm_selection,
                 ..
             } = &mut *st;
             render::draw_saw_items(host, models, kinetics, storage, view, partial, event.draw);
             render::draw_deployer_items(host, models, item_names, kinetics, storage, view, partial, event.draw);
             render::draw_crafters(host, models, item_names, kinetics, storage, view, partial, event.draw);
+            render::draw_arms(host, models, item_names, kinetics, storage, arm_selection, view, partial, event.draw);
         }
         {
             let CreateState {
@@ -1634,6 +1694,17 @@ impl Hooks for CreateMod {
         Flow::Continue
     }
 
+    fn interaction_key_mapping_triggered(
+        &self,
+        host: &mut dyn ClientHost,
+        event: &mut mod_api::InteractionKeyMappingTriggeredEvent,
+    ) -> Flow {
+        if event.key == mod_api::InteractionKey::Attack && arm_hooks::left_click_client(host) {
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
     fn key_mapping_pre(
         &self,
         _host: &mut dyn ClientHost,
@@ -1711,11 +1782,11 @@ impl Hooks for CreateMod {
                 .unwrap_or(false)
             || host.is_key_down("key.mouse.right");
         let in_world = host.current_screen().is_none();
-        let holding_wrench = host
-            .local_held_stack(Hand::Main)
-            .and_then(|st| resolve_item_id(host, st.item()))
-            .as_deref()
-            == Some("create:wrench");
+        let held_id = host.local_held_stack(Hand::Main).and_then(|st| resolve_item_id(host, st.item()));
+        let holding_wrench = held_id.as_deref() == Some("create:wrench");
+        if let Ok(mut st) = state().lock() {
+            st.arm_selection.hold(held_id.as_deref() == Some(arm_hooks::ID));
+        }
 
         // Check if aiming directly at an active Creative Motor / Speed Controller Value Box!
         let aimed_box = if in_world && !holding_wrench {
@@ -1757,6 +1828,7 @@ impl Hooks for CreateMod {
                 .filter(|(_, funnel)| funnel.brass)
                 .map(|(pos, _)| pos)
                 .or_else(|| aimed_chute_slot(host))
+                .or_else(|| arm_hooks::aimed_slot(host).map(|(pos, ..)| pos))
                 .or_else(|| {
                     aimed_tunnel_slot(host)
                         .filter(|(_, slot)| *slot == tunnel_hooks::TunnelClick::Mode)
@@ -1881,9 +1953,17 @@ impl Hooks for CreateMod {
                 // `ValueSettingsClient.tick`
                 st.value_ui.filter_hold = None;
                 if aimed_filter == Some(pos) {
-                    let tunnel_mode = st.tunnels.get(pos).map(|t| t.mode);
+                    // The board of a brass tunnel or a Mechanical Arm, and what it is set to.
+                    let mode = st
+                        .tunnels
+                        .get(pos)
+                        .map(|t| (value_settings::Board::Tunnel, t.mode as i32))
+                        .or_else(|| {
+                            let arm = st.storage.arms.get(&pos)?;
+                            Some((value_settings::Board::Arm, arm.mode as i32))
+                        });
                     if !use_down {
-                        if tunnel_mode.is_some() {
+                        if mode.is_some() {
                             // `ScrollValueBehaviour` has no short interaction.
                         } else if let Some(player) = host.local_player() {
                             let change = funnel_hooks::FilterChange::Item {
@@ -1893,15 +1973,15 @@ impl Hooks for CreateMod {
                         }
                     } else if held_ticks < 5 {
                         st.value_ui.filter_hold = Some((pos, held_ticks + 1));
-                    } else if let Some(mode) = tunnel_mode {
+                    } else if let Some((board, value)) = mode {
                         st.value_ui.panel = Some(Panel {
                             pos,
-                            board: value_settings::Board::Tunnel,
+                            board,
                             label_width: 10.0,
                             ticks: 0,
                             hovered: Setting {
                                 row: 0,
-                                value: mode as i32,
+                                value,
                             },
                             sound_cooldown: 0,
                             saw_use_down: false,
@@ -2114,7 +2194,9 @@ impl Hooks for CreateMod {
             let panel = st.value_ui.panel.as_mut()?;
             if matches!(
                 panel.board,
-                value_settings::Board::Filter { .. } | value_settings::Board::Tunnel
+                value_settings::Board::Filter { .. }
+                    | value_settings::Board::Tunnel
+                    | value_settings::Board::Arm
             ) {
                 panel.hovered = panel.board.scrolled(panel.hovered, dy > 0.0, shift);
                 panel.cursor_moved = false;
@@ -2254,6 +2336,14 @@ impl Hooks for CreateMod {
                 let tip = if set { "Click with item to replace" } else { "Click with item to set" };
                 value_settings::draw_hover_tip(event.draw, &["Filter", tip]);
             }
+        }
+
+        // `ScrollOptionBehaviour` of a Mechanical Arm.
+        if s.starts_with(arm_hooks::ID)
+            && !host.is_key_down("key.keyboard.left.shift")
+            && arm_hooks::aimed_slot(host).is_some()
+        {
+            value_settings::draw_hover_tip(event.draw, &["Distribution Method", "Click and hold to edit"]);
         }
 
         // `EdgeInteractionRenderer`: a wrench on the edge between two crafters.
@@ -2559,12 +2649,17 @@ impl Hooks for CreateMod {
                             );
                         }
                         _ => {
+                            let lost = st.storage.arms.get(&bpos).is_some_and(|a| {
+                                a.inputs.is_empty() && a.outputs.is_empty()
+                            });
+                            let sneaking = host.is_key_down("key.keyboard.left.shift");
                             goggles_hud::draw_goggles_overlay(
                                 &mut st.goggles_hud,
                                 event.draw,
                                 goggles_key,
                                 &rec,
                                 wear,
+                                (lost && !sneaking).then_some(goggles_hud::ARM_HINT),
                             );
                         }
                     }
@@ -2633,6 +2728,17 @@ impl Hooks for CreateMod {
                 .and_then(|s| resolve_item_id(client, s.item()));
 
             if event.click.dimension == LevelDimension::Overworld {
+                if let Some(click) = arm_hooks::classify(
+                    client, level, &state_str, event.click.pos, held_id.as_deref(), sneaking, click_face, click_point,
+                ) {
+                    if click == arm_hooks::ArmClick::Mode {
+                        if let Ok(mut st) = state().lock() {
+                            st.value_ui.filter_hold.get_or_insert((event.click.pos, 0));
+                        }
+                    }
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
                 if let Some(click) = funnel_hooks::classify(
                     &state_str,
                     event.click.pos,
@@ -2877,6 +2983,13 @@ impl Hooks for CreateMod {
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
+            if let Some(click) = arm_hooks::classify(
+                &*server, level, &state_str, pos, held_id.as_deref(), sneaking, click_face, click_point,
+            ) {
+                arm_hooks::click_server(server, pos, &state_str, event.click.player, click);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
             if !sneaking && saw::hits_filter_slot(&state_str, pos, click_point) {
                 let player = event.click.player;
                 if let Ok(mut st) = state().lock() {
@@ -3082,34 +3195,7 @@ impl Hooks for CreateMod {
         if block_id == "create:blaze_burner" && !sneaking {
             if let (Some(item_key), Some(item_id)) = (held_key, held_id.as_deref()) {
                 let is_creative_cake = item_id == "create:creative_blaze_cake";
-                let candidate = if item_id == "create:blaze_cake" {
-                    Candidate {
-                        fuel: Fuel::Special,
-                        burn_time: 3200,
-                    }
-                } else {
-                    let furnace_time = server.item_burn_time(item_key).unwrap_or_else(|| {
-                        match item_id {
-                            "minecraft:coal" | "minecraft:charcoal" => 1600,
-                            "minecraft:coal_block" => 16000,
-                            "minecraft:blaze_rod" => 2400,
-                            "minecraft:lava_bucket" => 20000,
-                            s if s.ends_with("_planks") || s.ends_with("_log") => 300,
-                            _ => 0,
-                        }
-                    });
-                    if furnace_time > 0 {
-                        Candidate {
-                            fuel: Fuel::Normal,
-                            burn_time: furnace_time,
-                        }
-                    } else {
-                        Candidate {
-                            fuel: Fuel::None,
-                            burn_time: 0,
-                        }
-                    }
-                };
+                let candidate = burner_fuel(&*server, item_key, item_id);
 
                 if is_creative_cake || candidate.fuel != Fuel::None {
                     let above_basin = level
@@ -3635,6 +3721,20 @@ impl Hooks for CreateMod {
         }
     }
 
+    fn left_click_block(&self, host: &mut dyn ServerHost, event: &mut mod_api::LeftClickBlockEvent) -> Flow {
+        if let Some(level) = host.levels().list_levels().into_iter().next()
+            && arm_hooks::left_click(host, level, event.pos)
+        {
+            event.cancelled = true;
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    fn prepare_hopper_transfer(&self, _host: &mut dyn ServerHost, event: &mut mod_api::PrepareHopperTransferEvent) {
+        hopper_hooks::ready(event.pos);
+    }
+
     fn server_stopped(&self, _host: &mut dyn ServerHost, _event: &mut ServerStoppedEvent) {
         if let Ok(mut st) = state().lock() {
             st.forget_world();
@@ -3671,6 +3771,7 @@ impl CreateMod {
         let mut saw_writes = saw::SawWrites::default();
         let mut deployer_writes = deployer_hooks::DeployerWrites::default();
         let mut crafter_writes = crafter_hooks::CrafterWrites::default();
+        let mut arm_writes = arm_hooks::ArmWrites::default();
         let mut vault_writes = vault_hooks::VaultWrites::default();
         let mut fan_writes = fan_hooks::FanWrites::default();
         let mut crusher_writes = crusher::CrusherWrites::default();
@@ -4016,6 +4117,8 @@ impl CreateMod {
             // 10. Deployers.
             deployer_hooks::tick(host, overworld, &mut st, &mut deployer_writes);
             crafter_hooks::tick(host, overworld, &mut st, &mut crafter_writes);
+            arm_hooks::tick(host, overworld, &mut st, &mut arm_writes, &mut funnel_writes);
+            hopper_hooks::tick(host, overworld, &mut st);
             vault_hooks::tick(&mut st, &mut vault_writes);
 
             // 11. Encased Fans.
@@ -4694,27 +4797,14 @@ impl CreateMod {
         saw::apply_writes(host, overworld, saw_writes);
         deployer_hooks::apply_writes(host, overworld, deployer_writes);
         crafter_hooks::apply_writes(host, overworld, crafter_writes);
+        arm_hooks::apply_writes(host, overworld, arm_writes);
         vault_hooks::apply_writes(host, overworld, vault_writes);
         fan_hooks::apply_writes(host, overworld, fan_writes);
         crusher::apply_writes(host, overworld, crusher_writes);
         basin_hooks::apply_writes(host, overworld, basin_writes);
 
         for (bpos, new_heat) in burner_state_updates {
-            if let Some(bs) = overworld.block_state(host, bpos) {
-                if let Some(s) = host.block_state_string(bs) {
-                    if s.starts_with("create:blaze_burner") {
-                        let ns = replace_prop_in_state_str(&s, "blaze", heat_to_str(new_heat));
-                        if let Some(new_state) = host.block_state_id(&ns) {
-                            let _ = overworld.set_block(
-                                host,
-                                bpos,
-                                new_state,
-                                BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
-                            );
-                        }
-                    }
-                }
-            }
+            set_burner_heat(host, overworld, bpos, new_heat);
         }
 
         for ent in discards {
