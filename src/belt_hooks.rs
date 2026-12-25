@@ -384,7 +384,11 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
         block_string(self.host, self.level, pos).is_some_and(|s| {
             matches!(
                 parse_state_str(&s).id,
-                "create:depot" | "create:basin" | "create:millstone"
+                "create:depot"
+                    | "create:basin"
+                    | "create:millstone"
+                    | "create:chute"
+                    | "create:smart_chute"
             ) || FunnelState::from_state(&s).is_some()
         })
     }
@@ -419,6 +423,9 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
     }
 
     fn takes_from(&self, pos: Pos, _side: Dir) -> bool {
+        if let Some(chute) = self.storage.chutes.get(pos) {
+            return chute.open_to_input;
+        }
         block_string(self.host, self.level, pos).is_some_and(|s| takes_items(&s))
     }
 
@@ -442,6 +449,12 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
             );
         }
         let mut left = item.stack.clone();
+        if let Some(chute) = self.storage.chutes.get_mut(pos) {
+            if chute.open_to_input {
+                left.count -= chute.insert(&item.stack, simulate);
+            }
+            return left;
+        }
         let Some(id) = self.plain_id(&item.stack.payload).cloned() else {
             return left;
         };

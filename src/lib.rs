@@ -1,5 +1,7 @@
 mod belt_hooks;
 mod belts;
+mod chute_hooks;
+mod chutes;
 mod engine;
 mod frame_clock;
 mod funnel_hooks;
@@ -98,6 +100,10 @@ struct CreateState {
     dropped_stacks: Vec<([i32; 3], engine::transport::Stack<ItemStack>)>,
     /// Filter slot changes made on the client, applied by the next server tick.
     pending_filters: Vec<([i32; 3], funnel_hooks::FilterChange)>,
+    /// Items that just arrived in a chute, for a crumb on the client.
+    chute_crumbs: Vec<([i32; 3], ItemStack)>,
+    chute_random: belt_hooks::BeltRandom,
+    air_particle_key: Option<ParticleKey>,
     server_clock: frame_clock::ServerClock,
     smooth_time: frame_clock::SmoothTime,
 }
@@ -114,7 +120,8 @@ impl CreateState {
         let has_amount = self
             .funnels
             .get(pos)
-            .is_some_and(|f| f.count_visible(host, above_belt));
+            .is_some_and(|f| f.count_visible(host, above_belt))
+            || self.storage.chutes.get(pos).is_some_and(|c| c.count_visible());
         if has_amount && self.value_ui.filter_hold.is_none() {
             self.value_ui.filter_hold = Some((pos, 0));
         }
@@ -152,6 +159,20 @@ fn aimed_filter_slot(host: &dyn ClientHost) -> Option<([i32; 3], funnels::Funnel
     funnel
         .hits_slot(Dir::from_vector(hit.face)?, local)
         .then_some((pos, funnel))
+}
+
+/// The Smart Chute whose filter slot is under the crosshair.
+fn aimed_chute_slot(host: &dyn ClientHost) -> Option<[i32; 3]> {
+    let CrosshairTarget::Block {
+        pos, hit, state, ..
+    } = host.crosshair_target()?
+    else {
+        return None;
+    };
+    let chute = chutes::ChuteState::from_state(&host.block_state_string(state)?)?;
+    let pos = [pos.x, pos.y, pos.z];
+    let local = std::array::from_fn(|i| hit.point[i] - f64::from(pos[i]));
+    chute.hits_slot(Dir::from_vector(hit.face)?, local).then_some(pos)
 }
 
 /// The tunnel slot under the crosshair.
@@ -608,7 +629,12 @@ impl BlockPart for CreatePlacementPart {
             | "create:mechanical_saw"
             | "create:deployer"
             | "create:encased_fan" => {
-                let facing = if !sneaking {
+                let by_chute = (block == "create:encased_fan")
+                    .then(|| chute_hooks::fan_facing(level, dest, face))
+                    .flatten();
+                let facing = if let Some(facing) = by_chute {
+                    facing
+                } else if !sneaking {
                     engine::placement::preferred(ports)
                         .map(Dir::opposite)
                         .unwrap_or_else(|| look.opposite())
@@ -779,8 +805,12 @@ fn apply_block_change(
     let funnel = funnels::FunnelState::from_props(id, |key| new.property(meta, key).ok().flatten());
     let tunnel =
         tunnels::TunnelState::from_props(id, |key| new.property(meta, key).ok().flatten());
+    let chute = chutes::ChuteState::from_props(id, |key| new.property(meta, key).ok().flatten());
     if let Ok(mut st) = state().lock() {
         if dimension == LevelDimension::Overworld {
+            if let Some(held) = st.storage.chutes.set_state(pos, chute) {
+                st.dropped_stacks.push((pos, held));
+            }
             st.belts.set_state(pos, belt);
             st.funnels.set_state(pos, funnel);
             if let Some(held) = st.tunnels.set_state(pos, tunnel) {
@@ -887,6 +917,12 @@ impl Hooks for CreateMod {
             let key = registrar.block_key(id);
             registrar.attach_block_part(key, "create_tunnel", Arc::clone(&tunnel));
         }
+        let chute: Arc<dyn BlockPart> = Arc::new(chute_hooks::ChutePart);
+        for id in chute_hooks::CHUTE_BLOCKS {
+            let key = registrar.block_key(id);
+            registrar.attach_block_part(key, "create_chute", Arc::clone(&chute));
+        }
+        let air_key = registrar.particle_key("create:air");
         let flame_key = registrar.particle_key("minecraft:flame");
         let soul_key = registrar.particle_key("minecraft:soul_fire_flame");
         let splash_key = registrar.particle_key("minecraft:splash");
@@ -900,7 +936,18 @@ impl Hooks for CreateMod {
             st.cloud_particle_key = Some(cloud_key);
             st.smoke_particle_key = Some(smoke_key);
             st.dust_particle_key = Some(dust_key);
+            st.air_particle_key = Some(air_key);
         }
+    }
+
+    fn register_particle_providers(
+        &self,
+        _context: &RegistrationContext,
+        event: &mut mod_api::RegisterParticleProvidersEvent<'_>,
+    ) {
+        event
+            .providers
+            .register("create:air".to_owned(), Arc::new(chute_hooks::AirProvider));
     }
 
     fn standalone_models(
@@ -1004,6 +1051,16 @@ impl Hooks for CreateMod {
                 ..
             } = &mut *st;
             render::draw_tunnels(host, models, item_names, tunnels, view, partial, event.draw);
+        }
+        {
+            let CreateState {
+                models,
+                item_names,
+                storage,
+                ..
+            } = &mut *st;
+            let chutes = &storage.chutes;
+            render::draw_chutes(host, models, item_names, chutes, view, partial, event.draw);
         }
 
         // 2. Render animated Blazes, orbiting rods, and flames inside Blaze Burners!
@@ -1274,6 +1331,7 @@ impl Hooks for CreateMod {
             aimed_filter_slot(host)
                 .filter(|(_, funnel)| funnel.brass)
                 .map(|(pos, _)| pos)
+                .or_else(|| aimed_chute_slot(host))
                 .or_else(|| {
                     aimed_tunnel_slot(host)
                         .filter(|(_, slot)| *slot == tunnel_hooks::TunnelClick::Mode)
@@ -1290,9 +1348,15 @@ impl Hooks for CreateMod {
         let mut p_keys: [Option<ParticleKey>; 5] = [None; 5];
         let mut item_bursts: Vec<([f64; 3], String, u32, bool)> = Vec::new();
         let mut tick_seed: u64 = 0;
+        let mut puffs = chute_hooks::Puffs::default();
+        let mut air_key = None;
 
         if let Ok(mut st) = state().lock() {
             tick_seed = st.tick_counter;
+            air_key = st.air_particle_key;
+            if in_world {
+                puffs = chute_hooks::collect_puffs(host, &mut st);
+            }
             p_keys = [
                 st.cloud_particle_key,
                 st.splash_particle_key,
@@ -1420,16 +1484,24 @@ impl Hooks for CreateMod {
                             cursor_moved: false,
                         });
                         open_screen = true;
-                    } else if let Some(funnel) = st.funnels.get(pos) {
-                        let max = funnel.max_count(host) as i32;
+                    } else if let Some((max, count, up_to)) = st
+                        .funnels
+                        .get(pos)
+                        .map(|f| (f.max_count(host), f.count, f.up_to))
+                        .or_else(|| {
+                            let filter = &st.storage.chutes.get(pos)?.filter;
+                            Some((filter.max, filter.count, filter.up_to))
+                        })
+                    {
+                        let max = max as i32;
                         st.value_ui.panel = Some(Panel {
                             pos,
                             board: value_settings::Board::Filter { max },
                             label_width: 10.0,
                             ticks: 0,
                             hovered: Setting {
-                                row: i32::from(!funnel.up_to),
-                                value: (funnel.count as i32).min(max),
+                                row: i32::from(!up_to),
+                                value: (count as i32).min(max),
                             },
                             sound_cooldown: 0,
                             saw_use_down: false,
@@ -1512,6 +1584,8 @@ impl Hooks for CreateMod {
                 host.flame_particle(pos, soul);
             }
         }
+
+        puffs.emit(host, air_key);
 
         // Emit directional Encased Fan air/washing/blasting/smoking/haunting & Spout particles!
         for (pos, vel, kind) in env_particles {
@@ -1735,6 +1809,44 @@ impl Hooks for CreateMod {
                 }
                 return;
             }
+        }
+
+        // A Smart Chute's filter tips, or what goggles show of a chute.
+        if chutes::ChuteState::from_state(&s).is_some() {
+            let slot = !host.is_key_down("key.keyboard.left.shift")
+                && aimed_chute_slot(host).is_some();
+            if let Ok(mut st) = state().lock() {
+                let st = &mut *st;
+                let Some(chute) = st.storage.chutes.get(bpos) else {
+                    return;
+                };
+                if slot {
+                    let tip = if chute.filter.item.is_none() {
+                        "Click with item to set"
+                    } else {
+                        "Click with item to replace"
+                    };
+                    let mut tips = vec!["Filter", tip];
+                    if chute.count_visible() {
+                        tips.push("Click and hold for amount");
+                    }
+                    value_settings::draw_hover_tip(event.draw, &tips);
+                }
+                let item = chute.item.as_ref().map(|i| {
+                    let id = st.item_names.get(&i.payload.item());
+                    let name = id.map(|id| recipes::display_item_name(id));
+                    (name.unwrap_or_default(), i.count)
+                });
+                let lines = chute_hooks::goggle_lines(chute, item);
+                goggles_hud::draw_chute_goggles_overlay(
+                    &mut st.goggles_hud,
+                    event.draw,
+                    goggles_key,
+                    &lines,
+                    st.wearing_goggles,
+                );
+            }
+            return;
         }
 
         // The tunnel slots' tips, then what a brass tunnel is distributing.
@@ -2072,6 +2184,26 @@ impl Hooks for CreateMod {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
+                if let Some(click) = chute_hooks::classify(
+                    &state_str,
+                    event.click.pos,
+                    held_id.as_deref(),
+                    sneaking,
+                    click_face,
+                    click_point,
+                ) {
+                    if click == chute_hooks::ChuteClick::Filter {
+                        if let Ok(mut st) = state().lock() {
+                            st.start_filter_hold(client, event.click.pos);
+                        }
+                    }
+                    *event.cancellation_result = if click == chute_hooks::ChuteClick::Refuse {
+                        InteractionResult::Pass
+                    } else {
+                        InteractionResult::Success
+                    };
+                    return Flow::Cancel;
+                }
                 if let Some(click) = tunnel_hooks::classify(
                     &state_str,
                     event.click.pos,
@@ -2262,6 +2394,23 @@ impl Hooks for CreateMod {
                     click,
                 );
                 *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if let Some(click) = chute_hooks::classify(
+                &state_str,
+                pos,
+                held_id.as_deref(),
+                sneaking,
+                click_face,
+                click_point,
+            ) {
+                let player = event.click.player;
+                let used = chute_hooks::click_server(server, level, pos, &state_str, player, click);
+                *event.cancellation_result = if used {
+                    InteractionResult::Success
+                } else {
+                    InteractionResult::Pass
+                };
                 return Flow::Cancel;
             }
             if let Some(click) = tunnel_hooks::classify(
@@ -3197,6 +3346,7 @@ impl Hooks for CreateMod {
         let mut belt_writes = belt_hooks::BeltWrites::default();
         let mut funnel_writes = funnel_hooks::FunnelWrites::default();
         let mut tunnel_writes = tunnel_hooks::TunnelWrites::default();
+        let mut chute_writes = chute_hooks::ChuteWrites::default();
 
         // Snapshot all live dropped item entities ONCE for Basin pickup + Mechanical Press ground pressing!
         let world_items: Vec<(mod_api::EntityRef, ItemStack, [f64; 3])> = overworld
@@ -3257,6 +3407,9 @@ impl Hooks for CreateMod {
                                             .set_state(pos, funnels::FunnelState::from_state(&s));
                                         st.tunnels
                                             .set_state(pos, tunnels::TunnelState::from_state(&s));
+                                        st.storage
+                                            .chutes
+                                            .set_state(pos, chutes::ChuteState::from_state(&s));
                                         if p.id == "create:basin" {
                                             st.known_basins.insert(pos);
                                         } else if p.id == "create:millstone" {
@@ -3299,6 +3452,7 @@ impl Hooks for CreateMod {
                                         st.burners.remove(&pos);
                                         st.funnels.set_state(pos, None);
                                         st.tunnels.set_state(pos, None);
+                                        st.storage.chutes.set_state(pos, None);
                                     }
                                 }
                             }
@@ -3579,6 +3733,14 @@ impl Hooks for CreateMod {
                 &world_items,
                 &mut absorbed_indices,
                 &mut funnel_writes,
+            );
+            chute_hooks::tick_chutes(
+                host,
+                overworld,
+                &mut st,
+                &world_items,
+                &mut absorbed_indices,
+                &mut chute_writes,
             );
             // Kept for after the lock: `finish_deferring`.
 
@@ -4808,6 +4970,7 @@ impl Hooks for CreateMod {
         finish_deferring(host);
         belt_hooks::apply_writes(host, overworld, belt_writes);
         funnel_hooks::apply_writes(host, overworld, funnel_writes);
+        chute_hooks::apply_writes(host, overworld, chute_writes);
         tunnel_hooks::apply_writes(host, overworld, tunnel_writes);
 
         for (bid, bpos, stage) in break_progress_writes {

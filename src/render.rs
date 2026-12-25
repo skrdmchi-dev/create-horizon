@@ -2154,6 +2154,98 @@ pub fn draw_funnels(
     }
 }
 
+/// `ChuteRenderer`, `SmartChuteRenderer` and the Smart Chute's filter slots.
+pub fn draw_chutes(
+    host: &dyn ClientHost,
+    models: &mut CreateModels,
+    names: &HashMap<mod_api::ItemKey, String>,
+    chutes: &crate::chute_hooks::Chutes,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    use crate::chutes::ChuteState;
+    let level = host.client_session().client_level();
+    let mut batches: Vec<(ModelRef, Vec<ModelInstance>)> = Vec::new();
+    let mut push = |model: ModelRef, instance: ModelInstance| {
+        match batches.iter_mut().find(|(m, _)| *m == model) {
+            Some((_, list)) => list.push(instance),
+            None => batches.push((model, vec![instance])),
+        }
+    };
+    let mut quads = Vec::new();
+    for (pos, chute) in chutes.iter() {
+        let away: f64 = (0..3)
+            .map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2))
+            .sum();
+        if away > 64.0 * 64.0 {
+            continue;
+        }
+        let at = chute.drawn_at(partial);
+        let item = chute.item.as_ref().filter(|_| chute.shows_item(at));
+        if let Some(id) = item.and_then(|i| names.get(&i.payload.item())) {
+            let light = sample_light(host, level, pos);
+            let pose = Pose::IDENTITY
+                .translate([0.5, at, 0.5])
+                .scale(0.5)
+                .rotate(Axis::X, at * 180.0)
+                .rotate(Axis::Y, at * 180.0);
+            match models.item_model(host, id) {
+                (flat, Some(model)) => {
+                    // The model's FIXED display.
+                    let pose = if flat {
+                        pose.rotate(Axis::Y, 180.0).rotate(Axis::X, 90.0)
+                    } else {
+                        pose.scale(0.5)
+                    };
+                    let pose = pose.translate([-0.5; 3]);
+                    push(model, make_instance(pos, pose.transform(), light));
+                }
+                _ => push_filter_box(&mut quads, pos, pose, id),
+            }
+        }
+
+        let filter = chute.filter.item.as_ref().filter(|_| chute.state.smart && away <= 100.0);
+        if let Some(id) = filter.and_then(|f| names.get(&f.item())) {
+            let light = sample_light(host, level, pos);
+            let (flat, model) = models.item_model(host, id);
+            for side in crate::tunnels::HORIZONTAL {
+                let slot = slot_pose(ChuteState::slot(side));
+                match model {
+                    Some(model) => {
+                        let pose = filter_pose(slot, flat);
+                        push(model, make_instance(pos, pose.transform(), light));
+                    }
+                    None => push_filter_box(&mut quads, pos, slot, id),
+                }
+            }
+        }
+    }
+    for (model, instances) in batches {
+        let _ = draw.draw_model_instances(model, &instances);
+    }
+
+    if let Some(mod_api::CrosshairTarget::Block { pos, hit, .. }) = host.crosshair_target() {
+        let pos = [pos.x, pos.y, pos.z];
+        let side = Dir::from_vector(hit.face).filter(|d| d.axis() != Axis::Y);
+        let smart = chutes.get(pos).filter(|c| c.state.smart);
+        if let (Some(chute), Some(side), false) =
+            (smart, side, host.is_key_down("key.keyboard.left.shift"))
+        {
+            let pose = slot_pose(ChuteState::slot(side));
+            let local = std::array::from_fn(|i| hit.point[i] - f64::from(pos[i]));
+            let filter = chute.filter.item.as_ref();
+            if chute.state.hits_slot(side, local) {
+                push_slot_corners(&mut quads, pos, pose, filter.is_some());
+            }
+            push_slot_label(host, pos, pose, filter, &chute.count_label(), &mut quads);
+        }
+    }
+    if !quads.is_empty() {
+        let _ = draw.quads(&quads);
+    }
+}
+
 /// `FlapStuffs.renderFlaps`: the four strips of a flap on the `facing` side of a block.
 fn flap_poses(facing: Dir, flapness: f32, pivot_z: f32, offset: f32) -> [Pose; 4] {
     let pivot = [0.0, 10.0 / 16.0, pivot_z];
@@ -2359,15 +2451,26 @@ fn draw_targeted_slot(
     if funnel.state.hits_slot(side, local) {
         push_slot_corners(quads, pos, pose, funnel.filter.is_some());
     }
-
     let label = funnel.count_label(host, above_belt([pos[0], pos[1] - 1, pos[2]]));
+    push_slot_label(host, pos, pose, funnel.filter.as_ref(), &label, quads);
+}
+
+/// The amount of `ValueBox.ItemValueBox`.
+fn push_slot_label(
+    host: &dyn ClientHost,
+    pos: [i32; 3],
+    pose: Pose,
+    filter: Option<&ItemStack>,
+    label: &str,
+    quads: &mut Vec<WorldQuad>,
+) {
     if label.is_empty() {
         return;
     }
     let star = label == "*";
     let width = if star { 4.0 } else { 6.0 * label.len() as f32 };
-    let block_item = funnel.filter.as_ref().is_some_and(|f| host.item_block(f.item()).is_some());
-    let (mut x, mut y, z, scale) = match (&funnel.filter, block_item) {
+    let block_item = filter.is_some_and(|f| host.item_block(f.item()).is_some());
+    let (mut x, mut y, z, scale) = match (filter, block_item) {
         (None, _) => (17.5 - width - 15.0, -6.0, 7.0 - 2.75, 1.65),
         (Some(_), true) => (17.5 - width - 7.0, 5.0, 17.25, 1.5),
         (Some(_), false) => (17.5 - width - 7.0, 5.0, 7.0, 1.5),

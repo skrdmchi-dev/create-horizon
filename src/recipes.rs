@@ -188,6 +188,7 @@ pub struct MachineStorage {
     pub fluid_tanks: HashMap<BlockKey3, FluidContainerState>,
     pub spouts: HashMap<BlockKey3, SpoutState>,
     pub deployers: HashMap<BlockKey3, DeployerState>,
+    pub chutes: crate::chutes::Chutes<mod_api::ItemStack>,
 }
 
 /// Spout filling recipes (`SpoutBlockEntity` + `FillingBySpout` — e.g. Lava + Blaze Cake Base -> Blaze Cake!)

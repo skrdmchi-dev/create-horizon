@@ -245,6 +245,16 @@ pub fn draw_tunnel_goggles_overlay(
     render_goggle_box(hud, draw, goggles_item, &lines);
 }
 
+pub fn draw_chute_goggles_overlay(
+    hud: &mut GogglesHudState,
+    draw: &mut dyn DrawContext,
+    goggles_item: Option<ItemKey>,
+    lines: &[Vec<(String, u32)>],
+    wearing_goggles: bool,
+) {
+    render_goggle_box(hud, draw, goggles_item, if wearing_goggles { lines } else { &[] });
+}
+
 /// Exact 1:1 Create `IHaveGoggleInformation.containedFluidTooltip` for Fluid Tanks, Item Drains, Spouts!
 pub fn draw_fluid_container_goggles_overlay(
     hud: &mut GogglesHudState,

@@ -329,10 +329,11 @@ enum Place {
     Basin,
     Millstone,
     Belt,
+    Chute,
 }
 
 /// What a funnel hangs on, as `InvManipulationBehaviour` reaches it.
-struct Target<'a> {
+pub struct Target<'a> {
     host: &'a mut dyn ServerHost,
     storage: &'a mut MachineStorage,
     belts: Option<&'a mut BeltWorld<ItemStack>>,
@@ -349,7 +350,8 @@ struct Target<'a> {
 const BASIN_SLOTS: usize = 9;
 
 impl<'a> Target<'a> {
-    fn find(
+    #[allow(clippy::too_many_arguments)]
+    pub fn find(
         host: &'a mut dyn ServerHost,
         level: LevelRef,
         storage: &'a mut MachineStorage,
@@ -365,6 +367,7 @@ impl<'a> Target<'a> {
             "create:depot" => Place::Depot,
             "create:basin" => Place::Basin,
             "create:millstone" => Place::Millstone,
+            "create:chute" | "create:smart_chute" => Place::Chute,
             "create:belt" => {
                 belts.as_ref()?;
                 Place::Belt
@@ -416,7 +419,7 @@ impl<'a> Target<'a> {
         }
     }
 
-    fn finish(self) {
+    pub fn finish(self) {
         match self.place {
             // Committing a transaction saves the container but leaves comparators asleep.
             Place::Container(_) => {
@@ -450,7 +453,7 @@ impl Slots<ItemStack> for Target<'_> {
     fn slots(&mut self) -> usize {
         match &self.place {
             Place::Container(items) => items.size(self.host),
-            Place::Depot | Place::Belt => 1,
+            Place::Depot | Place::Belt | Place::Chute => 1,
             Place::Basin => self
                 .storage
                 .basins
@@ -473,6 +476,7 @@ impl Slots<ItemStack> for Target<'_> {
                 })
             }
             Place::Belt => self.belts.as_ref()?.stack_at(self.pos),
+            Place::Chute => self.storage.chutes.get(self.pos)?.item.clone(),
             _ => {
                 let held = self.held(slot).filter(|h| h.count > 0)?;
                 let count = held.count;
@@ -500,6 +504,11 @@ impl Slots<ItemStack> for Target<'_> {
                 .belts
                 .as_mut()
                 .map_or(0, |b| b.extract(self.pos, amount, simulate)),
+            Place::Chute => self
+                .storage
+                .chutes
+                .get_mut(self.pos)
+                .map_or(0, |c| c.extract(amount, simulate)),
             // `MillstoneInventoryHandler`: nothing comes out of the input.
             Place::Millstone if slot == 0 => 0,
             _ => {
@@ -542,6 +551,11 @@ impl Slots<ItemStack> for Target<'_> {
             Place::Belt => self.belts.as_mut().map_or(0, |b| {
                 stack.count - b.insert_item(self.pos, stack.clone(), self.angle, simulate).count
             }),
+            Place::Chute => self
+                .storage
+                .chutes
+                .get_mut(self.pos)
+                .map_or(0, |c| c.insert(stack, simulate)),
             Place::Depot => {
                 let free = self.held(0).is_none_or(|h| h.count == 0);
                 let Some(id) = self.plain_id(&stack.payload).filter(|_| free) else {
@@ -1252,6 +1266,16 @@ fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut Funne
                     }
                     continue;
                 }
+                if let Some(chute) = st.storage.chutes.get_mut(pos).filter(|c| c.state.smart) {
+                    let filter = &mut chute.filter;
+                    filter.max = crate::chute_hooks::max_count(host, held.as_ref());
+                    filter.item = held;
+                    if !filter.up_to && filter.item.is_some() {
+                        filter.count = filter.count.min(filter.max);
+                    }
+                    writes.filter_sounds.push(pos);
+                    continue;
+                }
                 let Some(funnel) = st.funnels.0.get_mut(&pos) else {
                     continue;
                 };
@@ -1268,6 +1292,15 @@ fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut Funne
                 }
             }
             FilterChange::Amount { count, up_to } => {
+                if let Some(chute) = st.storage.chutes.get_mut(pos).filter(|c| c.state.smart) {
+                    let filter = &mut chute.filter;
+                    if (filter.count, filter.up_to) != (count, up_to) {
+                        writes.amount_sounds.push(pos);
+                        filter.count = count.clamp(1, filter.max);
+                        filter.up_to = up_to;
+                    }
+                    continue;
+                }
                 if let Some(funnel) = st
                     .funnels
                     .0

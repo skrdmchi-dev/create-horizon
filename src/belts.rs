@@ -646,6 +646,27 @@ impl<T: Clone + PartialEq + SameItem> BeltWorld<T> {
         taken
     }
 
+    /// `handleCenteredProcessingOnAllItems(.5f, ...)` as an upward chute uses it: takes the first
+    /// stack that passes.
+    pub fn take_centred(&mut self, pos: Pos, test: &dyn Fn(&T) -> bool) -> Option<Stack<T>> {
+        let (controller, segment) = self.index.get(&pos).copied()?;
+        let chain = self.chains.get_mut(&controller)?;
+        let mut taken = None;
+        chain
+            .inventory
+            .apply_to_each_within(segment as f32 + 0.5, 0.5, |item| {
+                if taken.is_some() || !test(&item.stack.payload) {
+                    return None;
+                }
+                taken = Some(item.stack.clone());
+                Some(TransportedResult::Convert {
+                    outputs: Vec::new(),
+                    held: None,
+                })
+            });
+        taken
+    }
+
     /// `BeltBlockEntity.tick` for every controller.
     pub fn tick(
         &mut self,
