@@ -1,8 +1,15 @@
 {
-  "template": "minecraft:gold_block",
+  "template": "minecraft:glass",
   "item": true,
   "properties": {
-    "occludes": false
+    "occludes": false,
+    "hardness": 3.0,
+    "explosion_resistance": 6.0,
+    "requires_tool": true,
+    "instrument": "BELL",
+    "map_color": 40,
+    "sounds": "minecraft:gold_block",
+    "skip_same_block_faces": false
   },
   "state_properties": {
     "ceiling": {

@@ -64,6 +64,16 @@
     "create:brass_casing",
     "create:copper_casing",
     "create:mechanical_crafter",
-    "create:flywheel"
+    "create:flywheel",
+    "create:display_link",
+    "create:mechanical_arm",
+    "create:portable_fluid_interface",
+    "create:wooden_bracket",
+    "create:content_observer",
+    "create:stockpile_switch",
+    "create:cuckoo_clock",
+    "create:mysterious_cuckoo_clock",
+    "create:stock_ticker",
+    "create:rotation_speed_controller"
   ]
 }

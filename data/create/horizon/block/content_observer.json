@@ -1,9 +1,15 @@
 {
-  "template": "minecraft:gold_block",
+  "template": "minecraft:glass",
   "item": true,
   "properties": {
     "hardness": 1.5,
-    "explosion_resistance": 6.0
+    "explosion_resistance": 6.0,
+    "requires_tool": true,
+    "instrument": "BASEDRUM",
+    "map_color": 48,
+    "sounds": "minecraft:andesite",
+    "occludes": false,
+    "skip_same_block_faces": false
   },
   "state_properties": {
     "facing": {

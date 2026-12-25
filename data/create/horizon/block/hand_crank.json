@@ -1,11 +1,16 @@
 {
-  "template": "minecraft:mangrove_roots",
+  "template": "minecraft:glass",
   "item": true,
   "properties": {
-    "hardness": 1.5,
+    "hardness": 2.0,
+    "explosion_resistance": 2.0,
+    "occludes": false,
+    "instrument": "BASS",
+    "map_color": 34,
     "sounds": "minecraft:stripped_spruce_wood",
     "render_shape": "ENTITYBLOCK_ANIMATED",
-    "occludes": false
+    "ignited_by_lava": true,
+    "skip_same_block_faces": false
   },
   "state_properties": {
     "facing": {
@@ -18,6 +23,9 @@
         "west",
         "east"
       ]
+    },
+    "waterlogged": {
+      "type": "boolean"
     }
   },
   "default_state": {

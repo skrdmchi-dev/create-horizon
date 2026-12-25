@@ -1,10 +1,15 @@
 {
-  "template": "minecraft:oak_planks",
+  "template": "minecraft:glass",
   "item": true,
   "properties": {
-    "hardness": 1.5,
-    "explosion_resistance": 6.0,
-    "occludes": false
+    "hardness": 0.0,
+    "explosion_resistance": 0.0,
+    "occludes": false,
+    "requires_tool": false,
+    "instrument": "HARP",
+    "map_color": 0,
+    "sounds": "minecraft:scaffolding",
+    "skip_same_block_faces": false
   },
   "state_properties": {
     "axis_along_first": {

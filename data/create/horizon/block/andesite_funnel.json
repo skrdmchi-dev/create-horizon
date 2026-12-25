@@ -7,7 +7,9 @@
     "hardness": 1.5,
     "explosion_resistance": 6.0,
     "map_color": 11,
-    "sounds": "minecraft:andesite"
+    "sounds": "minecraft:andesite",
+    "instrument": "BASEDRUM",
+    "skip_same_block_faces": false
   },
   "state_properties": {
     "facing": {

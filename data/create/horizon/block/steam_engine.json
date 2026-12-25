@@ -1,8 +1,15 @@
 {
-  "template": "minecraft:copper_block",
+  "template": "minecraft:glass",
   "item": true,
   "properties": {
-    "occludes": false
+    "occludes": false,
+    "hardness": 3.0,
+    "explosion_resistance": 6.0,
+    "requires_tool": true,
+    "instrument": "HARP",
+    "map_color": 15,
+    "sounds": "minecraft:copper_block",
+    "skip_same_block_faces": false
   },
   "state_properties": {
     "face": {

@@ -1,10 +1,15 @@
 {
-  "template": "minecraft:oak_planks",
+  "template": "minecraft:glass",
   "item": true,
   "properties": {
     "hardness": 1.5,
     "explosion_resistance": 6.0,
-    "occludes": false
+    "occludes": false,
+    "requires_tool": true,
+    "instrument": "BASEDRUM",
+    "map_color": 11,
+    "sounds": "minecraft:andesite",
+    "skip_same_block_faces": false
   },
   "shapes": {
     "default": [

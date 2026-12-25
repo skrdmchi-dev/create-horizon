@@ -1,12 +1,15 @@
 {
-  "template": "minecraft:gold_block",
+  "template": "minecraft:glass",
   "item": true,
   "properties": {
     "hardness": 3.0,
     "explosion_resistance": 6.0,
     "occludes": false,
     "requires_tool": true,
-    "sounds": "minecraft:netherite_block"
+    "sounds": "minecraft:netherite_block",
+    "instrument": "BELL",
+    "map_color": 21,
+    "skip_same_block_faces": false
   },
   "state_properties": {
     "facing": {

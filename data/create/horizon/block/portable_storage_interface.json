@@ -1,12 +1,15 @@
 {
-  "template": "minecraft:stone",
+  "template": "minecraft:glass",
   "item": true,
   "properties": {
     "hardness": 1.5,
-    "explosion_resistance": 6,
+    "explosion_resistance": 6.0,
     "occludes": false,
     "requires_tool": true,
-    "sounds": "minecraft:andesite"
+    "sounds": "minecraft:andesite",
+    "instrument": "BASEDRUM",
+    "map_color": 34,
+    "skip_same_block_faces": false
   },
   "state_properties": {
     "facing": {
