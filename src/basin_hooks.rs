@@ -66,17 +66,17 @@ const FILLING: &[(&str, &str, u32, &str)] = &[
     ("minecraft:bread", "minecraft:milk", 250, "create:sweet_roll"),
 ];
 
-fn emptied(item: &str) -> Option<&'static (&'static str, &'static str, &'static str, u32)> {
+pub fn emptied(item: &str) -> Option<&'static (&'static str, &'static str, &'static str, u32)> {
     EMPTYING.iter().find(|e| e.0 == item)
 }
 
 /// What `item` becomes when filled, and with how much. `GenericItemFilling`.
-fn filled(item: &str, fluid: &str) -> Option<(&'static str, u32)> {
+pub fn filled(item: &str, fluid: &str) -> Option<(&'static str, u32)> {
     let back = EMPTYING.iter().find(|e| e.1 == item && e.2 == fluid).map(|e| (e.0, e.3));
     back.or_else(|| FILLING.iter().find(|f| f.0 == item && f.1 == fluid).map(|f| (f.3, f.2)))
 }
 
-fn can_be_filled(item: &str) -> bool {
+pub fn can_be_filled(item: &str) -> bool {
     EMPTYING.iter().any(|e| e.1 == item) || FILLING.iter().any(|f| f.0 == item)
 }
 

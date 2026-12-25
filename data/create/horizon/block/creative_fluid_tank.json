@@ -7,6 +7,9 @@
     "occludes": false
   },
   "state_properties": {
+    "top": {
+      "type": "boolean"
+    },
     "bottom": {
       "type": "boolean"
     },
@@ -15,20 +18,42 @@
       "values": [
         "plain",
         "window",
-        "window_ne",
         "window_nw",
-        "window_se",
-        "window_sw"
+        "window_sw",
+        "window_ne",
+        "window_se"
       ]
     },
-    "top": {
-      "type": "boolean"
+    "create_light": {
+      "type": "enum",
+      "values": [
+        "0",
+        "1",
+        "12"
+      ]
+    },
+    "create_connections": {
+      "type": "enum",
+      "values": [
+        "0",
+        "5",
+        "6",
+        "7",
+        "9",
+        "10",
+        "11",
+        "13",
+        "14",
+        "15"
+      ]
     }
   },
   "default_state": {
-    "bottom": "false",
-    "shape": "plain",
-    "top": "false"
+    "top": "true",
+    "bottom": "true",
+    "shape": "window",
+    "create_light": "0",
+    "create_connections": "0"
   },
   "shapes": {
     "default": [
@@ -53,5 +78,15 @@
         1
       ]
     ]
+  },
+  "state_light": {
+    "properties": [
+      "create_light"
+    ],
+    "values": {
+      "0": 0,
+      "1": 1,
+      "12": 12
+    }
   }
 }

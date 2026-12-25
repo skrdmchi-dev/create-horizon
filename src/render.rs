@@ -95,6 +95,7 @@ pub struct CreateModels {
     pub blaze_super_rods_small: Option<ModelRef>,
     pub blaze_super_rods_large: Option<ModelRef>,
     pub blaze_flame: Option<ModelRef>,
+    pub fluid_tiles: crate::tank_hooks::Tiles,
     pub fluid_water: Option<ModelRef>,
     pub fluid_lava: Option<ModelRef>,
     pub fluid_chocolate: Option<ModelRef>,
@@ -159,6 +160,7 @@ pub fn belt_model_ids() -> Vec<String> {
         ids.push(format!("create:block/belt/{part}"));
         ids.extend((0..BELT_SCROLL_FRAMES).map(|f| format!("create:block/belt_scroll/{part}/{f}")));
     }
+    ids.extend(crate::tank_hooks::TILES.iter().flat_map(|t| crate::tank_hooks::tile_ids(t.1)));
     for (side, tiles) in CRAFTER_SIDES {
         ids.extend((0..tiles).map(|t| format!("create:block/mechanical_crafter/connected/{side}_{t}")));
     }
@@ -438,6 +440,8 @@ impl CreateModels {
         self.blaze_super_rods_small = get("create:block/blaze_burner/superheated_rods_small");
         self.blaze_super_rods_large = get("create:block/blaze_burner/superheated_rods_large");
         self.blaze_flame = get("create:block/blaze_burner/flame");
+        self.fluid_tiles =
+            crate::tank_hooks::TILES.iter().map(|t| crate::tank_hooks::tile_ids(t.1).map(|id| get(&id)).collect()).collect();
         self.fluid_water = get("create:block/fluid_surface/water");
         self.fluid_lava = get("create:block/fluid_surface/lava");
         self.fluid_chocolate = get("create:block/fluid_surface/chocolate");
@@ -565,7 +569,7 @@ fn horizontal_yaw_deg(facing: Dir) -> f32 {
 
 /// Sample real Minecraft block + sky light from the client level so spinning machines match
 /// ambient day/night/torch lighting instead of glowing `FULL_BRIGHT` at night!
-fn sample_light(host: &dyn ClientHost, level: Option<LevelRef>, pos: [i32; 3]) -> LightCoords {
+pub fn sample_light(host: &dyn ClientHost, level: Option<LevelRef>, pos: [i32; 3]) -> LightCoords {
     let Some(lvl) = level else {
         return LightCoords::FULL_BRIGHT;
     };
@@ -1423,74 +1427,7 @@ pub fn draw_storage_contents(
         }
     }
 
-    // Render animated fluid visible through Fluid Tank glass windows (BUG-08: supports multi-block
-    // stacked columns so liquid rises smoothly from bottom to top across merged glass walls!)
-    let mut visited_tanks = std::collections::HashSet::new();
-    for (&pos, tank) in &storage.fluid_tanks {
-        if visited_tanks.contains(&pos) {
-            continue;
-        }
-        // Creative Fluid Tanks render individually; normal Fluid Tanks merge vertically
-        if tank.creative {
-            visited_tanks.insert(pos);
-            if let Some((fluid_id, amt)) = &tank.fluid {
-                if *amt > 0 {
-                    let xf = [
-                        0.92, 0.0, 0.0, 0.04,
-                        0.0,  0.86, 0.0, 0.07,
-                        0.0,  0.0, 0.92, 0.04,
-                    ];
-                    let fl = sample_light(host, client_level, pos);
-                    push_fluid_box(pos, fluid_id, xf, fl);
-                }
-            }
-            continue;
-        }
-        // Walk down to the bottom of the vertical tank column
-        let mut bot = pos;
-        while let Some(below) = storage.fluid_tanks.get(&[bot[0], bot[1] - 1, bot[2]]) {
-            if below.creative {
-                break;
-            }
-            bot[1] -= 1;
-        }
-        let mut height = 0i32;
-        let mut total_mb = 0u32;
-        let mut col_fluid: Option<String> = None;
-        loop {
-            let p = [bot[0], bot[1] + height, bot[2]];
-            let Some(t) = storage.fluid_tanks.get(&p) else {
-                break;
-            };
-            if t.creative {
-                break;
-            }
-            visited_tanks.insert(p);
-            if let Some((fid, amt)) = &t.fluid {
-                if *amt > 0 {
-                    total_mb = total_mb.saturating_add(*amt);
-                    if col_fluid.is_none() {
-                        col_fluid = Some(fid.clone());
-                    }
-                }
-            }
-            height += 1;
-        }
-        if let Some(fluid_id) = col_fluid {
-            if total_mb > 0 && height > 0 {
-                let cap = (height as u32) * 8000;
-                let frac = (total_mb as f32 / cap as f32).clamp(0.04, 1.0);
-                let total_h = (height as f32 - 0.14) * frac;
-                let xf = [
-                    0.92, 0.0, 0.0, 0.04,
-                    0.0,  total_h, 0.0, 0.07,
-                    0.0,  0.0, 0.92, 0.04,
-                ];
-                let fl = sample_light(host, client_level, bot);
-                push_fluid_box(bot, &fluid_id, xf, fl);
-            }
-        }
-    }
+    crate::tank_hooks::draw(host, &models.fluid_tiles, &storage.tanks, partial, draw);
 
     // Render Spout fluid window, animated extending nozzle & liquid pouring stream (BUG-11!)
     let mut spout_tops = Vec::new();

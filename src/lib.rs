@@ -34,6 +34,8 @@ mod render;
 mod saw;
 mod saw_recipes;
 mod value_settings;
+mod tank_hooks;
+mod tanks;
 mod vault_hooks;
 mod vaults;
 mod world_kinetics;
@@ -91,7 +93,7 @@ struct CreateState {
     crit_particle_key: Option<ParticleKey>,
     piston_cooldowns: HashMap<[i32; 3], u32>,
     moving_pistons: HashMap<[i32; 3], MovingPiston>,
-    pending_tank_sync: HashSet<[i32; 3]>,
+    placing_tanks: Vec<tank_hooks::Placing>,
     item_names: HashMap<ItemKey, String>,
     models: CreateModels,
     value_ui: ValueUiState,
@@ -171,7 +173,8 @@ impl CreateState {
         crusher::forget_world();
         self.piston_cooldowns.clear();
         self.moving_pistons.clear();
-        self.pending_tank_sync.clear();
+        self.placing_tanks.clear();
+        tank_hooks::forget_world();
         self.last_scan_cell = None;
         self.pending_scans.clear();
         self.belts = belts::BeltWorld::default();
@@ -1083,7 +1086,6 @@ fn apply_block_change(
     let extension = new.property(meta, "extension").ok().flatten();
     let blaze = new.property(meta, "blaze").ok().flatten();
     let axis_along_first = new.property(meta, "axis_along_first").ok().flatten();
-    let old_id = meta.name(old.block()).ok();
     // The rest of the mod only simulates the first level, so belts do too.
     let belt = if id == "create:belt" {
         belts::BeltSegment::from_props(|key| new.property(meta, key).ok().flatten())
@@ -1105,6 +1107,7 @@ fn apply_block_change(
             if st.storage.crafters.set_state(pos, crafter) {
                 st.dropped_items.push((pos, HeldItem::new("create:crafter_slot_cover", 1)));
             }
+            st.storage.tanks.set_state(pos, tanks::kind(id));
             let vault = (id == vaults::ID).then(|| axis_from_str(axis.as_deref().unwrap_or("z")));
             let held = st.storage.vaults.set_state(pos, vault);
             st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
@@ -1132,11 +1135,6 @@ fn apply_block_change(
             extension,
             axis_along_first,
         );
-        if id == "create:fluid_tank" || old_id == Some("create:fluid_tank") {
-            st.pending_tank_sync.insert(pos);
-            st.pending_tank_sync.insert([pos[0], pos[1] - 1, pos[2]]);
-            st.pending_tank_sync.insert([pos[0], pos[1] + 1, pos[2]]);
-        }
         if id != "create:depot" {
             let held = st.storage.depots.remove(&pos).into_iter();
             let outputs = st.storage.depot_outputs.remove(&pos).unwrap_or_default();
@@ -1158,20 +1156,6 @@ fn apply_block_change(
         }
         if id != "create:item_drain" {
             st.storage.drains.remove(&pos);
-        }
-        if id == "create:fluid_tank" {
-            st.storage
-                .fluid_tanks
-                .entry(pos)
-                .or_insert_with(|| FluidContainerState::new(8000));
-        } else if id == "create:creative_fluid_tank" {
-            st.storage.fluid_tanks.entry(pos).or_insert_with(|| {
-                let mut c = FluidContainerState::new(8000);
-                c.creative = true;
-                c
-            });
-        } else {
-            st.storage.fluid_tanks.remove(&pos);
         }
         if id == "create:spout" {
             st.storage.spouts.entry(pos).or_default();
@@ -1242,6 +1226,7 @@ fn adopt_block(
                 if p.id == arm_hooks::ID {
                     let _ = arm_hooks::set_state(st, pos, Some(s.contains("ceiling=true")));
                 }
+                st.storage.tanks.set_state(pos, tanks::kind(&s));
                 if let Some(axis) = vaults::axis_of(&s) {
                     st.storage.vaults.set_state(pos, Some(axis));
                 }
@@ -1252,18 +1237,6 @@ fn adopt_block(
                     st.known_basins.insert(pos);
                 } else if p.id == "create:millstone" {
                     st.known_millstones.insert(pos);
-                } else if p.id == "create:fluid_tank" {
-                    st.storage
-                        .fluid_tanks
-                        .entry(pos)
-                        .or_insert_with(|| FluidContainerState::new(8000));
-                    st.pending_tank_sync.insert(pos);
-                } else if p.id == "create:creative_fluid_tank" {
-                    st.storage.fluid_tanks.entry(pos).or_insert_with(|| {
-                        let mut c = FluidContainerState::new(8000);
-                        c.creative = true;
-                        c
-                    });
                 } else if p.id == "create:spout" {
                     st.storage.spouts.entry(pos).or_default();
                 } else if p.id == "create:item_drain" {
@@ -1292,6 +1265,7 @@ fn adopt_block(
                 st.funnels.set_state(pos, None);
                 st.tunnels.set_state(pos, None);
                 st.storage.chutes.set_state(pos, None);
+                st.storage.tanks.set_state(pos, None);
                 let held = st.storage.vaults.set_state(pos, None);
                 st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
             }
@@ -1330,6 +1304,10 @@ impl Hooks for CreateMod {
         }
         let vault = registrar.block_key(vaults::ID);
         registrar.block_part(vault, vault_hooks::VaultPart);
+        for id in [tanks::ID, tanks::CREATIVE_ID] {
+            let key = registrar.block_key(id);
+            registrar.block_part(key, tank_hooks::TankPart);
+        }
         let air_key = registrar.particle_key("create:air");
         let fan_particles = fan_hooks::Particles::register(registrar);
         let crit_key = registrar.particle_key("minecraft:crit");
@@ -2472,7 +2450,7 @@ impl Hooks for CreateMod {
         // 2b. Fluid Containers Goggles Tooltip: Item Drain (1,500mB), Fluid Tank (8,000mB/block), Spout (1,000mB)!
         if matches!(
             parsed.id,
-            "create:item_drain" | "create:fluid_tank" | "create:creative_fluid_tank" | "create:spout"
+            "create:item_drain" | "create:fluid_tank" | "create:spout"
         ) {
             if let Ok(mut st) = state().lock() {
                 let wear = st.wearing_goggles;
@@ -2489,58 +2467,10 @@ impl Hooks for CreateMod {
                         .get(&bpos)
                         .map(|s| s.tank.clone())
                         .unwrap_or_else(|| FluidContainerState::new(1000)),
-                    "create:creative_fluid_tank" => {
-                        let mut c = st
-                            .storage
-                            .fluid_tanks
-                            .get(&bpos)
-                            .cloned()
-                            .unwrap_or_else(|| FluidContainerState::new(8000));
-                        c.creative = true;
-                        c
-                    }
                     _ => {
-                        // Aggregate contiguous vertical/2x2/3x3 fluid tank stack capacity & contents!
-                        let mut total_cap = 0u32;
-                        let mut total_amt = 0u32;
-                        let mut fluid_id: Option<String> = None;
-                        if let Some(lvl) = host.client_session().client_level() {
-                            let mut seen = HashSet::new();
-                            let mut stack = vec![bpos];
-                            while let Some(p) = stack.pop() {
-                                if !seen.insert(p) || seen.len() > 288 {
-                                    continue;
-                                }
-                                let is_tank = lvl
-                                    .block_state(host, p)
-                                    .and_then(|b| host.block_state_string(b))
-                                    .is_some_and(|s| s.starts_with("create:fluid_tank"));
-                                if !is_tank {
-                                    continue;
-                                }
-                                total_cap += 8000;
-                                if let Some(t) = st.storage.fluid_tanks.get(&p) {
-                                    if let Some((fid, amt)) = &t.fluid {
-                                        if *amt > 0 {
-                                            fluid_id.get_or_insert_with(|| fid.clone());
-                                            total_amt = total_amt.saturating_add(*amt);
-                                        }
-                                    }
-                                }
-                                for d in Dir::ALL {
-                                    let v = d.vector();
-                                    let np = [p[0] + v[0], p[1] + v[1], p[2] + v[2]];
-                                    if !seen.contains(&np) {
-                                        stack.push(np);
-                                    }
-                                }
-                            }
-                        }
-                        let mut c = FluidContainerState::new(total_cap.max(8000));
-                        if let Some(fid) = fluid_id {
-                            c.fluid = Some((fid, total_amt));
-                        }
-                        c
+                        let tank = st.storage.tanks.tank(bpos).map(|(_, t)| (t.capacity(), t.fluid.clone()));
+                        let (capacity, fluid) = tank.unwrap_or((8000, None));
+                        FluidContainerState { fluid, ..FluidContainerState::new(capacity) }
                     }
                 };
                 goggles_hud::draw_fluid_container_goggles_overlay(
@@ -2788,6 +2718,14 @@ impl Hooks for CreateMod {
                     };
                     return Flow::Cancel;
                 }
+                let in_creative = client.player(event.click.player).is_some_and(|p| p.is_creative(client).unwrap_or(false));
+                if tank_hooks::classify(&state_str, held_id.as_deref(), sneaking, in_creative).is_some() {
+                    if let Ok(mut st) = state().lock() {
+                        st.last_basin_bucket_tick = st.tick_counter;
+                    }
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
                 if vault_hooks::classify(&state_str, held_id.as_deref(), sneaking, Dir::from_vector(event.click.hit.face)).is_some() {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
@@ -2863,10 +2801,7 @@ impl Hooks for CreateMod {
             if !sneaking
                 && matches!(
                     parsed.id,
-                    "create:item_drain"
-                        | "create:fluid_tank"
-                        | "create:creative_fluid_tank"
-                        | "create:spout"
+                    "create:item_drain" | "create:spout"
                 )
             {
                 match held_id.as_deref() {
@@ -3016,7 +2951,23 @@ impl Hooks for CreateMod {
                 };
                 return Flow::Cancel;
             }
+            let in_creative = server.player(event.click.player).is_some_and(|p| p.is_creative(server).unwrap_or(false));
+            if let Some(click) = tank_hooks::classify(&state_str, held_id.as_deref(), sneaking, in_creative) {
+                if let Ok(mut st) = state().lock() {
+                    st.last_basin_bucket_tick = st.tick_counter;
+                }
+                tank_hooks::click_server(server, level, pos, event.click.player, held_id.as_deref(), click);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
             let vault_face = Dir::from_vector(event.click.hit.face);
+            if !sneaking
+                && tanks::kind(&block_id).is_some()
+                && held_id.as_deref() == Some(block_id.as_str())
+                && let (Some(face), Ok(mut st)) = (vault_face, state().lock())
+            {
+                st.placing_tanks.push(tank_hooks::Placing { player: event.click.player, on: pos, face });
+            }
             if let Some(click) = vault_hooks::classify(&state_str, held_id.as_deref(), sneaking, vault_face) {
                 vault_hooks::click_server(server, level, pos, &state_str, event.click.player, click);
                 *event.cancellation_result = InteractionResult::Success;
@@ -3318,10 +3269,7 @@ impl Hooks for CreateMod {
         // 4c. Item Drain (1,500mB, BUG-06!), Fluid Tank / Creative Fluid Tank (8,000mB, BUG-08!), Spout (1,000mB) bucket pouring
         if matches!(
             block_id.as_str(),
-            "create:item_drain"
-                | "create:fluid_tank"
-                | "create:creative_fluid_tank"
-                | "create:spout"
+            "create:item_drain" | "create:spout"
         ) && !sneaking
         {
             if matches!(
@@ -3331,25 +3279,13 @@ impl Hooks for CreateMod {
                 if let Ok(mut st) = state().lock() {
                     st.last_basin_bucket_tick = st.tick_counter;
                     let is_drain = block_id == "create:item_drain";
-                    let is_spout = block_id == "create:spout";
-                    let is_creative_tank = block_id == "create:creative_fluid_tank";
                     let container = if is_drain {
                         st.storage
                             .drains
                             .entry(pos)
                             .or_insert_with(|| FluidContainerState::new(1500))
-                    } else if is_spout {
-                        &mut st.storage.spouts.entry(pos).or_default().tank
                     } else {
-                        let c = st
-                            .storage
-                            .fluid_tanks
-                            .entry(pos)
-                            .or_insert_with(|| FluidContainerState::new(8000));
-                        if is_creative_tank {
-                            c.creative = true;
-                        }
-                        c
+                        &mut st.storage.spouts.entry(pos).or_default().tank
                     };
                     match held_id.as_deref() {
                         Some("minecraft:water_bucket") => {
@@ -3619,8 +3555,9 @@ impl Hooks for CreateMod {
                             .is_some_and(|s| {
                                 s.starts_with("create:basin")
                                     || s.starts_with("create:item_drain")
-                                    || s.starts_with("create:fluid_tank")
                                     || s.starts_with("create:creative_fluid_tank")
+                                    || s.starts_with("create:fluid_tank")
+                                        && client.player(event.click.player).is_some_and(|p| p.is_creative(client).unwrap_or(false))
                                     || s.starts_with("create:spout")
                             })
                 );
@@ -3758,7 +3695,6 @@ impl CreateMod {
         let mut drill_writes = drill::DrillWrites::default();
         let mut burner_state_updates: Vec<([i32; 3], Heat)> = Vec::new();
         let mut block_state_writes: Vec<([i32; 3], String)> = Vec::new();
-        let mut tank_sync_positions: Vec<[i32; 3]> = Vec::new();
         let mut spawns: Vec<([f64; 3], &'static str, u32, [f64; 3])> = Vec::new();
         let mut sounds: Vec<(&'static str, [f64; 3], f32, f32)> = Vec::new();
         let mut depot_sounds = Vec::new();
@@ -3773,6 +3709,7 @@ impl CreateMod {
         let mut crafter_writes = crafter_hooks::CrafterWrites::default();
         let mut arm_writes = arm_hooks::ArmWrites::default();
         let mut vault_writes = vault_hooks::VaultWrites::default();
+        let mut tank_writes = tank_hooks::TankWrites::default();
         let mut fan_writes = fan_hooks::FanWrites::default();
         let mut crusher_writes = crusher::CrusherWrites::default();
         let mut basin_writes = basin_hooks::BasinWrites::default();
@@ -4120,6 +4057,7 @@ impl CreateMod {
             arm_hooks::tick(host, overworld, &mut st, &mut arm_writes, &mut funnel_writes);
             hopper_hooks::tick(host, overworld, &mut st);
             vault_hooks::tick(&mut st, &mut vault_writes);
+            tank_hooks::tick(&mut st, &mut tank_writes);
 
             // 11. Encased Fans.
             fan_hooks::tick(
@@ -4137,12 +4075,10 @@ impl CreateMod {
                 // Pull fluid from Tank/Creative Tank/Drain directly above (y+1) or through a pipe (y+2)
                 for dy in [1i32, 2i32] {
                     let src_pos = [spos[0], spos[1] + dy, spos[2]];
-                    let avail = st
-                        .storage
-                        .fluid_tanks
-                        .get(&src_pos)
-                        .or_else(|| st.storage.drains.get(&src_pos))
-                        .and_then(|c| c.fluid.as_ref().map(|(f, a)| (f.clone(), *a, c.creative)));
+                    let avail = st.storage.tanks.fluid(src_pos).map(|(f, a)| (f.to_owned(), a, false)).or_else(|| {
+                        let drain = st.storage.drains.get(&src_pos)?;
+                        drain.fluid.as_ref().map(|(f, a)| (f.clone(), *a, false))
+                    });
                     if let Some((fid, amt, creative)) = avail {
                         if amt > 0 || creative {
                             let need = st
@@ -4158,8 +4094,7 @@ impl CreateMod {
                                     .get_mut(&spos)
                                     .is_some_and(|sp| sp.tank.add_fluid(&fid, xfer));
                                 if ok && !creative {
-                                    if let Some(t) = st.storage.fluid_tanks.get_mut(&src_pos) {
-                                        let _ = t.take_fluid(xfer);
+                                    if st.storage.tanks.drain(src_pos, xfer, false).is_some() {
                                     } else if let Some(d) = st.storage.drains.get_mut(&src_pos) {
                                         let _ = d.take_fluid(xfer);
                                     }
@@ -4243,10 +4178,6 @@ impl CreateMod {
                 &mut crusher_writes,
             );
 
-            // 14. Drain queued Fluid Tank vertical merge updates (BUG-08!)
-            if !st.pending_tank_sync.is_empty() {
-                tank_sync_positions = st.pending_tank_sync.drain().collect();
-            }
 
             // 15. Smooth IRL-like Mechanical Piston Contraption (`MechanicalPistonBlockEntity` + `LinearActuatorBlockEntity`!)
             let dir_to_str = |d: Dir| match d {
@@ -4572,7 +4503,7 @@ impl CreateMod {
                             if dist > 16 {
                                 continue;
                             }
-                            if st.storage.fluid_tanks.contains_key(&cur) {
+                            if st.storage.tanks.get(cur).is_some() {
                                 return Some((cur, 0, None));
                             }
                             if st.storage.drains.contains_key(&cur) {
@@ -4619,9 +4550,7 @@ impl CreateMod {
                         if src_p != dst_p {
                             let rate = ((prpm.abs() * 3.0).clamp(25.0, 500.0)) as u32;
                             let pulled: Option<(String, u32, bool)> = match src_k {
-                                0 => st.storage.fluid_tanks.get(&src_p).and_then(|c| {
-                                    c.fluid.as_ref().map(|(f, a)| (f.clone(), if c.creative { rate } else { (*a).min(rate) }, c.creative))
-                                }),
+                                0 => st.storage.tanks.fluid(src_p).map(|(f, a)| (f.to_owned(), a.min(rate), false)),
                                 1 => st.storage.drains.get(&src_p).and_then(|c| {
                                     c.fluid.as_ref().map(|(f, a)| (f.clone(), (*a).min(rate), false))
                                 }),
@@ -4634,7 +4563,8 @@ impl CreateMod {
                             if let Some((fid, amt, infinite)) = pulled {
                                 if amt > 0 {
                                     let pushed = match dst_k {
-                                        0 => st.storage.fluid_tanks.get_mut(&dst_p).is_some_and(|c| c.add_fluid(&fid, amt)),
+                                        0 => st.storage.tanks.fill(dst_p, &fid, amt, true) == amt
+                                            && st.storage.tanks.fill(dst_p, &fid, amt, false) == amt,
                                         1 => st.storage.drains.get_mut(&dst_p).is_some_and(|c| c.add_fluid(&fid, amt)),
                                         2 => st.storage.basin(dst_p).fill(&fid, amt),
                                         3 => st.storage.spouts.get_mut(&dst_p).is_some_and(|sp| sp.tank.add_fluid(&fid, amt)),
@@ -4643,9 +4573,7 @@ impl CreateMod {
                                     if pushed && !infinite {
                                         match src_k {
                                             0 => {
-                                                if let Some(c) = st.storage.fluid_tanks.get_mut(&src_p) {
-                                                    let _ = c.take_fluid(amt);
-                                                }
+                                                let _ = st.storage.tanks.drain(src_p, amt, false);
                                             }
                                             1 => {
                                                 if let Some(c) = st.storage.drains.get_mut(&src_p) {
@@ -4681,26 +4609,8 @@ impl CreateMod {
                     for d in Dir::ALL {
                         let dv = d.vector();
                         let tpos = [epos[0] + dv[0], epos[1] + dv[1], epos[2] + dv[2]];
-                        if !st.storage.fluid_tanks.contains_key(&tpos) {
-                            continue;
-                        }
-                        // Walk down to bottom of tank column
-                        let mut bot = tpos;
-                        let mut has_water = false;
-                        while let Some(t) = st.storage.fluid_tanks.get(&[bot[0], bot[1] - 1, bot[2]]) {
-                            if t.fluid.as_ref().is_some_and(|(f, a)| f == "minecraft:water" && *a > 0) {
-                                has_water = true;
-                            }
-                            bot[1] -= 1;
-                        }
-                        let mut cur = bot;
-                        while let Some(t) = st.storage.fluid_tanks.get(&cur) {
-                            if t.fluid.as_ref().is_some_and(|(f, a)| f == "minecraft:water" && *a > 0) {
-                                has_water = true;
-                            }
-                            cur[1] += 1;
-                        }
-                        if !has_water {
+                        let Some((bot, tank)) = st.storage.tanks.tank(tpos) else { continue };
+                        if tank.fluid.as_ref().is_none_or(|(f, _)| f != "minecraft:water") {
                             continue;
                         }
                         let under = [bot[0], bot[1] - 1, bot[2]];
@@ -4746,40 +4656,6 @@ impl CreateMod {
 
         drill::apply_writes(host, overworld, drill_writes);
 
-        for tpos in tank_sync_positions {
-            if let Some(bs) = overworld.block_state(host, tpos) {
-                if let Some(s) = host.block_state_string(bs) {
-                    if s.starts_with("create:fluid_tank") {
-                        let has_above = overworld
-                            .block_state(host, [tpos[0], tpos[1] + 1, tpos[2]])
-                            .and_then(|b| host.block_state_string(b))
-                            .is_some_and(|st_s| st_s.starts_with("create:fluid_tank"));
-                        let has_below = overworld
-                            .block_state(host, [tpos[0], tpos[1] - 1, tpos[2]])
-                            .and_then(|b| host.block_state_string(b))
-                            .is_some_and(|st_s| st_s.starts_with("create:fluid_tank"));
-                        let want_top = if has_above { "false" } else { "true" };
-                        let want_bot = if has_below { "false" } else { "true" };
-                        let ns = replace_prop_in_state_str(
-                            &replace_prop_in_state_str(&s, "top", want_top),
-                            "bottom",
-                            want_bot,
-                        );
-                        if ns != s {
-                            if let Some(new_state) = host.block_state_id(&ns) {
-                                let _ = overworld.set_block(
-                                    host,
-                                    tpos,
-                                    new_state,
-                                    BlockUpdateFlags::CLIENTS,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         for (wpos, state_str) in block_state_writes {
             if let Some(new_state) = host.block_state_id(&state_str) {
                 let _ = overworld.set_block(
@@ -4799,6 +4675,7 @@ impl CreateMod {
         crafter_hooks::apply_writes(host, overworld, crafter_writes);
         arm_hooks::apply_writes(host, overworld, arm_writes);
         vault_hooks::apply_writes(host, overworld, vault_writes);
+        tank_hooks::apply_writes(host, overworld, tank_writes);
         fan_hooks::apply_writes(host, overworld, fan_writes);
         crusher::apply_writes(host, overworld, crusher_writes);
         basin_hooks::apply_writes(host, overworld, basin_writes);

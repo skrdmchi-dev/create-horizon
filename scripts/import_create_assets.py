@@ -235,6 +235,99 @@ def generate_vault_models(create_assets: str) -> int:
     return written
 
 
+def generate_tank_models(create_assets: str, source: str | None = None) -> int:
+    """`FluidTankModel` and `FluidTankCTBehaviour`: one model per look of a tank block, and the block
+    states choosing it, so the game's own chunk drawing shows the joined textures."""
+    textures = os.path.join(create_assets, "textures", "block")
+    joined_names = ("fluid_tank", "fluid_tank_top", "fluid_tank_inner", "creative_fluid_tank", "creative_casing")
+    missing = [f"{n}_connected.png" for n in joined_names if not os.path.exists(os.path.join(textures, f"{n}_connected.png"))]
+    if missing and source:
+        for name in missing:
+            shutil.copy(os.path.join(source, "textures", "block", name), textures)
+    elif missing:
+        with zipfile.ZipFile(find_create_jar(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))) as jar:
+            for name in missing:
+                with open(os.path.join(textures, name), "wb") as f:
+                    f.write(jar.read(f"assets/create/textures/block/{name}"))
+
+    def load(name):
+        with open(os.path.join(create_assets, "models", "block", f"{name}.json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    # `buildContext`: what is up and right on each face, and `create_connections`.
+    around = {"north": ("up", "west"), "south": ("up", "east"), "east": ("up", "north"), "west": ("up", "south"),
+              "up": ("north", "east"), "down": ("south", "east")}
+    opposite = {"east": "west", "west": "east", "up": "down", "down": "up", "south": "north", "north": "south"}
+    bits = {"west": 1, "east": 2, "north": 4, "south": 8}
+    shapes = {"plain": "", **{w: f"_{w}" for w in ("window", "window_nw", "window_sw", "window_ne", "window_se")}}
+    written = 0
+    for block, prefix in (("fluid_tank", "fluid_tank/block_"), ("creative_fluid_tank", "creative_")):
+        out = os.path.join(create_assets, "models", "block", block + "_joined")
+        os.makedirs(out, exist_ok=True)
+        shifted = {"side": f"create:block/{block}", "flat": ("create:block/fluid_tank_top", "create:block/fluid_tank_inner")
+                   if block == "fluid_tank" else ("create:block/creative_casing",)}
+        variants = {}
+        for bottom in (False, True):
+            for top in (False, True):
+                part = "single" if top and bottom else "top" if top else "bottom" if bottom else "middle"
+                for shape, suffix in shapes.items():
+                    base = load(f"{prefix}{part}{suffix}")
+                    names = base["textures"]
+                    elements = base.get("elements") or load(f"fluid_tank/block_{part}{suffix}")["elements"]
+                    for mask in (0, 5, 6, 7, 9, 10, 11, 13, 14, 15):
+                        joins = {side: bool(mask & bit) for side, bit in bits.items()}
+                        joins.update(up=not top, down=not bottom)
+                        extra, parts = {}, []
+                        for element in elements:
+                            faces = {}
+                            for side, face in element["faces"].items():
+                                # Walls inside a tank are left out; nothing else is ever hidden.
+                                if joins.get(face.get("cullface"), False) and face["cullface"] in bits:
+                                    continue
+                                face = {k: v for k, v in face.items() if k != "cullface"}
+                                key = face["texture"].lstrip("#")
+                                texture = names[key]
+                                if texture == shifted["side"] if side in bits else texture in shifted["flat"]:
+                                    up, right = around[side]
+                                    u, d, r, l = joins[up], joins[opposite[up]], joins[right], joins[opposite[right]]
+                                    x = 2 if l and r else 3 if l else 1 if r else 0
+                                    y = 1 if u and d else 2 if u else 0 if d else 3
+                                    u0, v0, u1, v1 = face["uv"]
+                                    inset = [0.02 if a < b else -0.02 for a, b in ((u0, u1), (v0, v1))]
+                                    inset += [-i for i in inset]
+                                    face["uv"] = [(v + i + 16 * at) / 4 for v, i, at in zip(face["uv"], inset, (x, y) * 2)]
+                                    face["texture"] = f"#{key}c"
+                                    extra[f"{key}c"] = f"{texture}_connected"
+                                faces[side] = face
+                            if faces:
+                                parts.append({**element, "faces": faces})
+                        name = f"{part}_{shape}_{mask}"
+                        with open(os.path.join(out, f"{name}.json"), "w", encoding="utf-8") as f:
+                            json.dump({"parent": "block/block", "textures": {**names, **extra}, "elements": parts}, f,
+                                      separators=(",", ":"))
+                        written += 1
+                        key = f"bottom={str(bottom).lower()},create_connections={mask},shape={shape},top={str(top).lower()}"
+                        variants[key] = {"model": f"create:block/{block}_joined/{name}"}
+        with open(os.path.join(create_assets, "blockstates", f"{block}.json"), "w", encoding="utf-8") as f:
+            json.dump({"variants": variants}, f, separators=(",", ":"))
+
+    # The fluid behind the windows, in tiles: its surface, and a side of 1 to 16 pixels.
+    out = os.path.join(create_assets, "models", "block", "fluid_tile")
+    os.makedirs(out, exist_ok=True)
+    for name, texture in (("water", "minecraft:block/water_still"), ("lava", "minecraft:block/lava_still"),
+                          ("chocolate", "create:fluid/chocolate_still"), ("honey", "create:fluid/honey_still"),
+                          ("tea", "create:fluid/tea_still"), ("milk", "create:fluid/milk_still")):
+        for n in range(17):
+            face = {"uv": [0, 0, 16, n or 16], "texture": "#fluid", **({"tintindex": 0} if name == "water" else {})}
+            box = {"from": [0, 0, 0], "to": [16, n, 16 if n == 0 else 0], "shade": False,
+                   "faces": {"up" if n == 0 else "north": face}}
+            with open(os.path.join(out, f"{name}_{n or 'top'}.json"), "w", encoding="utf-8") as f:
+                json.dump({"ambientocclusion": False, "textures": {"fluid": texture, "particle": texture}, "elements": [box]}, f,
+                          separators=(",", ":"))
+            written += 1
+    return written
+
+
 def import_funnels(jar_path: str, create_assets: str) -> int:
     """Copies the funnel files that are missing here; existing files stay as they are."""
     wanted = re.compile(
@@ -600,6 +693,12 @@ def main():
         n = generate_vault_models(os.path.join(repo_root, "assets", "create"))
         print(f"Generated {n} Item Vault models")
         return
+    if "--tanks" in sys.argv[1:]:
+        # `--tanks [Create source]`
+        rest = sys.argv[sys.argv.index("--tanks") + 1 :]
+        source = os.path.join(rest[0], "src/main/resources/assets/create") if rest else None
+        print(f"Generated {generate_tank_models(os.path.join(repo_root, 'assets', 'create'), source)} Fluid Tank models")
+        return
     if "--items" in sys.argv[1:]:
         n = generate_item_models(os.path.join(repo_root, "assets", "create"))
         print(f"Generated {n} extruded item models")
@@ -749,6 +848,7 @@ def main():
     print(f"  Generated {generate_belt_frames(create_assets)} belt scroll models")
     print(f"  Generated {generate_crafter_belts(create_assets)} Mechanical Crafter models")
     print(f"  Generated {generate_vault_models(create_assets)} Item Vault models")
+    print(f"  Generated {generate_tank_models(create_assets)} Fluid Tank models")
     print(f"  Wrote {import_tunnels(jar_path, create_assets)} tunnel and belt casing files")
     print("Done! You can now build with `horizon-launcher native-build . ...`")
 

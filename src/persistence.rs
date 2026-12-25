@@ -296,6 +296,38 @@ fn read_vault<T>(items: &impl Items<T>, c: &Compound, axis: crate::kinetics::Axi
     part
 }
 
+/// `FluidTankBlockEntity.write`
+fn write_tank(part: &crate::tanks::Part) -> Compound {
+    let mut c = Compound::new();
+    if part.update {
+        put_bool(&mut c, "Uninitialized", true);
+    }
+    match part.controller {
+        Some(at) => put(&mut c, "Controller", Tag::IntArray(at.to_vec())),
+        None => {
+            put_bool(&mut c, "Window", part.window);
+            put_int(&mut c, "Size", part.width);
+            put_int(&mut c, "Height", part.height);
+            write_fluid(&mut c, &part.fluid);
+        }
+    }
+    c
+}
+
+fn read_tank(c: &Compound, creative: bool) -> crate::tanks::Part {
+    let mut part = crate::tanks::Part::new(creative);
+    part.update = flag(c, "Uninitialized");
+    if let Some(Tag::IntArray(at)) = get(c, "Controller") {
+        part.controller = Pos::try_from(at.as_slice()).ok();
+    } else {
+        part.window = flag(c, "Window");
+        part.width = int(c, "Size").unwrap_or(1).clamp(1, 3);
+        part.height = int(c, "Height").unwrap_or(1).clamp(1, 32);
+        part.fluid = read_fluid(c);
+    }
+    part
+}
+
 fn write_fluid(c: &mut Compound, fluid: &Option<(String, u32)>) {
     if let Some((id, amount)) = fluid {
         let mut f = Compound::new();
@@ -939,7 +971,11 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
             add(pos, "Millstone", c);
         }
     }
-    for (&pos, tank) in storage.drains.iter().chain(&storage.fluid_tanks) {
+    for (pos, tank) in storage.tanks.parts() {
+        blocks.insert(pos);
+        add(pos, "FluidTank", write_tank(tank));
+    }
+    for (&pos, tank) in &storage.drains {
         blocks.insert(pos);
         if tank.amount() > 0 {
             let mut c = Compound::new();
@@ -1121,13 +1157,19 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
                 st.storage.millstones.insert(pos, read_millstone(&host, m));
             }
         }
-        "create:item_drain" | "create:fluid_tank" | "create:creative_fluid_tank" => {
-            let tanks = if id == "create:item_drain" {
-                &mut st.storage.drains
-            } else {
-                &mut st.storage.fluid_tanks
-            };
-            if let (Some(t), Some(tank)) = (child(c, "Tank"), tanks.get_mut(&pos)) {
+        crate::tanks::ID | crate::tanks::CREATIVE_ID => {
+            let creative = id == crate::tanks::CREATIVE_ID;
+            if let Some(t) = child(c, "FluidTank") {
+                st.storage.tanks.restore(pos, read_tank(t, creative));
+            } else if let Some(t) = child(c, "Tank") {
+                // Saved before tanks joined: every block had its own fluid.
+                let mut part = crate::tanks::Part::new(creative);
+                part.fluid = read_fluid(t);
+                st.storage.tanks.restore(pos, part);
+            }
+        }
+        "create:item_drain" => {
+            if let (Some(t), Some(tank)) = (child(c, "Tank"), st.storage.drains.get_mut(&pos)) {
                 fill(tank, read_fluid(t));
             }
         }
