@@ -105,6 +105,7 @@ pub struct CreateModels {
     pub blaze_flame: Option<ModelRef>,
     pub fluid_tiles: crate::tank_hooks::Tiles,
     pub pipes: crate::pipe_hooks::PipeModels,
+    pub hoses: crate::hose_hooks::HoseModels,
     pub fluid_water: Option<ModelRef>,
     pub fluid_lava: Option<ModelRef>,
     pub fluid_chocolate: Option<ModelRef>,
@@ -183,6 +184,7 @@ pub fn belt_model_ids() -> Vec<String> {
         ids.extend((0..BELT_SCROLL_FRAMES).map(|f| format!("create:block/belt_scroll/{part}/{f}")));
     }
     ids.extend(crate::pipe_hooks::model_ids());
+    ids.extend(crate::hose_hooks::model_ids());
     ids.extend(crate::tank_hooks::TILES.iter().flat_map(|t| crate::tank_hooks::tile_ids(t.1)));
     for (side, tiles) in CRAFTER_SIDES {
         ids.extend((0..tiles).map(|t| format!("create:block/mechanical_crafter/connected/{side}_{t}")));
@@ -471,6 +473,7 @@ impl CreateModels {
         self.blaze_super_rods_large = get("create:block/blaze_burner/superheated_rods_large");
         self.blaze_flame = get("create:block/blaze_burner/flame");
         self.pipes = crate::pipe_hooks::PipeModels::resolve(get);
+        self.hoses = crate::hose_hooks::HoseModels::resolve(get);
         self.fluid_tiles =
             crate::tank_hooks::TILES.iter().map(|t| crate::tank_hooks::tile_ids(t.1).map(|id| get(&id)).collect()).collect();
         self.fluid_water = get("create:block/fluid_surface/water");
@@ -1018,7 +1021,7 @@ pub fn draw_kinetics(
                     light,
                 ));
             }
-            "create:mechanical_piston" | "create:sticky_mechanical_piston" | crate::pipes::VALVE => {
+            "create:mechanical_piston" | "create:sticky_mechanical_piston" | crate::pipes::VALVE | crate::hoses::ID => {
                 shafts.push(make_instance(
                     pos,
                     world_spin_y(axis_dir, shaft_deg, [0.0; 3]),
@@ -1401,6 +1404,7 @@ pub fn draw_storage_contents(
 ) {
     let client_level = host.client_session().client_level();
     crate::pipe_hooks::draw(host, &models.pipes, &storage.pipes, partial, draw);
+    crate::hose_hooks::draw(host, &models.hoses, &storage.hoses, partial, draw);
     crate::tank_hooks::draw(host, &models.fluid_tiles, &storage.tanks, partial, draw);
     crate::spout_hooks::draw_fluids(host, &models.fluid_tiles, storage, partial, draw);
 

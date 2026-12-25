@@ -37,6 +37,8 @@ mod saw_recipes;
 mod value_settings;
 mod pipe_hooks;
 mod pipes;
+mod hose_hooks;
+mod hoses;
 mod spout_hooks;
 mod tank_hooks;
 mod tanks;
@@ -122,6 +124,10 @@ struct CreateState {
     pipe_particle_keys: Option<[ParticleKey; 3]>,
     /// Fluid particles to show: the fluid, where, and how they move.
     fluid_drops: Vec<(String, [f64; 3], [f64; 3])>,
+    /// Boxes in which fluid flows again, left by broken Hose Pulleys.
+    hose_wakes: Vec<([i32; 3], [i32; 3])>,
+    /// Fluid that flows on at that tick.
+    fluid_ticks: Vec<(u64, [i32; 3])>,
     cloud_particle_key: Option<ParticleKey>,
     smoke_particle_key: Option<ParticleKey>,
     /// Queued 28-flame Blaze Burner fuel bursts `(pos, soul)` emitted on next client tick
@@ -208,6 +214,8 @@ impl CreateState {
         self.dropped_items.clear();
         self.basin_crumbs.clear();
         self.fluid_drops.clear();
+        self.hose_wakes.clear();
+        self.fluid_ticks.clear();
         self.dropped_deployer_items.clear();
         self.chute_crumbs.clear();
         self.pending_filters.clear();
@@ -765,6 +773,7 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     "create:stressometer",
     "create:speedometer",
     "create:mechanical_pump",
+    hoses::ID,
     crafter_hooks::ID,
     arm_hooks::ID,
     vaults::ID,
@@ -1099,6 +1108,16 @@ impl BlockPart for CreatePlacementPart {
                     s = ns;
                 }
             }
+            hoses::ID => {
+                let facing = hose_hooks::placement(horiz, ports, |d| {
+                    let v = d.vector();
+                    let at = level.block_state([dest[0] + v[0], dest[1] + v[1], dest[2] + v[2]]);
+                    at.and_then(|b| level.state_string(b)).is_some_and(|b| pipes::connects_to(&b, d))
+                });
+                if let Ok(ns) = s.with(&meta, "facing", facing.name()) {
+                    s = ns;
+                }
+            }
             "create:mechanical_pump" => {
                 let facing = pipe_hooks::pump_facing(look, sneaking, |d| {
                     let v = d.vector();
@@ -1206,6 +1225,7 @@ fn apply_block_change(
                 st.dropped_items.push((pos, HeldItem::new("create:crafter_slot_cover", 1)));
             }
             st.storage.tanks.set_state(pos, tanks::kind(id));
+            hose_hooks::set_state(&mut st, pos, id == hoses::ID);
             let shape = pipes::Shape::from_props(id, |key| new.property(meta, key).ok().flatten());
             if let Some(filter) = st.storage.pipes.set_state(pos, shape) {
                 st.dropped_items.push((pos, HeldItem::new(filter, 1)));
@@ -1340,6 +1360,7 @@ fn adopt_block(
                     let _ = arm_hooks::set_state(st, pos, Some(s.contains("ceiling=true")));
                 }
                 st.storage.tanks.set_state(pos, tanks::kind(&s));
+                hose_hooks::set_state(st, pos, p.id == hoses::ID);
                 let _ = st.storage.pipes.set_state(pos, pipes::Shape::from_state(&s));
                 redstone::set_state(pos, Some(&s));
                 gearshifts::follow(st, pos, p.id, |key| gearshifts::prop(&s, key));
@@ -1386,6 +1407,7 @@ fn adopt_block(
                 st.storage.chutes.set_state(pos, None);
                 st.storage.tanks.set_state(pos, None);
                 let _ = st.storage.pipes.set_state(pos, None);
+                hose_hooks::set_state(st, pos, false);
                 let held = st.storage.vaults.set_state(pos, None);
                 st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
             }
@@ -2793,6 +2815,9 @@ impl Hooks for CreateMod {
                             let mut hints: Vec<(&str, &str)> = Vec::new();
                             if lost && !sneaking {
                                 hints.push(goggles_hud::ARM_HINT);
+                            }
+                            if st.wearing_goggles && st.storage.hoses.get(&bpos).is_some_and(|h| h.infinite) {
+                                hints.push(("Bottomless Supply", "The targeted body of fluid is considered infinite."));
                             }
                             let mill = st.storage.windmills.get(&bpos);
                             let error = mill.and_then(|m| m.error.clone());

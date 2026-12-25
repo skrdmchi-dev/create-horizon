@@ -13,6 +13,7 @@ use crate::engine::kinetics::Axis;
 use crate::engine::placement::Direction as Dir;
 use crate::fan_hooks::unit;
 use crate::funnels::Slot;
+use crate::hose_hooks::World;
 use crate::pipes::{self, Access, ENCASED, GLASS, Kind, PIPE, Pipes, Pos, SMART, Shape, VALVE};
 use crate::recipes::MachineStorage;
 use crate::tunnels::add;
@@ -351,6 +352,7 @@ pub struct PipeWrites {
     blocks: Vec<(Pos, String)>,
     collisions: Vec<(Pos, Option<&'static str>)>,
     pours: Vec<(Pos, Dir, String)>,
+    hoses: crate::hose_hooks::HoseWrites,
 }
 
 struct Around<'a> {
@@ -399,7 +401,11 @@ impl Access for Around<'_> {
         there.then_some(pos)
     }
 
-    fn contents(&self, at: Pos) -> Vec<(String, u32)> {
+    fn contents(&mut self, at: Pos) -> Vec<(String, u32)> {
+        if let Some(hose) = self.storage.hoses.get_mut(&at) {
+            let mut world = World { host: self.host, level: self.level, writes: &mut self.writes.hoses };
+            return hose.contents(&mut world, at).into_iter().collect();
+        }
         let s = &self.storage;
         if let Some((id, amount)) = s.tanks.fluid(at) {
             vec![(id.to_owned(), amount)]
@@ -413,6 +419,10 @@ impl Access for Around<'_> {
 
     fn drain(&mut self, at: Pos, fluid: Option<&str>, amount: u32, simulate: bool) -> Option<(String, u32)> {
         let s = &mut self.storage;
+        if let Some(hose) = s.hoses.get_mut(&at) {
+            let mut world = World { host: self.host, level: self.level, writes: &mut self.writes.hoses };
+            return hose.drain(&mut world, at, fluid, amount, simulate);
+        }
         if s.tanks.get(at).is_some() {
             s.tanks.fluid(at).filter(|f| fluid.is_none_or(|w| w == f.0))?;
             return s.tanks.drain(at, amount, simulate);
@@ -440,6 +450,10 @@ impl Access for Around<'_> {
 
     fn fill(&mut self, at: Pos, fluid: &str, amount: u32, simulate: bool) -> u32 {
         let s = &mut self.storage;
+        if let Some(hose) = s.hoses.get_mut(&at) {
+            let mut world = World { host: self.host, level: self.level, writes: &mut self.writes.hoses };
+            return hose.fill(&mut world, at, fluid, amount, simulate);
+        }
         if s.tanks.get(at).is_some() {
             return s.tanks.fill(at, fluid, amount, simulate);
         }
@@ -503,6 +517,7 @@ fn block_face(side: Dir) -> BlockFace {
 }
 
 pub fn tick(host: &dyn ServerHost, level: LevelRef, st: &mut CreateState, writes: &mut PipeWrites) {
+    crate::hose_hooks::tick(host, level, st, &mut writes.hoses);
     if st.storage.pipes.is_empty() {
         return;
     }
@@ -529,6 +544,7 @@ pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: PipeWrit
     for (pos, side, fluid) in writes.pours {
         pour(host, level, pos, side, fluid == "minecraft:water");
     }
+    crate::hose_hooks::apply_writes(host, level, writes.hoses);
 }
 
 /// `WaterEffectHandler` and `LavaEffectHandler`

@@ -175,7 +175,8 @@ pub trait Access {
     fn replaceable(&self, pos: Pos) -> bool;
     /// The tank that can be reached through that side of a block: the same for all of its blocks.
     fn tank(&self, pos: Pos, side: Dir) -> Option<Pos>;
-    fn contents(&self, tank: Pos) -> Vec<(String, u32)>;
+    /// Asking a Hose Pulley makes it look around.
+    fn contents(&mut self, tank: Pos) -> Vec<(String, u32)>;
     fn drain(&mut self, tank: Pos, fluid: Option<&str>, amount: u32, simulate: bool) -> Option<(String, u32)>;
     fn fill(&mut self, tank: Pos, fluid: &str, amount: u32, simulate: bool) -> u32;
     fn speed(&self, pos: Pos) -> f32;
@@ -660,10 +661,11 @@ impl Pipes {
         }
     }
 
-    fn end_contents(&self, access: &impl Access, face: Face, source: Source) -> Vec<(String, u32)> {
+    fn end_contents(&self, access: &mut impl Access, face: Face, source: Source) -> Vec<(String, u32)> {
         match source {
             Source::Tank => {
-                access.tank(step(face.0, face.1), face.1.opposite()).map_or_else(Vec::new, |t| access.contents(t))
+                let tank = access.tank(step(face.0, face.1), face.1.opposite());
+                tank.map_or_else(Vec::new, |t| access.contents(t))
             }
             _ => self.side(face).and_then(|c| c.mouth.fluid.clone()).into_iter().collect(),
         }
@@ -1309,6 +1311,7 @@ pub fn has_tank(state: &str, side: Dir) -> bool {
         Some(crate::tanks::ID | crate::tanks::CREATIVE_ID | "create:basin") => true,
         Some("create:item_drain") => side != Dir::Up,
         Some("create:spout") => side != Dir::Down,
+        Some(crate::hoses::ID) => crate::hose_hooks::has_pipe(state, side),
         _ => false,
     }
 }
@@ -1361,7 +1364,7 @@ mod tests {
         fn tank(&self, pos: Pos, _: Dir) -> Option<Pos> {
             self.tanks.contains_key(&pos).then_some(pos)
         }
-        fn contents(&self, tank: Pos) -> Vec<(String, u32)> {
+        fn contents(&mut self, tank: Pos) -> Vec<(String, u32)> {
             self.tanks[&tank].0.clone().into_iter().collect()
         }
         fn drain(&mut self, tank: Pos, fluid: Option<&str>, amount: u32, simulate: bool) -> Option<(String, u32)> {

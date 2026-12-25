@@ -68,6 +68,7 @@ pub fn is_kinetic_block(id: &str) -> bool {
             | "create:rotation_speed_controller"
             | "create:mechanical_pump"
             | "create:fluid_valve"
+            | crate::hoses::ID
             | "create:mechanical_crafter"
             | "create:mechanical_arm"
             | "create:encased_chain_drive"
@@ -325,6 +326,10 @@ impl KineticRecord {
                 facing: self.facing.opposite().vector(),
                 impact: 4.0,
             },
+            crate::hoses::ID => Kind::Consumer {
+                facing: self.facing.vector(),
+                impact: 4.0,
+            },
             "create:encased_fan" => Kind::Consumer {
                 facing: self.facing.opposite().vector(),
                 impact: 2.0,
@@ -428,6 +433,8 @@ impl KineticWorld {
                     _ => Dir::Up,
                 },
             };
+            // Everything here goes by the side its shaft is on.
+            let facing = if block_id == crate::hoses::ID { crate::hose_hooks::shaft_side(facing) } else { facing };
             let along_first = axis_along_first_prop == Some("true");
             let axis = match block_id {
                 "create:mechanical_mixer" | "create:millstone" | "create:mechanical_arm" => {

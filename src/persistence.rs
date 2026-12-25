@@ -1215,6 +1215,26 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
         blocks.insert(pos);
         add(pos, "Pipe", write_pipe(pipe));
     }
+    for (&pos, hose) in &storage.hoses {
+        blocks.insert(pos);
+        let mut c = Compound::new();
+        put_float(&mut c, "Offset", hose.offset);
+        write_fluid(&mut c, &hose.tank);
+        for (key, root, area, infinite) in [
+            ("Drainer", hose.drainer.root, hose.drainer.area, hose.drainer.infinite),
+            ("Filler", hose.filler.root, hose.filler.area, hose.filler.infinite),
+        ] {
+            let mut work = Compound::new();
+            put_bool(&mut work, "Infinite", infinite);
+            for (key, at) in [("LastPos", root), ("AreaFrom", area.map(|a| a.0)), ("AreaTo", area.map(|a| a.1))] {
+                if let Some(at) = at {
+                    put(&mut work, key, Tag::IntArray(at.to_vec()));
+                }
+            }
+            put(&mut c, key, Tag::Compound(work));
+        }
+        add(pos, "Hose", c);
+    }
     for (pos, tank) in storage.tanks.parts() {
         blocks.insert(pos);
         add(pos, "FluidTank", write_tank(tank));
@@ -1475,6 +1495,29 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
             if let (Some(c), Some(old)) = (child(c, "Pipe"), st.storage.pipes.get(pos)) {
                 let pipe = read_pipe(c, old.shape);
                 st.storage.pipes.restore(pos, pipe);
+            }
+        }
+        crate::hoses::ID => {
+            if let Some(c) = child(c, "Hose") {
+                let work = |key: &str| {
+                    let work = child(c, key);
+                    let at = |key: &str| match work.and_then(|w| get(w, key)) {
+                        Some(Tag::IntArray(a)) => <[i32; 3]>::try_from(&a[..]).ok(),
+                        _ => None,
+                    };
+                    (at("LastPos"), at("AreaFrom").zip(at("AreaTo")), work.is_some_and(|w| flag(w, "Infinite")))
+                };
+                let ((root, area, infinite), filler) = (work("Drainer"), work("Filler"));
+                let offset = float(c, "Offset").unwrap_or(0.0);
+                let hose = crate::hoses::Hose {
+                    offset,
+                    previous: offset,
+                    tank: read_fluid(c),
+                    drainer: crate::hoses::Drainer::restore(root, area, infinite),
+                    filler: crate::hoses::Filler::restore(filler.0, filler.1, filler.2),
+                    ..Default::default()
+                };
+                st.storage.hoses.insert(pos, hose);
             }
         }
         crate::tanks::ID | crate::tanks::CREATIVE_ID => {

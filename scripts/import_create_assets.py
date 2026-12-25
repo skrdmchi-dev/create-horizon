@@ -495,6 +495,29 @@ def write_mode_icon(write, icons, folder, name, column, row):
     write(f"models/block/{folder}/{name}.json", model)
 
 
+def import_hose(source: str, create_assets: str) -> int:
+    """`--hose <Create source>`: the Hose Pulley's moving parts, and its coil at every step of
+    `HOSE_PULLEY_COIL`, which goes round once per block of hose (`AbstractPulleyVisual`)."""
+    main = os.path.join(source, "src", "main", "resources", "assets", "create")
+    models = os.path.join("models", "block", "hose_pulley")
+    parts = ("block", "item", "rope", "rope_half", "pulley_magnet", "rope_half_magnet")
+    files = [os.path.join(models, f"{n}.json") for n in parts]
+    files += [os.path.join("textures", "block", f"{n}.png") for n in ("hose", "hose_pulley", "hose_pulley_coil_scroll")]
+    for name in files:
+        os.makedirs(os.path.dirname(os.path.join(create_assets, name)), exist_ok=True)
+        shutil.copy(os.path.join(main, name), os.path.join(create_assets, name))
+    with open(os.path.join(main, models, "hose_coil.json"), encoding="utf-8") as f:
+        coil = json.load(f)
+    out = os.path.join(create_assets, models, "coil_scroll")
+    os.makedirs(out, exist_ok=True)
+    frames = 32
+    for frame in range(frames):
+        shifted = scroll_belt_model(coil, "create:block/hose_pulley_coil_scroll", frame * 16.0 / frames)
+        with open(os.path.join(out, f"{frame}.json"), "w", encoding="utf-8") as f:
+            json.dump(shifted, f, separators=(",", ":"))
+    return len(files) + frames
+
+
 def import_arm(source: str, create_assets: str) -> int:
     """`--arm <Create source>`: the Mechanical Arm's models, their textures and the mode icons."""
     source = os.path.join(source, "src", "main", "resources", "assets", "create")
@@ -829,6 +852,10 @@ def main():
     if "--arm" in sys.argv[1:]:
         n = import_arm(sys.argv[sys.argv.index("--arm") + 1], os.path.join(repo_root, "assets", "create"))
         print(f"Wrote {n} Mechanical Arm files")
+        return
+    if "--hose" in sys.argv[1:]:
+        n = import_hose(sys.argv[sys.argv.index("--hose") + 1], os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote {n} Hose Pulley files")
         return
     if "--windmill" in sys.argv[1:]:
         n = import_windmill(sys.argv[sys.argv.index("--windmill") + 1], os.path.join(repo_root, "assets", "create"))
