@@ -6,6 +6,8 @@
 #   ... -NoBuild   # reuse the newest build
 param(
     [switch]$NoBuild,
+    # Tests this build instead of the newest one.
+    [string]$Build = "",
     # Without a part, both run side by side, each in its own game, world and folder.
     [ValidateSet("", "andesite", "brass")][string]$Part = "",
     [string]$Launcher = "$env:USERPROFILE\Downloads\horizon-launcher.exe",
@@ -34,7 +36,9 @@ foreach ($made in "belt_scroll", "tunnel_mode") {
     throw "assets/create/models/block/$made is missing: run scripts/import_create_assets.py"
 }
 
-if ($NoBuild) {
+if ($Build) {
+    $name = $Build
+} elseif ($NoBuild) {
     $name = (Get-ChildItem $versions -Directory -Filter "native-c666da0-*" | Sort-Object LastWriteTime | Select-Object -Last 1).Name
 } else {
     # The launcher reports on stderr too, which Windows PowerShell would treat as an error.
@@ -49,7 +53,7 @@ $game = "$versions\$name\horizon-client.exe"
 Note "Using $name"
 if (-not $Part) {
     $children = foreach ($p in "andesite", "brass") {
-        Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -NoBuild -Part $p"
+        Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $name -Part $p"
     }
     $children | Wait-Process
     foreach ($p in "andesite", "brass") {

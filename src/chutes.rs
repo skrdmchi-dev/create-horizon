@@ -800,6 +800,16 @@ pub fn air_particles<T: Clone + PartialEq + SameItem>(
     out
 }
 
+/// Travel (a few blocks) and drag (in halves) as one number.
+pub fn pack_air(travel: f64, drag: f64) -> f64 {
+    travel + drag * 100.0
+}
+
+pub fn unpack_air(packed: f64) -> (f64, f64) {
+    let drag = (packed / 50.0).round() / 2.0;
+    (packed - drag * 100.0, drag)
+}
+
 /// `AirParticle.tick` after `age` ticks: the place and the sprite. `twirl` holds the radius, the
 /// starting angle in degrees and whether it turns about X instead of Z.
 pub fn air_particle_at(

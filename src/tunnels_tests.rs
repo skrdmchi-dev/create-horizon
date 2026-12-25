@@ -49,6 +49,15 @@ fn shapes_follow_the_blocks_beside_the_belt() {
     // Along +X the left is south.
     assert_eq!(shape_with(&[([0, 0, 1], depot)]), Shape::TLeft);
     assert_eq!(shape_with(&[([0, 0, -1], depot)]), Shape::TRight);
+    // Chutes count while their top is free (`ChuteBlockEntity.canDirectlyInsert`).
+    let chute = "create:chute[facing=down,shape=normal,waterlogged=false]";
+    let slide = "create:chute[facing=east,shape=normal,waterlogged=false]";
+    assert_eq!(shape_with(&[([0, 0, 1], chute), ([0, 0, -1], chute)]), Shape::Cross);
+    assert_eq!(shape_with(&[([0, 0, 1], chute), ([0, 1, 1], chute)]), Shape::Straight);
+    assert_eq!(shape_with(&[([0, 0, 1], slide)]), Shape::Straight);
+    let saw = |facing: &str| format!("create:mechanical_saw[axis_along_first=false,facing={facing}]");
+    assert_eq!(shape_with(&[([0, 0, 1], &saw("up"))]), Shape::TLeft);
+    assert_eq!(shape_with(&[([0, 0, 1], &saw("east"))]), Shape::Straight);
     let away = belt(Dir::South, Part::Start).state_string(false);
     let beside = belt(Dir::East, Part::Middle).state_string(false);
     assert_eq!(shape_with(&[([0, 0, 1], depot), ([0, 0, -1], &away)]), Shape::Cross);

@@ -846,7 +846,7 @@ pub fn draw_kinetics(
                 // Exact 1:1 `EncasedFanRenderer.java`: propeller spins at 5x speed inside casing!
                 let fan_deg = create_angle(
                     time_ticks,
-                    rec.rpm * 5.0,
+                    crate::engine::fan::propeller_speed(rec.rpm),
                     rotation_offset(pos, rec.facing.axis(), false),
                 );
                 let fl_front = sample_face_light(host, client_level, pos, rec.facing);
@@ -1478,7 +1478,15 @@ pub fn draw_storage_contents(
 
     // Also render items placed on Depots as crisp 3D extruded item models (BUG-05 fix: proper
     // `0.855` top-surface seat, `0.50` scale, clean bright lighting)!
-    for (&pos, held) in &storage.depots {
+    // `DepotRenderer`: outputs lie in a ring around the main item.
+    let ring = storage.depot_outputs.iter().flat_map(|(pos, items)| {
+        items.iter().enumerate().map(move |(i, item)| {
+            let (sin, cos) = (i as f32 * 45.0).to_radians().sin_cos();
+            (pos, item, [cos * 0.35, -sin * 0.35], 40.0 + 77.0 * i as f32)
+        })
+    });
+    let on_top = storage.depots.iter().map(|(pos, item)| (pos, item, [0.0; 2], 0.0));
+    for (&pos, held, [ox, oz], turn) in on_top.chain(ring) {
         if held.count == 0 {
             continue;
         }
@@ -1490,7 +1498,7 @@ pub fn draw_storage_contents(
         }
         if models.item_models.contains_key(&held.item_id) {
             let light = sample_light(host, client_level, [pos[0], pos[1] + 1, pos[2]]);
-            let xf = item_flat_transform([0.5, 0.855, 0.5], 0.0, 0.0, 0.50);
+            let xf = item_flat_transform([0.5 + ox, 0.855, 0.5 + oz], turn, 0.0, 0.50);
             model_batches
                 .entry(held.item_id.clone())
                 .or_default()
@@ -1499,7 +1507,11 @@ pub fn draw_storage_contents(
             let col = item_color(&held.item_id);
             push_mini_box(
                 &mut quads,
-                [pos[0] as f64 + 0.5, pos[1] as f64 + 0.855, pos[2] as f64 + 0.5],
+                [
+                    pos[0] as f64 + 0.5 + f64::from(ox),
+                    pos[1] as f64 + 0.855,
+                    pos[2] as f64 + 0.5 + f64::from(oz),
+                ],
                 [0.14, 0.035, 0.10],
                 col,
             );

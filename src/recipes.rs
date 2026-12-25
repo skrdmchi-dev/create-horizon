@@ -182,6 +182,10 @@ pub struct DeployerState {
 #[derive(Default)]
 pub struct MachineStorage {
     pub depots: HashMap<BlockKey3, HeldItem>,
+    /// `DepotBehaviour.processingOutputBuffer`.
+    pub depot_outputs: HashMap<BlockKey3, Vec<HeldItem>>,
+    /// The item a fan is processing on a depot, and how far it got.
+    pub depot_fans: HashMap<BlockKey3, (String, crate::engine::fan::Processing)>,
     pub basins: HashMap<BlockKey3, BasinState>,
     pub millstones: HashMap<BlockKey3, MillstoneState>,
     pub drains: HashMap<BlockKey3, FluidContainerState>,
@@ -205,52 +209,6 @@ pub fn spouting_result(input_item: &str, fluid_id: &str) -> Option<(&'static str
         ("minecraft:bread", "minecraft:milk") => Some(("create:sweet_roll", 250)),
         ("minecraft:dirt", "minecraft:water") => Some(("minecraft:mud", 250)),
         ("minecraft:gunpowder", "minecraft:water") => None,
-        _ => None,
-    }
-}
-
-/// Encased Fan bulk washing / blasting / smoking / haunting recipes!
-pub fn fan_processing_result(input_item: &str, catalyst: &str) -> Option<(&'static str, u32)> {
-    match catalyst {
-        "water" => match input_item {
-            "create:wheat_flour" => Some(("create:dough", 1)),
-            "minecraft:sand" => Some(("minecraft:clay_ball", 1)),
-            "minecraft:gravel" => Some(("minecraft:flint", 1)),
-            "create:crushed_raw_iron" => Some(("minecraft:iron_nugget", 9)),
-            "create:crushed_raw_gold" => Some(("minecraft:gold_nugget", 9)),
-            "create:crushed_raw_copper" => Some(("create:copper_nugget", 9)),
-            "create:crushed_raw_zinc" => Some(("create:zinc_nugget", 9)),
-            "minecraft:red_sand" => Some(("minecraft:gold_nugget", 3)),
-            "minecraft:soul_sand" => Some(("minecraft:quartz", 1)),
-            _ => None,
-        },
-        "lava" => match input_item {
-            "minecraft:raw_iron" | "create:crushed_raw_iron" => Some(("minecraft:iron_ingot", 1)),
-            "minecraft:raw_gold" | "create:crushed_raw_gold" => Some(("minecraft:gold_ingot", 1)),
-            "minecraft:raw_copper" | "create:crushed_raw_copper" => Some(("minecraft:copper_ingot", 1)),
-            "create:raw_zinc" | "create:crushed_raw_zinc" => Some(("create:zinc_ingot", 1)),
-            "minecraft:cobblestone" => Some(("minecraft:stone", 1)),
-            "minecraft:sand" => Some(("minecraft:glass", 1)),
-            _ => None,
-        },
-        "fire" => match input_item {
-            "create:dough" => Some(("minecraft:bread", 1)),
-            "minecraft:beef" => Some(("minecraft:cooked_beef", 1)),
-            "minecraft:porkchop" => Some(("minecraft:cooked_porkchop", 1)),
-            "minecraft:chicken" => Some(("minecraft:cooked_chicken", 1)),
-            "minecraft:potato" => Some(("minecraft:baked_potato", 1)),
-            "minecraft:kelp" => Some(("minecraft:dried_kelp", 1)),
-            _ => None,
-        },
-        "soul_fire" => match input_item {
-            "minecraft:sand" => Some(("minecraft:soul_sand", 1)),
-            "minecraft:cobblestone" => Some(("minecraft:blackstone", 1)),
-            "minecraft:torch" => Some(("minecraft:soul_torch", 1)),
-            "minecraft:campfire" => Some(("minecraft:soul_campfire", 1)),
-            "minecraft:lantern" => Some(("minecraft:soul_lantern", 1)),
-            "minecraft:apple" => Some(("minecraft:rotten_flesh", 1)),
-            _ => None,
-        },
         _ => None,
     }
 }
