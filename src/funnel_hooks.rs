@@ -10,6 +10,8 @@ use mod_api::{
     run_transaction,
 };
 
+use crate::engine::item_vault::SLOTS_PER_BLOCK;
+use crate::vaults::split_slot;
 use crate::belt_hooks::{BeltRandom, block_string, set_state, to_item, to_stack};
 use crate::belts::BeltWorld;
 use crate::engine::kinetics::{Axis, Pos};
@@ -341,6 +343,8 @@ enum Place {
     Deployer,
     /// Every crafter of a connected group, in the order they are filled.
     Crafters(Vec<Pos>),
+    /// The blocks of an Item Vault, 20 slots each.
+    Vault(Vec<Pos>),
 }
 
 /// What a funnel hangs on, as `InvManipulationBehaviour` reaches it.
@@ -378,6 +382,9 @@ impl<'a> Target<'a> {
             "create:chute" | "create:smart_chute" => Place::Chute,
             crate::deployer_hooks::ID => Place::Deployer,
             crate::crafter_hooks::ID => Place::Crafters(storage.crafters.inventories(pos)),
+            crate::vaults::ID => {
+                Place::Vault(crate::vault_hooks::reach(&*host, level, &storage.vaults, pos)?)
+            }
             crate::saw::ID if state.contains("facing=up") && facing != Dir::Down => Place::Saw,
             crate::crusher::ID => Place::Crusher,
             "create:belt" => {
@@ -467,6 +474,7 @@ impl Slots<ItemStack> for Target<'_> {
             Place::Deployer => self.storage.deployers.get(&self.pos).map_or(0, |d| d.slots()),
             Place::Millstone => 10,
             Place::Crafters(all) => all.len(),
+            Place::Vault(all) => all.len() * SLOTS_PER_BLOCK,
         }
     }
 
@@ -489,6 +497,10 @@ impl Slots<ItemStack> for Target<'_> {
                 Some(Stack { count: item.count, ..stack })
             }
             Place::Deployer => to_stack(self.host, self.storage.deployers.get(&self.pos)?.slot(slot)?),
+            Place::Vault(all) => {
+                let (block, slot) = split_slot(slot);
+                self.storage.vaults.stack(*all.get(block)?, slot).cloned()
+            }
             Place::Crafters(all) => {
                 to_stack(self.host, self.storage.crafters.get(*all.get(slot)?)?.slot.as_ref()?)
             }
@@ -532,6 +544,10 @@ impl Slots<ItemStack> for Target<'_> {
             // `MillstoneInventoryHandler`: nothing comes out of the input.
             Place::Millstone if slot == 0 => 0,
             Place::Saw | Place::Crusher | Place::Crafters(_) => 0,
+            Place::Vault(all) => {
+                let (block, slot) = split_slot(slot);
+                all.get(block).map_or(0, |&p| self.storage.vaults.extract(p, slot, amount, simulate))
+            }
             Place::Basin => self.storage.basin(self.pos).take(slot, amount, simulate),
             _ => {
                 let n = self.held(slot).map_or(0, |h| h.count).min(amount);
@@ -578,6 +594,10 @@ impl Slots<ItemStack> for Target<'_> {
                 .deployers
                 .get_mut(&self.pos)
                 .map_or(0, |d| d.insert(slot, stack, simulate)),
+            Place::Vault(all) => {
+                let (block, slot) = split_slot(slot);
+                all.get(block).map_or(0, |&p| self.storage.vaults.insert(p, slot, stack, simulate))
+            }
             Place::Crafters(all) => {
                 let one = || stack.payload.clone();
                 let fits = stack.count > 0

@@ -148,6 +148,93 @@ def generate_crafter_belts(create_assets: str) -> int:
     return 4 + 2 * 64 + 4 * 4
 
 
+def generate_vault_models(create_assets: str) -> int:
+    """`ItemVaultCTBehaviour`: one model per place in a vault, and the block state choosing it.
+
+    The block state says where the block sits across, up and along its vault, so the game's own
+    chunk drawing shows the connected textures."""
+    textures = os.path.join(create_assets, "textures", "block", "vault")
+    names = [f"vault_{side}_{size}" for side in ("top", "bottom", "front", "side") for size in ("medium", "large")]
+    missing = [n for n in names if not os.path.exists(os.path.join(textures, f"{n}.png"))]
+    if missing:
+        jar_path = find_create_jar(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        with zipfile.ZipFile(jar_path) as jar:
+            for name in missing:
+                with open(os.path.join(textures, f"{name}.png"), "wb") as f:
+                    f.write(jar.read(f"assets/create/textures/block/vault/{name}.png"))
+    with open(os.path.join(create_assets, "models", "block", "item_vault.json"), "r", encoding="utf-8") as f:
+        faces = json.load(f)["elements"][0]["faces"]
+
+    vectors = {"east": (1, 0, 0), "west": (-1, 0, 0), "up": (0, 1, 0), "down": (0, -1, 0),
+               "south": (0, 0, 1), "north": (0, 0, -1)}
+    opposite = {"east": "west", "west": "east", "up": "down", "down": "up", "south": "north", "north": "south"}
+    clockwise = {"north": "east", "east": "south", "south": "west", "west": "north"}
+
+    def axis_of(side):
+        return "xyz"[[bool(v) for v in vectors[side]].index(True)]
+
+    def tile(axis, face, place):
+        """`buildContext` and `AllCTTypes.RECTANGLE` for one face of a vault in the world."""
+        positive = sum(vectors[face]) > 0
+        if axis_of(face) == "y":
+            up, right = ("east", "north") if axis == "x" else ("north", "west")
+        elif axis_of(face) == axis:
+            up, right = "up", "south" if axis == "x" else "west"
+        else:
+            up, right = "east" if axis == "x" else "north", "up" if positive else "down"
+        if positive:
+            right = opposite[right]
+        if face == "down":
+            up, right = opposite[up], opposite[right]
+
+        def joined(side):
+            at = place["height" if axis_of(side) == "y" else "length" if axis_of(side) == axis else "across"]
+            return at in (("start", "middle") if sum(vectors[side]) > 0 else ("middle", "end"))
+
+        u, d, r, l = joined(up), joined(opposite[up]), joined(right), joined(opposite[right])
+        return 2 if l and r else 3 if l else 1 if r else 0, 1 if u and d else 2 if u else 0 if d else 3
+
+    out = os.path.join(create_assets, "models", "block", "item_vault")
+    os.makedirs(out, exist_ok=True)
+    variants, written = {}, 0
+    places = ("single", "start", "middle", "end")
+    for axis in ("x", "z"):
+        for large in (False, True):
+            for across in places:
+                for height in places:
+                    for length in places:
+                        key = f"axis={axis},large={str(large).lower()},across={across},height={height},length={length}"
+                        size = "large" if large else "medium"
+                        name = f"{axis}_{size}_{across}_{height}_{length}"
+                        model = {}
+                        for side, face in faces.items():
+                            # Vaults along X are turned by a quarter.
+                            world = clockwise.get(side, side) if axis == "x" else side
+                            kind = side if side in ("up", "down") else "front" if side in ("north", "south") else "side"
+                            kind = {"up": "top", "down": "bottom"}.get(kind, kind)
+                            shift = tile(axis, world, {"across": across, "height": height, "length": length}) * 2
+                            u0, v0, u1, v1 = face["uv"]
+                            inset = [0.02 if a < b else -0.02 for a, b in ((u0, u1), (v0, v1))]
+                            inset += [-i for i in inset]
+                            uv = [(v + i + 16 * s) / 4 for v, i, s in zip(face["uv"], inset, shift)]
+                            model[side] = {**face, "uv": uv, "texture": f"#{kind}", "cullface": side}
+                        body = {
+                            "parent": "block/block",
+                            "textures": {
+                                "particle": "create:block/vault/vault_top_small",
+                                **{k: f"create:block/vault/vault_{k}_{size}" for k in ("top", "bottom", "front", "side")},
+                            },
+                            "elements": [{"from": [0, 0, 0], "to": [16, 16, 16], "faces": model}],
+                        }
+                        with open(os.path.join(out, f"{name}.json"), "w", encoding="utf-8") as f:
+                            json.dump(body, f, separators=(",", ":"))
+                        written += 1
+                        variants[key] = {"model": f"create:block/item_vault/{name}", **({"y": 90} if axis == "x" else {})}
+    with open(os.path.join(create_assets, "blockstates", "item_vault.json"), "w", encoding="utf-8") as f:
+        json.dump({"variants": variants}, f, separators=(",", ":"))
+    return written
+
+
 def import_funnels(jar_path: str, create_assets: str) -> int:
     """Copies the funnel files that are missing here; existing files stay as they are."""
     wanted = re.compile(
@@ -479,6 +566,10 @@ def main():
         n = generate_crafter_belts(os.path.join(repo_root, "assets", "create"))
         print(f"Generated {n} Mechanical Crafter models")
         return
+    if "--vault" in sys.argv[1:]:
+        n = generate_vault_models(os.path.join(repo_root, "assets", "create"))
+        print(f"Generated {n} Item Vault models")
+        return
     if "--items" in sys.argv[1:]:
         n = generate_item_models(os.path.join(repo_root, "assets", "create"))
         print(f"Generated {n} extruded item models")
@@ -618,6 +709,7 @@ def main():
     print(f"  Generated {generate_item_models(create_assets)} item models + the fluid surface models")
     print(f"  Generated {generate_belt_frames(create_assets)} belt scroll models")
     print(f"  Generated {generate_crafter_belts(create_assets)} Mechanical Crafter models")
+    print(f"  Generated {generate_vault_models(create_assets)} Item Vault models")
     print(f"  Wrote {import_tunnels(jar_path, create_assets)} tunnel and belt casing files")
     print("Done! You can now build with `horizon-launcher native-build . ...`")
 

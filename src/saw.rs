@@ -311,7 +311,7 @@ pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: SawWrite
         }
     }
     for (entity, amount) in writes.hurts {
-        let _ = entity.hurt(host, "minecraft:generic", amount, None, None);
+        let _ = entity.hurt(host, "create:mechanical_saw", amount, None, None);
     }
     for (sound, at, volume, pitch) in writes.sounds {
         let _ = level.play_sound(host, sound, at, SoundSource::Blocks, volume, pitch);

@@ -170,6 +170,7 @@ pub struct MachineStorage {
     pub saws: HashMap<BlockKey3, crate::saw::SawState>,
     pub crafters: crate::crafter_hooks::Crafters<mod_api::ItemStack>,
     pub arms: HashMap<BlockKey3, crate::arm_hooks::Arm>,
+    pub vaults: crate::vault_hooks::Vaults,
     /// The controllers between Crushing Wheels.
     pub crushers: HashMap<BlockKey3, crate::crusher::Crusher>,
 }

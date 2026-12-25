@@ -31,6 +31,7 @@ use crate::engine::saw_processing::CuttingCycle;
 use crate::crusher::Crusher;
 use crate::saw::SawState;
 use crate::tunnels::{self, SameItem};
+use crate::vaults::Part;
 use crate::CreateState;
 
 type Pos = [i32; 3];
@@ -42,6 +43,19 @@ const WAKE_TICKS: u64 = 100;
 static MACHINES: AttachmentType<Compound> = AttachmentType {
     namespace: "create",
     name: "machines",
+    default: Compound::new,
+    codec: Some(AttachmentCodec {
+        encode: |c| Ok(c.clone()),
+        decode: |c| Ok(c.clone()),
+    }),
+    copy_on_death: false,
+    sync: false,
+};
+
+/// Item Vaults hold up to 1620 stacks, so they are only written when they change.
+static VAULTS: AttachmentType<Compound> = AttachmentType {
+    namespace: "create",
+    name: "vaults",
     default: Compound::new,
     codec: Some(AttachmentCodec {
         encode: |c| Ok(c.clone()),
@@ -83,6 +97,8 @@ pub struct Saves {
     /// Data that could not be read is left as it is.
     unreadable: HashSet<Chunk>,
     written: HashMap<Chunk, Compound>,
+    /// The saved blocks of Item Vaults.
+    vaults: HashMap<Chunk, BTreeMap<Pos, Compound>>,
     /// Items for belts whose chain is not complete yet, by controller.
     belts: HashMap<Pos, Inventory<ItemStack>>,
     waking: HashMap<Pos, u64>,
@@ -237,6 +253,47 @@ fn read_held(items: &impl Items<ItemStack>, c: &Compound) -> Option<HeldItem> {
         count: count(c, "count").filter(|n| *n > 0)?,
         data: child(c, "Item").and_then(|i| items.read(i)).map(Box::new),
     })
+}
+
+/// `ItemVaultBlockEntity.write`
+fn write_vault<T>(items: &impl Items<T>, pos: Pos, part: &Part<T>) -> Compound {
+    let mut c = Compound::new();
+    put(&mut c, "At", Tag::IntArray(pos.to_vec()));
+    if part.update {
+        put_bool(&mut c, "Uninitialized", true);
+    }
+    match part.controller {
+        Some(at) => put(&mut c, "Controller", Tag::IntArray(at.to_vec())),
+        None => {
+            put_int(&mut c, "Size", part.radius);
+            put_int(&mut c, "Length", part.length);
+        }
+    }
+    let slots = part.slots.iter().enumerate().filter_map(|(slot, stack)| {
+        let mut c = write_stack(items, stack.as_ref()?)?;
+        put_int(&mut c, "Slot", slot as i32);
+        Some(c)
+    });
+    put(&mut c, "Inventory", list(slots));
+    c
+}
+
+fn read_vault<T>(items: &impl Items<T>, c: &Compound, axis: crate::kinetics::Axis) -> Part<T> {
+    let mut part = Part::new(axis);
+    part.update = flag(c, "Uninitialized");
+    if let Some(Tag::IntArray(at)) = get(c, "Controller") {
+        part.controller = Pos::try_from(at.as_slice()).ok();
+    } else {
+        part.radius = int(c, "Size").unwrap_or(1).clamp(1, 3);
+        part.length = int(c, "Length").unwrap_or(1).clamp(1, 9);
+    }
+    for saved in children(c, "Inventory") {
+        let slot = count(saved, "Slot").and_then(|s| part.slots.get_mut(s as usize));
+        if let Some(slot) = slot {
+            *slot = read_stack(items, saved);
+        }
+    }
+    part
 }
 
 fn write_fluid(c: &mut Compound, fluid: &Option<(String, u32)>) {
@@ -1163,6 +1220,7 @@ pub fn load(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState) {
             }
         };
         st.saves.read.insert(chunk);
+        load_vaults(host, level, st, chunk);
         let Some(saved) = saved else { continue };
         if let Some(Tag::IntArray(blocks)) = get(&saved, "Blocks") {
             for pos in blocks.chunks_exact(3) {
@@ -1181,12 +1239,73 @@ pub fn load(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState) {
     st.saves.arrived = waiting;
 }
 
+fn load_vaults(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, chunk: Chunk) {
+    let saved = match VAULTS.get_existing(host, Holder::Chunk(chunk)) {
+        Ok(Some(saved)) => saved,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("create: the vaults of chunk {chunk:?} can't be read: {error:?}");
+            st.saves.unreadable.insert(chunk);
+            return;
+        }
+    };
+    for vault in children(&saved, "Vaults") {
+        let Some(Tag::IntArray(at)) = get(vault, "At") else { continue };
+        let Ok(pos) = Pos::try_from(at.as_slice()) else { continue };
+        crate::adopt_block(host, level, st, pos);
+        let Some(axis) = st.storage.vaults.get(pos).map(|p| p.axis) else { continue };
+        let part = read_vault(&(host as &dyn Host), vault, axis);
+        st.storage.vaults.restore(pos, part);
+        st.saves.vaults.entry(chunk).or_default().insert(pos, vault.clone());
+    }
+}
+
+fn store_vaults(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState) {
+    let mut chunks: BTreeMap<Chunk, Vec<Pos>> = BTreeMap::new();
+    for pos in std::mem::take(&mut st.storage.vaults.unsaved) {
+        chunks.entry(chunk_of(pos)).or_default().push(pos);
+    }
+    for (chunk, changed) in chunks {
+        if st.saves.unreadable.contains(&chunk) {
+            continue;
+        }
+        let loaded = level.chunk_ref(host, chunk).is_some_and(|c| c.loaded(host));
+        if !loaded || !st.saves.read.contains(&chunk) {
+            if loaded {
+                st.saves.arrived.push(chunk);
+            }
+            st.storage.vaults.unsaved.extend(changed);
+            continue;
+        }
+        let saved = st.saves.vaults.entry(chunk).or_default();
+        for &pos in &changed {
+            match st.storage.vaults.get(pos) {
+                Some(part) => saved.insert(pos, write_vault(&(&*host as &dyn Host), pos, part)),
+                None => saved.remove(&pos),
+            };
+        }
+        let holder = Holder::Chunk(chunk);
+        let result = if saved.is_empty() {
+            VAULTS.remove(host, holder).map(|_| ())
+        } else {
+            let mut c = Compound::new();
+            put(&mut c, "Vaults", list(saved.values().cloned()));
+            VAULTS.set(host, holder, c)
+        };
+        if let Err(error) = result {
+            eprintln!("create: chunk {chunk:?} can't take its vaults: {error:?}");
+            st.storage.vaults.unsaved.extend(changed);
+        }
+    }
+}
+
 /// Copies the machines whose state changed into their chunks. Done every tick: once the last player
 /// has gone to another dimension the Overworld can't be written to, and a copy that is behind its
 /// chunk would lose or double items.
 pub fn store(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState) {
     let tick = st.tick_counter;
     st.saves.waking.retain(|_, until| tick < *until);
+    store_vaults(host, level, st);
     let mut current = collect(host, st);
     for chunk in st.saves.written.keys() {
         current.entry(*chunk).or_default();

@@ -8,6 +8,7 @@ mod chutes;
 mod crafter_hooks;
 mod deployer_hooks;
 mod deployer_recipes;
+mod drill;
 mod depots;
 mod crusher;
 mod crushing_recipes;
@@ -32,6 +33,8 @@ mod render;
 mod saw;
 mod saw_recipes;
 mod value_settings;
+mod vault_hooks;
+mod vaults;
 mod world_kinetics;
 pub use engine::*;
 
@@ -42,7 +45,7 @@ use crate::engine::burner::{Burner, Candidate, Fuel, Heat};
 use crate::engine::kinetics::Axis;
 use crate::engine::placement::Direction as Dir;
 use crate::engine::pressing::{Action as PressAction, PressMode};
-use mod_api::{BlockShapeKind, HostBlockStates};
+use mod_api::BlockShapeKind;
 use mod_api::{
     BlockChangedEvent, BlockMetadata, BlockPart, BlockState, BlockUpdateFlags, ChunkLoadEvent, ClientHost,
     ClientResourcesReloadedEvent, ClientSetupEvent, ClientTickPostEvent, CrosshairTarget,
@@ -124,6 +127,7 @@ struct CreateState {
     /// Blocks changed since the last server tick, for tunnels and belt covers beside them.
     changed_blocks: Vec<[i32; 3]>,
     /// Stacks that broken brass tunnels were distributing.
+    placing_vaults: Vec<vault_hooks::Placing>,
     dropped_stacks: Vec<([i32; 3], engine::transport::Stack<ItemStack>)>,
     /// What a broken machine held.
     dropped_items: Vec<([i32; 3], HeldItem)>,
@@ -161,6 +165,8 @@ impl CreateState {
         self.fans.clear();
         self.fan_puffs.clear();
         fan_hooks::forget_world();
+        vault_hooks::forget_world();
+        self.placing_vaults.clear();
         crusher::forget_world();
         self.piston_cooldowns.clear();
         self.moving_pistons.clear();
@@ -717,6 +723,7 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     "create:mechanical_pump",
     crafter_hooks::ID,
     arm_hooks::ID,
+    vaults::ID,
 ];
 
 /// Exact 1:1 Create 6.0.10 block placement backed by `create_engine::placement`
@@ -995,6 +1002,17 @@ impl BlockPart for CreatePlacementPart {
                     }
                 }
             }
+            vaults::ID => {
+                let back = face.vector();
+                let on = level
+                    .block_state([dest[0] - back[0], dest[1] - back[1], dest[2] - back[2]])
+                    .and_then(|b| level.state_string(b))
+                    .and_then(|s| vaults::axis_of(&s));
+                let axis = vault_hooks::placement_axis(on, sneaking, horiz);
+                if let Ok(ns) = s.with(&meta, "axis", axis.name()) {
+                    s = ns;
+                }
+            }
             "create:mechanical_pump" => {
                 let facing = if sneaking { look } else { look.opposite() };
                 if let Ok(ns) = s.with(&meta, "facing", facing.name()) {
@@ -1086,9 +1104,13 @@ fn apply_block_change(
             if st.storage.crafters.set_state(pos, crafter) {
                 st.dropped_items.push((pos, HeldItem::new("create:crafter_slot_cover", 1)));
             }
+            let vault = (id == vaults::ID).then(|| axis_from_str(axis.as_deref().unwrap_or("z")));
+            let held = st.storage.vaults.set_state(pos, vault);
+            st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
             if let Some(held) = st.storage.chutes.set_state(pos, chute) {
                 st.dropped_stacks.push((pos, held));
             }
+            drill::neighbour_changed(&mut st, pos);
             st.belts.set_state(pos, belt);
             st.funnels.set_state(pos, funnel);
             if let Some(held) = st.tunnels.set_state(pos, tunnel) {
@@ -1219,6 +1241,9 @@ fn adopt_block(
                 if p.id == arm_hooks::ID {
                     let _ = arm_hooks::set_state(st, pos, Some(s.contains("ceiling=true")));
                 }
+                if let Some(axis) = vaults::axis_of(&s) {
+                    st.storage.vaults.set_state(pos, Some(axis));
+                }
                 if let Some(layout) = crafter_hooks::layout(&s) {
                     st.storage.crafters.set_state(pos, Some(layout));
                 }
@@ -1266,6 +1291,8 @@ fn adopt_block(
                 st.funnels.set_state(pos, None);
                 st.tunnels.set_state(pos, None);
                 st.storage.chutes.set_state(pos, None);
+                let held = st.storage.vaults.set_state(pos, None);
+                st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
             }
         }
     }
@@ -1299,6 +1326,8 @@ impl Hooks for CreateMod {
             let key = registrar.block_key(id);
             registrar.attach_block_part(key, "create_chute", Arc::clone(&chute));
         }
+        let vault = registrar.block_key(vaults::ID);
+        registrar.block_part(vault, vault_hooks::VaultPart);
         let air_key = registrar.particle_key("create:air");
         let fan_particles = fan_hooks::Particles::register(registrar);
         let crit_key = registrar.particle_key("minecraft:crit");
@@ -2717,6 +2746,10 @@ impl Hooks for CreateMod {
                     };
                     return Flow::Cancel;
                 }
+                if vault_hooks::classify(&state_str, held_id.as_deref(), sneaking, Dir::from_vector(event.click.hit.face)).is_some() {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
                 if deployer_hooks::classify(
                     &state_str,
                     event.click.pos,
@@ -2940,6 +2973,20 @@ impl Hooks for CreateMod {
                     InteractionResult::Success
                 };
                 return Flow::Cancel;
+            }
+            let vault_face = Dir::from_vector(event.click.hit.face);
+            if let Some(click) = vault_hooks::classify(&state_str, held_id.as_deref(), sneaking, vault_face) {
+                vault_hooks::click_server(server, level, pos, &state_str, event.click.player, click);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if !sneaking
+                && block_id == vaults::ID
+                && held_id.as_deref() == Some(vaults::ID)
+                && let (Some(face), Ok(mut st)) = (vault_face, state().lock())
+            {
+                let player = event.click.player;
+                st.placing_vaults.push(vault_hooks::Placing { player, on: pos, face });
             }
             if let Some(click) = deployer_hooks::classify(
                 &state_str,
@@ -3666,9 +3713,7 @@ impl CreateMod {
     /// Steps every machine once, as part of the Overworld's own tick.
     fn tick_machines(&self, host: &mut dyn ServerHost, overworld: mod_api::LevelRef) {
         let mut breaks: Vec<[i32; 3]> = Vec::new();
-        let mut break_progress_writes: Vec<(i32, [i32; 3], i32)> = Vec::new();
-        let mut break_effects: Vec<([i32; 3], BlockState)> = Vec::new();
-        let mut drill_hurts: Vec<(mod_api::EntityRef, f32)> = Vec::new();
+        let mut drill_writes = drill::DrillWrites::default();
         let mut burner_state_updates: Vec<([i32; 3], Heat)> = Vec::new();
         let mut block_state_writes: Vec<([i32; 3], String)> = Vec::new();
         let mut tank_sync_positions: Vec<[i32; 3]> = Vec::new();
@@ -3685,10 +3730,10 @@ impl CreateMod {
         let mut deployer_writes = deployer_hooks::DeployerWrites::default();
         let mut crafter_writes = crafter_hooks::CrafterWrites::default();
         let mut arm_writes = arm_hooks::ArmWrites::default();
+        let mut vault_writes = vault_hooks::VaultWrites::default();
         let mut fan_writes = fan_hooks::FanWrites::default();
         let mut crusher_writes = crusher::CrusherWrites::default();
         let mut basin_writes = basin_hooks::BasinWrites::default();
-        let mut felled: Vec<([i32; 3], [i32; 3], String)> = Vec::new();
 
         // Snapshot all live dropped item entities ONCE for Basin pickup + Mechanical Press ground pressing!
         let world_items: Vec<(mod_api::EntityRef, ItemStack, [f64; 3])> = overworld
@@ -4014,162 +4059,8 @@ impl CreateMod {
             // 7. Mechanical Mixers.
             basin_hooks::tick_mixers(host, &mut st, &mut basin_writes);
 
-            // 8. Mechanical Drills: Exact `BlockBreakingKineticBlockEntity` cracking stages (0..9)
-            //    + `DrillBlock.entityInside` player & mob damage (`getDamage(speed)`)!
-            let active_drills: Vec<([i32; 3], Dir, f32, bool)> = st
-                .kinetics
-                .nodes
-                .iter()
-                .filter(|(_, n)| n.rpm.abs() > 0.1)
-                .filter(|(_, n)| {
-                    n.block_id == "create:mechanical_drill"
-                        || (n.block_id == saw::ID && n.facing.axis() != Axis::Y)
-                })
-                .map(|(&p, n)| (p, n.facing, n.rpm.abs(), n.block_id == saw::ID))
-                .collect();
-            let active_drill_set: HashSet<[i32; 3]> =
-                active_drills.iter().map(|(p, _, _, _)| *p).collect();
-            // Clear crack overlays on any drill that stopped spinning or was removed!
-            let stale_drills: Vec<[i32; 3]> = st
-                .drill_break_targets
-                .keys()
-                .copied()
-                .filter(|p| !active_drill_set.contains(p))
-                .collect();
-            for sp in stale_drills {
-                if let Some((old_target, old_bid)) = st.drill_break_targets.remove(&sp) {
-                    break_progress_writes.push((old_bid, old_target, -1));
-                }
-                st.drills.remove(&sp);
-            }
-            for (dpos, facing, rpm, is_saw) in active_drills {
-                let fv = facing.vector();
-                let target = [dpos[0] + fv[0], dpos[1] + fv[1], dpos[2] + fv[2]];
-                // Stable negative breaker ID per drill position (matches `BlockBreakingKineticBlockEntity`)
-                let breaker_id = -(((dpos[0].wrapping_mul(73856093)
-                    ^ dpos[1].wrapping_mul(19349663)
-                    ^ dpos[2].wrapping_mul(83492791))
-                    & 0x3FFF_FFFF)
-                    .max(1));
-
-                // 8a. Hurt players & mobs intersecting the spinning Drill cone (`DrillBlock.java:62-73, 133-139`)!
-                let s = rpm as f64;
-                let dmg = ((s / 16.0).min(2.0) + (s / 32.0).min(4.0) + (s / 64.0).min(4.0))
-                    .clamp(1.0, 10.0) as f32;
-                let x0 = (dpos[0] as f64 - 0.1).min(dpos[0] as f64 + fv[0] as f64 * 0.95);
-                let y0 = (dpos[1] as f64 - 0.1).min(dpos[1] as f64 + fv[1] as f64 * 0.95);
-                let z0 = (dpos[2] as f64 - 0.1).min(dpos[2] as f64 + fv[2] as f64 * 0.95);
-                let x1 = (dpos[0] as f64 + 1.1).max(dpos[0] as f64 + 1.0 + fv[0] as f64 * 0.95);
-                let y1 = (dpos[1] as f64 + 1.1).max(dpos[1] as f64 + 1.0 + fv[1] as f64 * 0.95);
-                let z1 = (dpos[2] as f64 + 1.1).max(dpos[2] as f64 + 1.0 + fv[2] as f64 * 0.95);
-                // `saw::tick` hurts whoever touches a saw.
-                if let Some(ents) = overworld
-                    .entities_in(host, [x0, y0, z0], [x1, y1, z1])
-                    .filter(|_| !is_saw)
-                {
-                    for ent in ents {
-                        let is_item = host.item_entity(ent).is_some();
-                        if !is_item {
-                            drill_hurts.push((ent, dmg));
-                        }
-                    }
-                }
-                // Also explicitly check online players standing directly against the spinning drill bit!
-                for player_ref in host.players().server_players() {
-                    let pent = player_ref.entity();
-                    if let Some(ppos) = pent.position(host).filter(|_| !is_saw) {
-                        // Player AABB is [x-0.3..x+0.3, y..y+1.8, z-0.3..z+0.3]
-                        let hit_x = ppos[0] + 0.35 >= x0 && ppos[0] - 0.35 <= x1;
-                        let hit_y = ppos[1] + 1.8 >= y0 && ppos[1] <= y1;
-                        let hit_z = ppos[2] + 0.35 >= z0 && ppos[2] - 0.35 <= z1;
-                        if hit_x && hit_y && hit_z {
-                            drill_hurts.push((pent, dmg));
-                        }
-                    }
-                }
-
-                // 8b. Progressive block mining with REAL vanilla cracking stages `0..9` (`set_break_progress`)!
-                let target_bs = overworld.block_state(host, target);
-                let target_str = target_bs.and_then(|bs| host.block_state_string(bs));
-                let breakable = target_str.as_deref().is_some_and(|s| {
-                    !s.starts_with("minecraft:air")
-                        && !s.starts_with("minecraft:cave_air")
-                        && !s.starts_with("minecraft:void_air")
-                        && !s.starts_with("minecraft:water")
-                        && !s.starts_with("minecraft:lava")
-                        && !s.starts_with("minecraft:bedrock")
-                        && !s.starts_with("minecraft:barrier")
-                        && (!is_saw || saw::is_sawable(s))
-                });
-                if !breakable {
-                    if let Some((old_target, old_bid)) = st.drill_break_targets.remove(&dpos) {
-                        break_progress_writes.push((old_bid, old_target, -1));
-                    }
-                    st.drills.remove(&dpos);
-                    continue;
-                }
-                let entry = st.drills.entry(dpos).or_insert((0, 0));
-                if entry.1 > 0 {
-                    entry.1 -= 1;
-                    // Emit subtle digging spark/chip particles while actively drilling!
-                    if st.tick_counter % 4 == 0 {
-                        st.pending_env_particles.push((
-                            [
-                                target[0] as f64 + 0.5 - fv[0] as f64 * 0.45,
-                                target[1] as f64 + 0.5 - fv[1] as f64 * 0.45,
-                                target[2] as f64 + 0.5 - fv[2] as f64 * 0.45,
-                            ],
-                            [-fv[0] as f64 * 0.08, 0.08, -fv[2] as f64 * 0.08],
-                            3,
-                        ));
-                    }
-                    continue;
-                }
-                let break_speed = (rpm / 100.0).max(0.05);
-                // Approximate vanilla hardness from block name (exact Create `destroyProgress += clamp(speed/hardness, 1, 10-p)`)
-                let hardness = match target_str.as_deref().unwrap_or("") {
-                    s if s.starts_with("minecraft:obsidian") || s.starts_with("minecraft:crying_obsidian") => 50.0,
-                    s if s.starts_with("minecraft:deepslate") || s.starts_with("minecraft:iron_block") || s.starts_with("minecraft:diamond_block") => 3.5,
-                    s if s.contains("_ore") || s.starts_with("minecraft:cobblestone") || s.starts_with("minecraft:gold_block") => 2.5,
-                    s if s.starts_with("minecraft:dirt") || s.starts_with("minecraft:grass_block") || s.starts_with("minecraft:sand") || s.starts_with("minecraft:gravel") => 0.6,
-                    s if s.contains("log") || s.contains("planks") || s.contains("wood") => 2.0,
-                    _ => 1.5,
-                };
-                let hardness = target_bs
-                    .filter(|_| is_saw)
-                    .and_then(|bs| host.block_states().destroy_speed(bs))
-                    .map_or(hardness, |h| h.max(0.01));
-                let step_inc = ((break_speed / hardness) as i32).clamp(1, 10 - entry.0);
-                entry.0 += step_inc;
-                sounds.push((
-                    match target_str.as_deref() {
-                        Some(t) if is_saw && t.contains("_leaves") => "minecraft:block.grass.hit",
-                        Some(_) if is_saw => "minecraft:block.wood.hit",
-                        _ => "minecraft:block.stone.hit",
-                    },
-                    [target[0] as f64 + 0.5, target[1] as f64 + 0.5, target[2] as f64 + 0.5],
-                    0.25,
-                    1.0,
-                ));
-                if entry.0 >= 10 {
-                    if let Some(bs) = target_bs {
-                        break_effects.push((target, bs));
-                    }
-                    breaks.push(target);
-                    if let Some(s) = target_str.filter(|_| is_saw) {
-                        felled.push((dpos, target, s));
-                    }
-                    break_progress_writes.push((breaker_id, target, -1));
-                    st.drill_break_targets.remove(&dpos);
-                    st.drills.remove(&dpos);
-                } else {
-                    // Display REAL vanilla cracking stage `0..=9` on the mined block!
-                    let stage = (entry.0 - 1).clamp(0, 9);
-                    entry.1 = ((hardness / break_speed) as i32).max(1);
-                    break_progress_writes.push((breaker_id, target, stage));
-                    st.drill_break_targets.insert(dpos, (target, breaker_id));
-                }
-            }
+            // 8. Mechanical Drills, and Saws cutting trees.
+            drill::tick(host, overworld, &mut st, &mut drill_writes);
 
             // 9. Millstones.
             millstone::tick(
@@ -4186,6 +4077,7 @@ impl CreateMod {
             crafter_hooks::tick(host, overworld, &mut st, &mut crafter_writes);
             arm_hooks::tick(host, overworld, &mut st, &mut arm_writes, &mut funnel_writes);
             hopper_hooks::tick(host, overworld, &mut st);
+            vault_hooks::tick(&mut st, &mut vault_writes);
 
             // 11. Encased Fans.
             fan_hooks::tick(
@@ -4810,17 +4702,7 @@ impl CreateMod {
         chute_hooks::apply_writes(host, overworld, chute_writes);
         tunnel_hooks::apply_writes(host, overworld, tunnel_writes);
 
-        for (bid, bpos, stage) in break_progress_writes {
-            let _ = overworld.set_break_progress(host, bid, bpos, stage);
-        }
-
-        for (bpos, bs) in break_effects {
-            let _ = overworld.block_break_effect(host, bpos, bs);
-        }
-
-        for (ent, dmg) in drill_hurts {
-            let _ = ent.hurt(host, "minecraft:generic", dmg, None, None);
-        }
+        drill::apply_writes(host, overworld, drill_writes);
 
         for tpos in tank_sync_positions {
             if let Some(bs) = overworld.block_state(host, tpos) {
@@ -4868,23 +4750,13 @@ impl CreateMod {
         }
         for bpos in breaks {
             let _ = overworld.destroy_block(host, bpos, true, None, false);
-            let _ = overworld.play_sound(
-                host,
-                "minecraft:block.wood.break",
-                [bpos[0] as f64 + 0.5, bpos[1] as f64 + 0.5, bpos[2] as f64 + 0.5],
-                SoundSource::Blocks,
-                1.0,
-                0.9,
-            );
         }
 
-        for (saw_pos, cut, broken) in felled {
-            saw::fell(host, overworld, saw_pos, cut, &broken);
-        }
         saw::apply_writes(host, overworld, saw_writes);
         deployer_hooks::apply_writes(host, overworld, deployer_writes);
         crafter_hooks::apply_writes(host, overworld, crafter_writes);
         arm_hooks::apply_writes(host, overworld, arm_writes);
+        vault_hooks::apply_writes(host, overworld, vault_writes);
         fan_hooks::apply_writes(host, overworld, fan_writes);
         crusher::apply_writes(host, overworld, crusher_writes);
         basin_hooks::apply_writes(host, overworld, basin_writes);
