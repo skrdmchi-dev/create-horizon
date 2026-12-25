@@ -563,7 +563,7 @@ pub fn draw_fluids(
             batches[which][tile].push(ModelInstance::new(at, transform, TILES[which].2, light, Overlay::NONE));
         });
     };
-    let mut stream = |fill: &mut dyn FnMut([f32; 3], [f32; 3]), low: f32, high: f32, width: f32| {
+    let stream = |fill: &mut dyn FnMut([f32; 3], [f32; 3]), low: f32, high: f32, width: f32| {
         let r = width / 32.0;
         if r > 1e-4 {
             fill([0.5 - r, low, 0.5 - r], [0.5 + r, high, 0.5 + r]);

@@ -80,7 +80,9 @@ function Stand($x, $y, $z) {
 }
 function Clear-Deck {
     $script:floor = $null
-    Ctl fill -4 120 -8 24 132 14 minecraft:air | Out-Null
+    Ctl fill -8 120 -8 24 132 14 minecraft:air | Out-Null
+    # Standing somewhere leaves a hole in the floor.
+    Ctl fill -8 119 -8 24 119 14 minecraft:stone | Out-Null
     Ctl command "kill @e[type=minecraft:item]" | Out-Null
     Start-Sleep -Milliseconds 600
     Ctl command "kill @e[type=minecraft:item]" | Out-Null
@@ -178,21 +180,20 @@ try {
     Ctl setblock 4 120 1 "minecraft:comparator[facing=north]" | Out-Null
     Source 0 120 5
     Ctl setblock 2 120 5 $pipe | Out-Null
-    Source 8 120 5
-    Ctl setblock 10 120 5 "create:smart_fluid_pipe[face=floor,facing=east]" | Out-Null
-    Ctl setblock 11 120 5 create:fluid_tank | Out-Null
-    Ctl setblock 11 120 6 "minecraft:comparator[facing=north]" | Out-Null
-    Stand 10.4 121 7.5
+    # Out of reach of the water the open end pours out.
+    Source 13 120 5
+    Ctl setblock 15 120 5 "create:smart_fluid_pipe[face=floor,facing=east]" | Out-Null
+    Ctl setblock 16 120 5 create:fluid_tank | Out-Null
+    Ctl setblock 16 120 6 "minecraft:comparator[facing=north]" | Out-Null
+    Stand 15.4 121 7.5
     Hold minecraft:lava_bucket 1
-    Ctl look-at 10.29 120.95 5.5 | Out-Null
-    Start-Sleep -Milliseconds 300
-    Ctl mouse right click | Out-Null
+    Click 15 120 5 up
     Pour minecraft:water_bucket 0 120 5
     Pour minecraft:water_bucket 0 120 0
-    Pour minecraft:water_bucket 8 120 5
+    Pour minecraft:water_bucket 13 120 5
     Within "an open pipe end pours out a source block" 15 { (State 3 120 5) -match "water\[level=0" }
     Check "a closed valve lets nothing through" ((Signal 4 120 1) -eq 0) "signal $(Signal 4 120 1)"
-    Check "a filter for lava stops water" ((Signal 11 120 6) -eq 0) "signal $(Signal 11 120 6)"
+    Check "a filter for lava stops water" ((Signal 16 120 6) -eq 0) "signal $(Signal 16 120 6)"
     Ctl setblock 3 120 -1 "create:creative_motor[facing=south]" | Out-Null
     Within "a turned valve opens and the tank fills" 12 { (Signal 4 120 1) -gt 0 }
     Stand 2.5 121 3.5
@@ -253,9 +254,14 @@ try {
     $script:floor = $null
     Start-Sleep -Milliseconds 800
     Stand 0.5 120 10.5
+    # Creative players keep what they pour out, which would prove nothing.
+    Ctl command "gamemode survival" | Out-Null
     Hold minecraft:honey_bottle 1
     Click 0 120 7 up
     Has "after a restart the drain still holds water and refuses honey" minecraft:honey_bottle 1
+    Hold minecraft:bucket 1
+    Click 0 120 7 up
+    Has "as in Create, an empty bucket takes nothing out" minecraft:bucket 1
     Check "the comparator still reads it" ((Signal 0 120 8) -eq 10) "signal $(Signal 0 120 8)"
 } finally {
     Stop-Game
