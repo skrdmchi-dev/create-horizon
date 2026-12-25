@@ -4,9 +4,13 @@ mod chute_hooks;
 mod chutes;
 mod deployer_hooks;
 mod deployer_recipes;
+mod depots;
+mod crusher;
+mod crushing_recipes;
 mod engine;
 mod fan_hooks;
 mod fan_recipes;
+mod millstone;
 mod frame_clock;
 mod funnel_hooks;
 mod funnels;
@@ -73,6 +77,7 @@ struct CreateState {
     fan_puffs: Vec<([f64; 3], engine::fan::ProcessingType)>,
     fan_random: belt_hooks::BeltRandom,
     fan_particles: Option<fan_hooks::Particles>,
+    crit_particle_key: Option<ParticleKey>,
     piston_cooldowns: HashMap<[i32; 3], u32>,
     moving_pistons: HashMap<[i32; 3], MovingPiston>,
     pending_tank_sync: HashSet<[i32; 3]>,
@@ -145,6 +150,7 @@ impl CreateState {
         self.fans.clear();
         self.fan_puffs.clear();
         fan_hooks::forget_world();
+        crusher::forget_world();
         self.piston_cooldowns.clear();
         self.moving_pistons.clear();
         self.pending_tank_sync.clear();
@@ -531,6 +537,74 @@ fn sync_burner_record(
     }
 }
 
+/// A machine turned one item of a Depot's stack into `count` of `id`. Returns what found no room.
+fn convert_on_depot(host: &dyn Host, st: &mut CreateState, pos: [i32; 3], id: &str, count: u32) -> u32 {
+    let maximum = make_stack(host, id, 1)
+        .and_then(|s| host.max_stack_size(s.item()))
+        .unwrap_or(64);
+    let angle = st.belt_random.next(360) as i32;
+    st.storage.convert_one(pos, HeldItem { item_id: id.to_owned(), count }, maximum, angle)
+}
+
+/// Whether `SharedDepotBlockMethods.onUse` takes the click: only the top, and as with any block not
+/// while sneaking with an item.
+fn depot_click(block: &str, held: Option<&str>, sneaking: bool, face: Dir) -> bool {
+    block == "create:depot" && face == Dir::Up && !(sneaking && held.is_some())
+}
+
+/// `SharedDepotBlockMethods.onUse`.
+fn use_depot(server: &mut dyn ServerHost, level: mod_api::LevelRef, pos: [i32; 3], player: u128, empty_handed: bool) {
+    let Some(p) = server.player(player) else { return };
+    let (top, outputs) = {
+        let Ok(mut st) = state().lock() else { return };
+        let top = st.storage.depots.remove(&pos).filter(|h| h.count > 0);
+        (top, st.storage.depot_outputs.remove(&pos).unwrap_or_default())
+    };
+    let center = pos.map(|v| f64::from(v) + 0.5);
+    let took = top.is_some();
+    let mut left_over = Vec::new();
+    for old in top.into_iter().chain(outputs) {
+        let Some(stack) = make_stack(server, &old.item_id, old.count) else { continue };
+        let item = stack.item();
+        let carried = |server: &dyn ServerHost| -> u32 {
+            let slots = p.inventory_slots(server).unwrap_or_default();
+            slots.iter().filter(|(_, s)| s.item() == item).map(|(_, s)| s.count()).sum()
+        };
+        let before = carried(server);
+        let _ = p.give_stack(server, stack);
+        let fitted = carried(server).saturating_sub(before);
+        if fitted < old.count {
+            left_over.push(HeldItem { count: old.count - fitted, ..old });
+        }
+    }
+    // Read after that: what came back may have joined the held stack.
+    let slot = p.selected_slot(server).map(|s| s as u32);
+    // An empty hand puts nothing down, even when an item just landed in it.
+    let held = slot.filter(|_| !empty_handed).and_then(|slot| {
+        let slots = p.inventory_slots(server).unwrap_or_default();
+        slots.into_iter().find(|(s, _)| *s == slot).map(|(_, stack)| stack)
+    });
+    let held = held
+        .and_then(|stack| Some((resolve_item_id(server, stack.item())?, stack.count())))
+        .filter(|(id, count)| *count > 0 && id != "create:mechanical_arm");
+    let facing = p.entity().rotation(server).map_or(Dir::North, |r| horizontal_from_yaw(r[0]));
+    if let (Some(slot), Some(_)) = (slot, &held) {
+        let _ = p.set_inventory_slot(server, slot, None);
+    }
+    if took {
+        let _ = level.play_sound(server, "minecraft:entity.item.pickup", center, SoundSource::Players, 0.2, 1.5);
+    }
+    let Ok(mut st) = state().lock() else { return };
+    let st = &mut *st;
+    st.dropped_items.extend(left_over.into_iter().map(|h| (pos, h)));
+    if let Some((item_id, count)) = held {
+        let angle = st.belt_random.next(360) as i32;
+        st.storage.put_on_depot(pos, HeldItem { item_id, count }, Some(facing), angle);
+        // A hand lays it down halfway in.
+        st.storage.depot_slides.insert(pos, depots::Slide::new(Some(facing), 0.25, angle));
+    }
+}
+
 fn consume_held_in_survival(
     server: &mut dyn ServerHost,
     player_id: u128,
@@ -555,24 +629,6 @@ fn consume_held_in_survival(
             }
         }
     }
-}
-
-/// A machine turned one item of a Depot's stack into `count` of `id`. Returns what found no room.
-fn convert_on_depot(_host: &dyn Host, st: &mut CreateState, pos: [i32; 3], id: &str, count: u32) -> u32 {
-    let made = HeldItem { item_id: id.to_owned(), count };
-    match st.storage.depots.get_mut(&pos) {
-        Some(held) if held.count > 1 => {
-            held.count -= 1;
-            let outputs = st.storage.depot_outputs.entry(pos).or_default();
-            match outputs.iter_mut().find(|o| o.item_id == id && o.count + count <= 64) {
-                Some(output) => output.count += count,
-                None => outputs.push(made),
-            }
-        }
-        Some(held) => *held = made,
-        None => return count,
-    }
-    0
 }
 
 const PLACEMENT_BLOCKS: &[&str] = &[
@@ -973,7 +1029,9 @@ fn apply_block_change(
             st.known_millstones.insert(pos);
         } else {
             st.known_millstones.remove(&pos);
-            st.storage.millstones.remove(&pos);
+            if let Some(mut mill) = st.storage.millstones.remove(&pos) {
+                st.dropped_items.extend(mill.take_all().into_iter().map(|h| (pos, h)));
+            }
         }
         if id != "create:mechanical_drill" && id != saw::ID {
             st.drills.remove(&pos);
@@ -1143,6 +1201,9 @@ impl Hooks for CreateMod {
         }
         let air_key = registrar.particle_key("create:air");
         let fan_particles = fan_hooks::Particles::register(registrar);
+        let crit_key = registrar.particle_key("minecraft:crit");
+        let wheel = registrar.block_key(crusher::WHEEL);
+        registrar.block_part(wheel, crusher::WheelPart);
         let flame_key = registrar.particle_key("minecraft:flame");
         let soul_key = registrar.particle_key("minecraft:soul_fire_flame");
         let splash_key = registrar.particle_key("minecraft:splash");
@@ -1158,6 +1219,7 @@ impl Hooks for CreateMod {
             st.dust_particle_key = Some(dust_key);
             st.air_particle_key = Some(air_key);
             st.fan_particles = Some(fan_particles);
+            st.crit_particle_key = Some(crit_key);
         }
     }
 
@@ -1311,6 +1373,11 @@ impl Hooks for CreateMod {
             partial,
             event.draw,
         );
+
+        {
+            let CreateState { models, storage, .. } = &mut *st;
+            render::draw_depot_items(host, models, storage, view, partial, event.draw);
+        }
 
         // 3b. Render smoothly-sliding Mechanical Piston contraptions (head + poles + pushed blocks!)
         render::draw_moving_pistons(host, &st.models, &st.moving_pistons, partial, event.draw);
@@ -1510,6 +1577,11 @@ impl Hooks for CreateMod {
         belt_hooks::carry_local_player(host);
         fan_hooks::push_local_player(host);
         fan_hooks::emit_particles(host);
+        let crit = state().lock().ok().and_then(|st| st.crit_particle_key);
+        if let Some(crit) = crit {
+            crusher::client_tick(host, crit);
+        }
+        millstone::client_tick(host);
         belt_hooks::connector_preview(host);
         let use_down = host
             .mapping("key.use")
@@ -2291,17 +2363,6 @@ impl Hooks for CreateMod {
                                 wear,
                             );
                         }
-                        "create:millstone" => {
-                            let mill = st.storage.millstones.get(&bpos).cloned().unwrap_or_default();
-                            goggles_hud::draw_millstone_goggles_overlay(
-                                &mut st.goggles_hud,
-                                event.draw,
-                                goggles_key,
-                                &mill,
-                                &rec,
-                                wear,
-                            );
-                        }
                         "create:mechanical_piston" | "create:sticky_mechanical_piston" => {
                             let mut poles = 0usize;
                             if let Some(lvl) = host.client_session().client_level() {
@@ -2565,21 +2626,9 @@ impl Hooks for CreateMod {
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
-            if !sneaking && parsed.id == "create:millstone" && held_id.is_none() {
-                let has_out = state()
-                    .lock()
-                    .ok()
-                    .and_then(|st| {
-                        st.storage
-                            .millstones
-                            .get(&event.click.pos)
-                            .map(|m| !m.outputs.is_empty())
-                    })
-                    .unwrap_or(false);
-                if has_out {
-                    *event.cancellation_result = InteractionResult::Success;
-                    return Flow::Cancel;
-                }
+            if parsed.id == millstone::ID && held_id.is_none() {
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
             }
             if !sneaking && parsed.id == "create:blaze_burner" {
                 if let Some(stack) = event.click.stack {
@@ -2609,7 +2658,7 @@ impl Hooks for CreateMod {
                 }
             }
             if (parsed.id == "create:hand_crank" && !(sneaking && held_id.is_some()))
-                || parsed.id == "create:depot"
+                || depot_click(parsed.id, held_id.as_deref(), sneaking, click_face)
             {
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
@@ -2982,58 +3031,9 @@ impl Hooks for CreateMod {
             return Flow::Cancel;
         }
 
-        // 4. Depot: place, swap, or take item cleanly (BUG-05: always cancel, clean pickup sound, no break specks!)
-        if block_id == "create:depot" && !sneaking {
-            if let Ok(mut st) = state().lock() {
-                let outputs = st.storage.depot_outputs.remove(&pos).unwrap_or_default();
-                if let Some(item_id) = held_id.clone() {
-                    let prev = st.storage.depots.insert(
-                        pos,
-                        HeldItem {
-                            item_id: item_id.clone(),
-                            count: 1,
-                        },
-                    );
-                    drop(st);
-                    consume_held_in_survival(server, event.click.player, &item_id);
-                    for old in prev.into_iter().chain(outputs) {
-                        if let (Some(p), Some(stack)) =
-                            (player, make_stack(server, &old.item_id, old.count))
-                        {
-                            let _ = p.give_stack(server, stack);
-                        }
-                    }
-                    let _ = level.play_sound(
-                        server,
-                        "minecraft:entity.item.pickup",
-                        [pos[0] as f64 + 0.5, pos[1] as f64 + 0.9, pos[2] as f64 + 0.5],
-                        SoundSource::Blocks,
-                        0.3,
-                        1.1,
-                    );
-                    *event.cancellation_result = InteractionResult::Success;
-                    return Flow::Cancel;
-                } else if let Some(held) = st.storage.depots.remove(&pos) {
-                    drop(st);
-                    for held in std::iter::once(held).chain(outputs) {
-                        if let (Some(p), Some(stack)) =
-                            (player, make_stack(server, &held.item_id, held.count))
-                        {
-                            let _ = p.give_stack(server, stack);
-                        }
-                    }
-                    let _ = level.play_sound(
-                        server,
-                        "minecraft:entity.item.pickup",
-                        [pos[0] as f64 + 0.5, pos[1] as f64 + 0.9, pos[2] as f64 + 0.5],
-                        SoundSource::Blocks,
-                        0.35,
-                        1.35,
-                    );
-                    *event.cancellation_result = InteractionResult::Success;
-                    return Flow::Cancel;
-                }
-            }
+        // 4. Depot: hand over what lies on it, then put the whole held stack down.
+        if depot_click(&block_id, held_id.as_deref(), sneaking, click_face) {
+            use_depot(server, level, pos, event.click.player, held_id.is_none());
             *event.cancellation_result = InteractionResult::Success;
             return Flow::Cancel;
         }
@@ -3474,75 +3474,11 @@ impl Hooks for CreateMod {
             return Flow::Cancel;
         }
 
-        // 7. Millstone: insert millable held item OR empty-hand extract outputs (BUG-03!)
-        if block_id == "create:millstone" && !sneaking {
-            if let Some(item_id) = held_id.as_deref() {
-                if recipes::milling_result(item_id).is_some() {
-                    let inserted = if let Ok(mut st) = state().lock() {
-                        st.known_millstones.insert(pos);
-                        let mill = st.storage.millstones.entry(pos).or_default();
-                        match &mut mill.input {
-                            Some(h) if h.item_id == item_id && h.count < 64 => {
-                                h.count += 1;
-                                true
-                            }
-                            None => {
-                                mill.input = Some(HeldItem {
-                                    item_id: item_id.to_owned(),
-                                    count: 1,
-                                });
-                                mill.timer = 100;
-                                true
-                            }
-                            _ => false,
-                        }
-                    } else {
-                        false
-                    };
-                    if inserted {
-                        consume_held_in_survival(server, event.click.player, item_id);
-                        *event.cancellation_result = InteractionResult::Success;
-                        return Flow::Cancel;
-                    }
-                }
-            } else {
-                let extracted: Vec<HeldItem> = state()
-                    .lock()
-                    .ok()
-                    .and_then(|mut st| {
-                        st.storage
-                            .millstones
-                            .get_mut(&pos)
-                            .map(|m| {
-                                // The input only comes back once there is no output.
-                                let mut taken = std::mem::take(&mut m.outputs);
-                                if taken.is_empty() {
-                                    taken.extend(m.input.take());
-                                }
-                                taken
-                            })
-                    })
-                    .unwrap_or_default();
-                if !extracted.is_empty() {
-                    if let Some(p) = player.as_ref() {
-                        for h in extracted {
-                            if let Some(stack) = make_stack(server, &h.item_id, h.count) {
-                                let _ = p.give_stack(server, stack);
-                            }
-                        }
-                    }
-                    let _ = level.play_sound(
-                        server,
-                        "minecraft:entity.item.pickup",
-                        [pos[0] as f64 + 0.5, pos[1] as f64 + 0.8, pos[2] as f64 + 0.5],
-                        SoundSource::Blocks,
-                        0.35,
-                        1.3,
-                    );
-                    *event.cancellation_result = InteractionResult::Success;
-                    return Flow::Cancel;
-                }
-            }
+        // 7. Millstone: an empty hand takes things out.
+        if block_id == millstone::ID && held_id.is_none() {
+            millstone::take_items(server, pos, event.click.player);
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
         }
 
         Flow::Continue
@@ -3602,6 +3538,7 @@ impl Hooks for CreateMod {
     }
 
     fn living_drops(&self, host: &mut dyn ServerHost, event: &mut LivingDropsEvent<'_>) -> Flow {
+        crusher::still_drops(event);
         let drops: Vec<ItemStack> = event.drops.iter().map(|d| d.stack.clone()).collect();
         let killer = u32::try_from(event.source.causing).ok();
         if deployer_hooks::collect_drops(host, event.entity, killer, &drops) {
@@ -3694,6 +3631,7 @@ impl CreateMod {
         let mut tank_sync_positions: Vec<[i32; 3]> = Vec::new();
         let mut spawns: Vec<([f64; 3], &'static str, u32, [f64; 3])> = Vec::new();
         let mut sounds: Vec<(&'static str, [f64; 3], f32, f32)> = Vec::new();
+        let mut depot_sounds = Vec::new();
         let mut discards: Vec<mod_api::EntityRef> = Vec::new();
         let mut stack_updates: Vec<(mod_api::EntityRef, ItemStack)> = Vec::new();
         let mut belt_writes = belt_hooks::BeltWrites::default();
@@ -3703,6 +3641,7 @@ impl CreateMod {
         let mut saw_writes = saw::SawWrites::default();
         let mut deployer_writes = deployer_hooks::DeployerWrites::default();
         let mut fan_writes = fan_hooks::FanWrites::default();
+        let mut crusher_writes = crusher::CrusherWrites::default();
         let mut felled: Vec<([i32; 3], [i32; 3], String)> = Vec::new();
 
         // Snapshot all live dropped item entities ONCE for Basin pickup + Mechanical Press ground pressing!
@@ -3871,6 +3810,10 @@ impl CreateMod {
             }
 
             // 6. Mechanical Presses: BOTH Depots AND Dropped Ground Item Entities (`vid_actual` 01:20-01:25!)
+            {
+                let CreateState { storage, belt_random, .. } = &mut *st;
+                storage.tick_depots(belt_random);
+            }
             let presses: Vec<([i32; 3], f32)> = st
                 .kinetics
                 .nodes
@@ -3885,6 +3828,7 @@ impl CreateMod {
                     .storage
                     .depots
                     .get(&depot_pos)
+                    .filter(|_| st.storage.depot_ready(depot_pos))
                     .and_then(|h| recipes::pressing_result(&h.item_id))
                     .is_some();
 
@@ -3943,30 +3887,20 @@ impl CreateMod {
                         pitch,
                     ));
                     if has_depot_recipe {
-                        if let Some(held) = st.storage.depots.remove(&depot_pos) {
+                        if let Some(held) = st.storage.depots.get(&depot_pos).cloned() {
+                            let center = depot_pos.map(|v| f64::from(v) + 0.5);
                             st.pending_item_particles.push((
-                                [
-                                    depot_pos[0] as f64 + 0.5,
-                                    depot_pos[1] as f64 + 0.92,
-                                    depot_pos[2] as f64 + 0.5,
-                                ],
+                                [center[0], center[1] + 0.42, center[2]],
                                 held.item_id.clone(),
                                 12,
                                 false,
                             ));
-                            if let Some((out_id, out_count)) =
-                                recipes::pressing_result(&held.item_id)
-                            {
-                                spawns.push((
-                                    [
-                                        depot_pos[0] as f64 + 0.5,
-                                        depot_pos[1] as f64 + 0.95,
-                                        depot_pos[2] as f64 + 0.5,
-                                    ],
-                                    out_id,
-                                    out_count,
-                                    [0.0, 0.08, 0.0],
-                                ));
+                            if let Some((id, count)) = recipes::pressing_result(&held.item_id) {
+                                let over = convert_on_depot(host, &mut st, depot_pos, id, count);
+                                if over > 0 {
+                                    let at = [center[0], center[1] + 0.5, center[2]];
+                                    spawns.push((at, id, over, [0.0; 3]));
+                                }
                             }
                         }
                     } else if let Some((idx, out_id, out_count)) = ground_match {
@@ -4035,6 +3969,7 @@ impl CreateMod {
                 &mut absorbed_indices,
                 &mut chute_writes,
             );
+            depot_sounds = std::mem::take(&mut st.storage.depot_sounds);
             for (pos, item) in std::mem::take(&mut st.dropped_items) {
                 saw_writes.drop_at(pos, item);
             }
@@ -4356,121 +4291,15 @@ impl CreateMod {
                 }
             }
 
-            // 9. Millstones: Absorb dropped items on top & mill at exact `clamp(|rpm/16|, 1, 512)` (BUG-03!)
-            for (idx, (ent, stack, epos)) in world_items.iter().enumerate() {
-                if absorbed_indices.contains(&idx) {
-                    continue;
-                }
-                let mx = epos[0].floor() as i32;
-                let my = (epos[1] - 0.12).floor() as i32;
-                let mz = epos[2].floor() as i32;
-                for mpos in [[mx, my, mz], [mx, epos[1].floor() as i32, mz]] {
-                    let is_mill = st.known_millstones.contains(&mpos)
-                        || st
-                            .kinetics
-                            .nodes
-                            .get(&mpos)
-                            .is_some_and(|n| n.block_id == "create:millstone");
-                    if !is_mill {
-                        continue;
-                    }
-                    let fy = epos[1] - mpos[1] as f64;
-                    if !(0.45..=1.55).contains(&fy) {
-                        continue;
-                    }
-                    if let Some(item_id) = resolve_item_with_state(host, &mut st, stack.item()) {
-                        if recipes::milling_result(&item_id).is_some() {
-                            st.known_millstones.insert(mpos);
-                            let mill = st.storage.millstones.entry(mpos).or_default();
-                            let ok = match &mut mill.input {
-                                Some(h) if h.item_id == item_id && h.count < 64 => {
-                                    h.count = h.count.saturating_add(stack.count()).min(64);
-                                    true
-                                }
-                                None => {
-                                    mill.input = Some(HeldItem {
-                                        item_id: item_id.clone(),
-                                        count: stack.count(),
-                                    });
-                                    mill.timer = 100;
-                                    true
-                                }
-                                _ => false,
-                            };
-                            if ok {
-                                discards.push(*ent);
-                                absorbed_indices.insert(idx);
-                                sounds.push((
-                                    "minecraft:entity.item.pickup",
-                                    [mpos[0] as f64 + 0.5, mpos[1] as f64 + 1.0, mpos[2] as f64 + 0.5],
-                                    0.25,
-                                    1.3,
-                                ));
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            let active_mills: Vec<([i32; 3], f32)> = st
-                .kinetics
-                .nodes
-                .iter()
-                .filter(|(_, n)| n.block_id == "create:millstone" && n.rpm.abs() > 0.1)
-                .map(|(&p, n)| (p, n.rpm.abs()))
-                .collect();
-            for (mpos, rpm) in active_mills {
-                let speed = ((rpm / 16.0).floor() as i32).clamp(1, 512);
-                let cur_tick = st.tick_counter;
-                let mut completed_in: Option<String> = None;
-                let mut particle_in: Option<String> = None;
-                if let Some(mill) = st.storage.millstones.get_mut(&mpos) {
-                    if let Some(inp) = mill.input.as_mut() {
-                        if inp.count > 0 {
-                            if mill.timer <= 0 {
-                                mill.timer = 100;
-                            }
-                            mill.timer -= speed;
-                            if cur_tick % 3 == 0 {
-                                particle_in = Some(inp.item_id.clone());
-                            }
-                            if mill.timer <= 0 {
-                                completed_in = Some(inp.item_id.clone());
-                                inp.count -= 1;
-                                if inp.count == 0 {
-                                    mill.input = None;
-                                } else {
-                                    mill.timer = 100;
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(pid) = particle_in {
-                    st.pending_item_particles.push((
-                        [mpos[0] as f64 + 0.5, mpos[1] as f64 + 0.72, mpos[2] as f64 + 0.5],
-                        pid,
-                        3,
-                        false,
-                    ));
-                }
-                if let Some(in_id) = completed_in {
-                    if let Some((out_id, out_count)) = recipes::milling_result(&in_id) {
-                        if let Some(mill) = st.storage.millstones.get_mut(&mpos) {
-                            mill.add_output(out_id, out_count);
-                            if in_id == "minecraft:wheat" && cur_tick % 4 == 0 {
-                                mill.add_output("minecraft:wheat_seeds", 1);
-                            }
-                        }
-                        sounds.push((
-                            "minecraft:block.grindstone.use",
-                            [mpos[0] as f64 + 0.5, mpos[1] as f64 + 0.6, mpos[2] as f64 + 0.5],
-                            0.22,
-                            1.15,
-                        ));
-                    }
-                }
-            }
+            // 9. Millstones.
+            millstone::tick(
+                host,
+                &mut st,
+                &world_items,
+                &mut absorbed_indices,
+                &mut discards,
+                &mut saw_writes.shrinks,
+            );
 
             // 10. Deployers.
             deployer_hooks::tick(host, overworld, &mut st, &mut deployer_writes);
@@ -4525,6 +4354,9 @@ impl CreateMod {
                 }
                 let depot_pos = [spos[0], spos[1] - 2, spos[2]];
                 let recipe_opt = st.storage.depots.get(&depot_pos).and_then(|held| {
+                    if !st.storage.depot_ready(depot_pos) {
+                        return None;
+                    }
                     let sp = st.storage.spouts.get(&spos)?;
                     let (fid, amt) = sp.tank.fluid.as_ref()?;
                     let (out_id, cost) = recipes::spouting_result(&held.item_id, fid)?;
@@ -4562,9 +4394,10 @@ impl CreateMod {
                         ));
                     }
                     if fire_now {
-                        if let Some(h) = st.storage.depots.get_mut(&depot_pos) {
-                            h.item_id = out_id.to_owned();
-                            h.count = 1;
+                        let over = convert_on_depot(host, &mut st, depot_pos, out_id, 1);
+                        if over > 0 {
+                            let [x, y, z] = depot_pos.map(f64::from);
+                            spawns.push(([x + 0.5, y + 1.0, z + 0.5], out_id, over, [0.0; 3]));
                         }
                         let pk = if fid == "minecraft:lava" { 2 } else { 1 };
                         for i in 0..10 {
@@ -4583,86 +4416,15 @@ impl CreateMod {
                 }
             }
 
-            // 13. Crushing Wheels: Exact 1-block gap pair + strict inward-spin crushing rule (BUG-13!)
-            let crushers: Vec<([i32; 3], Axis, f32)> = st
-                .kinetics
-                .nodes
-                .iter()
-                .filter(|(_, n)| n.block_id == "create:crushing_wheel" && n.rpm.abs() > 0.1)
-                .map(|(&p, n)| (p, n.axis, n.rpm))
-                .collect();
-            for &(wpos, waxis, wrpm) in &crushers {
-                // Check partner +2 blocks away along X or Z (perpendicular to wheel axis)
-                let pair_off = match waxis {
-                    Axis::Z => [2, 0, 0],
-                    Axis::X => [0, 0, 2],
-                    Axis::Y => continue,
-                };
-                let partner = [wpos[0] + pair_off[0], wpos[1], wpos[2] + pair_off[2]];
-                let Some(prec) = st.kinetics.nodes.get(&partner) else {
-                    continue;
-                };
-                if prec.block_id != "create:crushing_wheel"
-                    || prec.axis != waxis
-                    || prec.rpm.abs() < 0.1
-                {
-                    continue;
-                }
-                // Opposite signs required for inward/outward pair!
-                if wrpm.signum() == prec.rpm.signum() {
-                    continue;
-                }
-                let gap = [wpos[0] + pair_off[0] / 2, wpos[1], wpos[2] + pair_off[2] / 2];
-                // Exact inward-spin check (`CrushingWheelBlock.updateControllers`):
-                // For Axis::Z pair along +X: left wheel (`wpos`) must spin CW (`< 0` or `> 0`) inward;
-                // right wheel (`partner`) opposite!
-                let inward = match waxis {
-                    Axis::Z => wrpm > 0.0 && prec.rpm < 0.0,
-                    Axis::X => wrpm < 0.0 && prec.rpm > 0.0,
-                    Axis::Y => false,
-                };
-                for (idx, (ent, stack, epos)) in world_items.iter().enumerate() {
-                    if absorbed_indices.contains(&idx) {
-                        continue;
-                    }
-                    let gx = (epos[0] - (gap[0] as f64 + 0.5)).abs();
-                    let gy = (epos[1] - (gap[1] as f64 + 0.5)).abs();
-                    let gz = (epos[2] - (gap[2] as f64 + 0.5)).abs();
-                    if gx <= 0.65 && gz <= 0.65 && gy <= 0.85 {
-                        if !inward {
-                            // Outward spin rejects items upward!
-                            if let Some(in_id) = resolve_item_with_state(host, &mut st, stack.item()) {
-                                let _ = in_id;
-                            }
-                            continue;
-                        }
-                        if let Some(in_id) = resolve_item_with_state(host, &mut st, stack.item()) {
-                            if let Some((out_id, out_count)) = recipes::milling_result(&in_id) {
-                                discards.push(*ent);
-                                absorbed_indices.insert(idx);
-                                st.pending_item_particles.push((
-                                    [gap[0] as f64 + 0.5, gap[1] as f64 + 0.5, gap[2] as f64 + 0.5],
-                                    in_id.clone(),
-                                    10,
-                                    false,
-                                ));
-                                spawns.push((
-                                    [gap[0] as f64 + 0.5, gap[1] as f64 - 0.55, gap[2] as f64 + 0.5],
-                                    out_id,
-                                    stack.count().saturating_mul(out_count).min(64),
-                                    [0.0, -0.1, 0.0],
-                                ));
-                                sounds.push((
-                                    "minecraft:block.grindstone.use",
-                                    [gap[0] as f64 + 0.5, gap[1] as f64 + 0.5, gap[2] as f64 + 0.5],
-                                    0.35,
-                                    0.9,
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
+            // 13. Crushing Wheels.
+            crusher::tick(
+                host,
+                overworld,
+                &mut st,
+                &world_items,
+                &mut absorbed_indices,
+                &mut crusher_writes,
+            );
 
             // 14. Drain queued Fluid Tank vertical merge updates (BUG-08!)
             if !st.pending_tank_sync.is_empty() {
@@ -5239,6 +5001,7 @@ impl CreateMod {
         saw::apply_writes(host, overworld, saw_writes);
         deployer_hooks::apply_writes(host, overworld, deployer_writes);
         fan_hooks::apply_writes(host, overworld, fan_writes);
+        crusher::apply_writes(host, overworld, crusher_writes);
 
         for (bpos, new_heat) in burner_state_updates {
             if let Some(bs) = overworld.block_state(host, bpos) {
@@ -5282,6 +5045,10 @@ impl CreateMod {
             }
         }
 
+        for (pos, from) in depot_sounds {
+            let (sound, volume, pitch) = depots::insert_sound(from);
+            sounds.push((sound, pos.map(|v| f64::from(v) + 0.5), volume, pitch));
+        }
         for (snd, pos, vol, pitch) in sounds {
             let _ = overworld.play_sound(host, snd, pos, SoundSource::Blocks, vol, pitch);
         }

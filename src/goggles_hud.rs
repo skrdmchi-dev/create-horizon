@@ -4,7 +4,7 @@ use crate::deployer_hooks::DeployerState;
 use crate::engine::deployer::Mode;
 use crate::engine::kinetics::Status;
 use crate::recipes::{
-    BasinState, FluidContainerState, MillstoneState, display_fluid_name,
+    BasinState, FluidContainerState, display_fluid_name,
     display_item_name,
 };
 use crate::world_kinetics::KineticRecord;
@@ -437,44 +437,3 @@ pub fn draw_piston_goggles_overlay(
     render_goggle_box(hud, draw, goggles_item, &lines);
 }
 
-/// Optional Millstone contents suffix when hovering a Millstone with items inside!
-pub fn draw_millstone_goggles_overlay(
-    hud: &mut GogglesHudState,
-    draw: &mut dyn DrawContext,
-    goggles_item: Option<ItemKey>,
-    mill: &MillstoneState,
-    rec: &KineticRecord,
-    wearing_goggles: bool,
-) {
-    if !wearing_goggles {
-        hud.hover_frames = 0;
-        return;
-    }
-    let mut lines: Vec<Vec<(String, u32)>> = Vec::new();
-    let used_su = 4.0 * rec.rpm.abs();
-    lines.push(vec![("Kinetic Stats:".to_owned(), 0xFFFF_FFFF)]);
-    lines.push(vec![(" Kinetic Stress Impact:".to_owned(), 0xFFAA_AAAA)]);
-    lines.push(vec![
-        (format!(" {}su", format_commas(used_su)), 0xFF55_FFFF),
-        (" at current speed".to_owned(), 0xFF55_5555),
-    ]);
-    if let Some(inp) = &mill.input {
-        if inp.count > 0 {
-            lines.push(vec![
-                (" Milling: ".to_owned(), 0xFFAA_AAAA),
-                (display_item_name(&inp.item_id), 0xFFFF_D700),
-                (format!(" x{}", inp.count), 0xFF55_FF55),
-            ]);
-        }
-    }
-    for out in &mill.outputs {
-        if out.count > 0 {
-            lines.push(vec![
-                (" Output: ".to_owned(), 0xFFAA_AAAA),
-                (display_item_name(&out.item_id), 0xFF55_FF55),
-                (format!(" x{}", out.count), 0xFFAA_AAAA),
-            ]);
-        }
-    }
-    render_goggle_box(hud, draw, goggles_item, &lines);
-}

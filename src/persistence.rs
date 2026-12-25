@@ -22,6 +22,7 @@ use crate::recipes::{BasinState, FluidContainerState, HeldItem, MillstoneState};
 use crate::render::MovingPiston;
 use crate::chutes::Chute;
 use crate::engine::saw_processing::CuttingCycle;
+use crate::crusher::Crusher;
 use crate::saw::SawState;
 use crate::tunnels::{self, SameItem};
 use crate::CreateState;
@@ -540,6 +541,32 @@ fn read_saw(c: &Compound) -> SawState {
     saw
 }
 
+/// `CrushingWheelControllerBlockEntity.write`. A mob in it is found again.
+fn write_crusher(crusher: &Crusher) -> Option<Compound> {
+    if crusher.is_empty() {
+        return None;
+    }
+    let mut c = Compound::new();
+    if let Some(input) = &crusher.input {
+        put(&mut c, "Input", Tag::Compound(write_held(input)));
+    }
+    put(&mut c, "Outputs", list(crusher.outputs.iter().map(write_held)));
+    put_float(&mut c, "ProcessingTime", crusher.cycle.remaining);
+    put_bool(&mut c, "AppliedRecipe", crusher.cycle.applied);
+    Some(c)
+}
+
+fn read_crusher(c: &Compound) -> Crusher {
+    let mut crusher = Crusher {
+        input: child(c, "Input").and_then(read_held),
+        outputs: children(c, "Outputs").filter_map(read_held).collect(),
+        ..Crusher::default()
+    };
+    crusher.cycle.remaining = float(c, "ProcessingTime").unwrap_or(0.0);
+    crusher.cycle.applied = flag(c, "AppliedRecipe") && !crusher.is_empty();
+    crusher
+}
+
 /// `ChuteBlockEntity.write`, and the filter of a Smart Chute.
 fn write_chute<T: Clone + PartialEq + SameItem>(items: &impl Items<T>, chute: &Chute<T>) -> Compound {
     let mut c = Compound::new();
@@ -640,6 +667,11 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
             put_text(&mut c, "FanProcessingType", kind.id());
             put_int(&mut c, "FanProcessingTime", fan.time);
         }
+        if let Some(slide) = storage.depot_slides.get(&pos) {
+            put_float(&mut c, "Pos", slide.at);
+            put_int(&mut c, "Angle", slide.angle);
+            put_int(&mut c, "InDirection", slide.from.unwrap_or(Dir::Up) as i32);
+        }
         if let Some(outputs) = storage.depot_outputs.get(&pos) {
             put(&mut c, "OutputBuffer", list(outputs.iter().map(write_held)));
         }
@@ -698,6 +730,12 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
     for (&pos, saw) in &storage.saws {
         if let Some(c) = write_saw(saw) {
             add(pos, "Saw", c);
+        }
+    }
+    for (&pos, crusher) in &storage.crushers {
+        if let Some(c) = write_crusher(crusher) {
+            blocks.insert(pos);
+            add(pos, "Crusher", c);
         }
     }
     for (pos, chute) in storage.chutes.iter() {
@@ -779,6 +817,11 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
                 st.storage.saws.insert(pos, read_saw(saw));
             }
         }
+        crate::crusher::ID => {
+            if let Some(crusher) = child(c, "Crusher") {
+                st.storage.crushers.insert(pos, read_crusher(crusher));
+            }
+        }
         "create:mechanical_piston" | "create:sticky_mechanical_piston" => {
             if let Some(piston) = child(c, "Piston").and_then(read_piston) {
                 st.moving_pistons.insert(pos, piston);
@@ -802,6 +845,10 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
                 let outputs: Vec<HeldItem> = children(d, "OutputBuffer").filter_map(read_held).collect();
                 if !outputs.is_empty() {
                     st.storage.depot_outputs.insert(pos, outputs);
+                }
+                if let (Some(at), Some(angle)) = (float(d, "Pos"), int(d, "Angle")) {
+                    let from = side(d, "InDirection").filter(|s| s.axis() != crate::kinetics::Axis::Y);
+                    st.storage.depot_slides.insert(pos, crate::depots::Slide::new(from, at, angle));
                 }
                 st.storage.depots.insert(pos, held);
             }

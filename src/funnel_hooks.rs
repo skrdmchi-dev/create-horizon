@@ -18,7 +18,7 @@ use crate::engine::transport::{Stack, Transported};
 use crate::funnels::{
     self, Flap, FunnelState, Mode, Slots, Support, extract, insert_stacked, take_from_belt,
 };
-use crate::recipes::{self, HeldItem, MachineStorage};
+use crate::recipes::{HeldItem, MachineStorage};
 use crate::tunnels;
 use crate::{CreateState, dir_from_api, horizontal_from_yaw, make_stack, state};
 
@@ -334,6 +334,8 @@ enum Place {
     Millstone,
     /// `ProcessingInventory`: takes one item while empty and never gives any out.
     Saw,
+    /// The same between two Crushing Wheels, for a whole stack.
+    Crusher,
     Belt,
     Chute,
     Deployer,
@@ -377,6 +379,7 @@ impl<'a> Target<'a> {
             "create:chute" | "create:smart_chute" => Place::Chute,
             crate::deployer_hooks::ID => Place::Deployer,
             crate::saw::ID if state.contains("facing=up") && facing != Dir::Down => Place::Saw,
+            crate::crusher::ID => Place::Crusher,
             "create:belt" => {
                 belts.as_ref()?;
                 Place::Belt
@@ -462,7 +465,7 @@ impl Slots<ItemStack> for Target<'_> {
     fn slots(&mut self) -> usize {
         match &self.place {
             Place::Container(items) => items.size(self.host),
-            Place::Depot | Place::Belt | Place::Chute | Place::Saw => 1,
+            Place::Depot | Place::Belt | Place::Chute | Place::Saw | Place::Crusher => 1,
             Place::Deployer => self.storage.deployers.get(&self.pos).map_or(0, |d| d.slots()),
             Place::Basin => self
                 .storage
@@ -527,7 +530,7 @@ impl Slots<ItemStack> for Target<'_> {
                 .map_or(0, |d| d.extract(slot, amount, simulate)),
             // `MillstoneInventoryHandler`: nothing comes out of the input.
             Place::Millstone if slot == 0 => 0,
-            Place::Saw => 0,
+            Place::Saw | Place::Crusher => 0,
             _ => {
                 let n = self.held(slot).map_or(0, |h| h.count).min(amount);
                 if !simulate && n > 0 {
@@ -585,12 +588,11 @@ impl Slots<ItemStack> for Target<'_> {
                 };
                 let n = stack.count.min(stack.maximum);
                 if !simulate {
-                    self.storage.depots.insert(
+                    self.storage.put_on_depot(
                         self.pos,
-                        HeldItem {
-                            item_id: id,
-                            count: n,
-                        },
+                        HeldItem { item_id: id, count: n },
+                        None,
+                        self.angle,
                     );
                 }
                 n
@@ -635,34 +637,26 @@ impl Slots<ItemStack> for Target<'_> {
                 }
                 1
             }
+            Place::Crusher => {
+                let Some(id) = self.plain_id(&stack.payload) else {
+                    return 0;
+                };
+                let crusher = self.storage.crushers.entry(self.pos).or_default();
+                let count = stack.count.min(stack.maximum);
+                let held = HeldItem { item_id: id, count };
+                let fits = if simulate {
+                    crusher.clone().insert(held)
+                } else {
+                    crusher.insert(held)
+                };
+                if fits { count } else { 0 }
+            }
             Place::Millstone => {
-                let Some(id) = self
-                    .plain_id(&stack.payload)
-                    .filter(|id| slot == 0 && recipes::milling_result(id).is_some())
-                else {
+                let Some(id) = self.plain_id(&stack.payload).filter(|_| slot == 0) else {
                     return 0;
                 };
                 let mill = self.storage.millstones.entry(self.pos).or_default();
-                let have = mill
-                    .input
-                    .as_ref()
-                    .filter(|h| h.count > 0)
-                    .map(|h| (h.item_id == id, h.count));
-                let n = match have {
-                    Some((false, _)) => 0,
-                    Some((true, c)) => stack.count.min(stack.maximum.saturating_sub(c)),
-                    None => stack.count.min(stack.maximum),
-                };
-                if !simulate && n > 0 {
-                    if have.is_none() {
-                        mill.timer = 100;
-                    }
-                    mill.input = Some(HeldItem {
-                        item_id: id,
-                        count: have.map_or(0, |(_, c)| c) + n,
-                    });
-                }
-                n
+                mill.insert(&id, stack.count, stack.maximum, simulate)
             }
         }
     }
@@ -951,18 +945,32 @@ fn empty_depot(
     writes: &mut FunnelWrites,
 ) {
     let depot = below(pos);
-    let Some(held) = storage.depots.get(&depot).filter(|h| h.count > 0).cloned() else {
+    if !storage.depot_ready(depot) {
         return;
-    };
-    let Some(stack) = make_stack(host, &held.item_id, held.count).and_then(|s| to_stack(host, &s))
-    else {
+    }
+    // The output slots first, then the stack on top.
+    let outputs = storage.depot_outputs.get(&depot).cloned().unwrap_or_default();
+    let held = storage.depots.get(&depot).cloned();
+    for (slot, held) in outputs.into_iter().map(Some).chain([held]).enumerate() {
+        let Some(held) = held.filter(|h| h.count > 0) else { continue };
+        let Some(stack) =
+            make_stack(host, &held.item_id, held.count).and_then(|s| to_stack(host, &s))
+        else {
+            continue;
+        };
+        let left =
+            try_insert(host, level, storage, belts, names, random, funnels, pos, &stack, writes).count;
+        if left == held.count {
+            continue;
+        }
+        let outputs = storage.depot_outputs.entry(depot).or_default();
+        if let Some(output) = outputs.get_mut(slot) {
+            output.count = left;
+            outputs.retain(|h| h.count > 0);
+        } else if let Some(top) = storage.depots.get_mut(&depot) {
+            top.count = left;
+        }
         return;
-    };
-    let left = try_insert(host, level, storage, belts, names, random, funnels, pos, &stack, writes);
-    if left.count == 0 {
-        storage.depots.remove(&depot);
-    } else if let Some(held) = storage.depots.get_mut(&depot) {
-        held.count = left.count;
     }
 }
 
@@ -1040,12 +1048,11 @@ fn push_to_belt(
         if on_saw {
             return storage.saws.entry(under).or_default().insert(id);
         }
-        storage.depots.insert(
+        storage.put_on_depot(
             under,
-            HeldItem {
-                item_id: id.clone(),
-                count: stack.count,
-            },
+            HeldItem { item_id: id.clone(), count: stack.count },
+            Some(facing),
+            angle,
         );
     }
     true

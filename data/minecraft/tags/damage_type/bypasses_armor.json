@@ -1,5 +1,6 @@
 {
   "values": [
+    "create:crush",
     "create:fan_fire",
     "create:fan_lava"
   ]

@@ -487,14 +487,14 @@ try {
     Note ("lying there (expect a chute and 7 iron, unless picked up): " + (Ctl entities 8 item).Trim())
     Have "inventory after mining" '"item":"create:chute"'
 
-    # A click on a Depot takes one from the hand.
+    # A click on a Depot takes the whole stack from the hand.
     Ctl setblock 7 120 2 "create:depot" | Out-Null
     Ctl command "clear @s" | Out-Null
     Ctl give minecraft:gold_ingot 5 | Out-Null
     Stand 7.5 120 4.5
     Ctl select minecraft:gold_ingot | Out-Null
     Click 7 120 2 up
-    Have "4 gold left" '"minecraft:gold_ingot":4'
+    Have "the whole stack is down" '"counts":\{\}'
     Ctl give minecraft:diamond_pickaxe 1 | Out-Null
     Ctl give create:chute 4 | Out-Null
 

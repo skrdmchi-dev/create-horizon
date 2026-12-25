@@ -621,7 +621,8 @@ pub fn on_belt(
 /// `DepotBehaviour.tick` asks the same questions as a belt.
 fn tick_depot(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, pos: Pos, rpm: f32) {
     let depot = [pos[0], pos[1] - 2, pos[2]];
-    let item = st.storage.depots.get(&depot).filter(|h| h.count > 0).map(|h| h.item_id.clone());
+    let ready = st.storage.depot_ready(depot);
+    let item = st.storage.depots.get(&depot).filter(|h| ready && h.count > 0).map(|h| h.item_id.clone());
     let Some(dep) = st.storage.deployers.get_mut(&pos) else { return };
     let Some(id) = item else {
         dep.holds_depot = false;

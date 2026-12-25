@@ -370,6 +370,8 @@ pub(crate) fn land_on_depots(
         let left = insert_stacked(&mut depot, &stack, false);
         depot.finish();
         if left.count != stack.count {
+            // From above it lands in the middle.
+            storage.depot_slides.remove(&pos);
             taken.insert(i);
             let left = to_item(&left).filter(|_| left.count > 0);
             writes.entities.push((*entity, left));

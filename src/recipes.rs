@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::kinetics::Pos as BlockKey3;
 use crate::recipes_data::{
-    MILLING_RECIPES, MIXING_RECIPES, PRESSING_RECIPES,
+    MIXING_RECIPES, PRESSING_RECIPES,
 };
 
 #[derive(Clone, Debug)]
@@ -74,22 +74,6 @@ pub struct MillstoneState {
     pub input: Option<HeldItem>,
     pub outputs: Vec<HeldItem>,
     pub timer: i32,
-}
-
-impl MillstoneState {
-    pub fn add_output(&mut self, item_id: &str, count: u32) {
-        if count == 0 {
-            return;
-        }
-        if let Some(existing) = self.outputs.iter_mut().find(|h| h.item_id == item_id) {
-            existing.count = existing.count.saturating_add(count);
-        } else if self.outputs.len() < 9 {
-            self.outputs.push(HeldItem {
-                item_id: item_id.to_owned(),
-                count,
-            });
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -173,6 +157,9 @@ pub struct MachineStorage {
     pub depot_outputs: HashMap<BlockKey3, Vec<HeldItem>>,
     /// The item a fan is processing on a depot, and how far it got.
     pub depot_fans: HashMap<BlockKey3, (String, crate::engine::fan::Processing)>,
+    pub depot_slides: HashMap<BlockKey3, crate::depots::Slide>,
+    /// Items that just landed on a depot, and the side they came from.
+    pub depot_sounds: Vec<(BlockKey3, Option<crate::engine::placement::Direction>)>,
     pub basins: HashMap<BlockKey3, BasinState>,
     pub millstones: HashMap<BlockKey3, MillstoneState>,
     pub drains: HashMap<BlockKey3, FluidContainerState>,
@@ -184,6 +171,8 @@ pub struct MachineStorage {
     pub deployer_sounds: Vec<(&'static str, [f64; 3], f32, f32)>,
     pub chutes: crate::chutes::Chutes<mod_api::ItemStack>,
     pub saws: HashMap<BlockKey3, crate::saw::SawState>,
+    /// The controllers between Crushing Wheels.
+    pub crushers: HashMap<BlockKey3, crate::crusher::Crusher>,
 }
 
 /// Spout filling recipes (`SpoutBlockEntity` + `FillingBySpout` — e.g. Lava + Blaze Cake Base -> Blaze Cake!)
@@ -243,21 +232,6 @@ pub fn pressing_result(input: &str) -> Option<(&'static str, u32)> {
         "minecraft:copper_ingot" => Some(("create:copper_sheet", 1)),
         "create:brass_ingot" => Some(("create:brass_sheet", 1)),
         "minecraft:sugar_cane" => Some(("minecraft:paper", 1)),
-        _ => None,
-    }
-}
-
-/// Millstone recipe lookup (auto-generated from create-1.21.1-6.0.10.jar).
-pub fn milling_result(input: &str) -> Option<(&'static str, u32)> {
-    for &(inp, out_id, out_count) in MILLING_RECIPES {
-        if inp == input {
-            return Some((out_id, out_count));
-        }
-    }
-    match input {
-        "minecraft:wheat" => Some(("create:wheat_flour", 1)),
-        "minecraft:cobblestone" => Some(("minecraft:gravel", 1)),
-        "minecraft:gravel" => Some(("minecraft:flint", 1)),
         _ => None,
     }
 }

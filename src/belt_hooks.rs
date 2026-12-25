@@ -413,6 +413,7 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
                     | "create:chute"
                     | "create:smart_chute"
                     | crate::saw::ID
+                    | crate::crusher::ID
             ) || FunnelState::from_state(&s).is_some()
         })
     }
@@ -457,7 +458,7 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
         &mut self,
         pos: Pos,
         item: &Transported<ItemStack>,
-        _side: Dir,
+        side: Dir,
         simulate: bool,
     ) -> Stack<ItemStack> {
         if self.funnels.get(pos).is_some() {
@@ -493,7 +494,7 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
             "create:depot" => {
                 if self.storage.depots.get(&pos).is_none_or(|h| h.count == 0) {
                     if !simulate {
-                        self.storage.depots.insert(pos, held);
+                        self.storage.put_on_depot(pos, held, (side.axis() != Axis::Y).then_some(side), item.angle);
                     }
                     left.count = 0;
                 }
@@ -512,15 +513,9 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
                     left.count = 0;
                 }
             }
-            "create:millstone" => {
+            crate::millstone::ID => {
                 let mill = self.storage.millstones.entry(pos).or_default();
-                if mill.input.is_none() && recipes::milling_result(&id).is_some() {
-                    if !simulate {
-                        mill.input = Some(held);
-                        mill.timer = 100;
-                    }
-                    left.count = 0;
-                }
+                left.count -= mill.insert(&id, left.count, left.maximum, simulate);
             }
             crate::saw::ID if block.contains("facing=up") => {
                 if self.storage.saws.get(&pos).is_none_or(|s| s.is_empty()) {
@@ -530,9 +525,34 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
                     left.count -= 1;
                 }
             }
+            crate::crusher::ID if crate::crusher::takes_from_side(&block, side) => {
+                let mut trial;
+                let crusher = self.storage.crushers.entry(pos).or_default();
+                let into = if simulate {
+                    trial = crusher.clone();
+                    &mut trial
+                } else {
+                    crusher
+                };
+                if into.insert(held) {
+                    left.count = 0;
+                }
+            }
             _ => {}
         }
         left
+    }
+
+    fn feed_crusher(&mut self, pos: Pos, movement: Dir, stack: &Stack<ItemStack>) -> Option<bool> {
+        let block = block_string(self.host, self.level, pos)?;
+        if !crate::crusher::faces(&block, movement) {
+            return None;
+        }
+        let Some(id) = self.plain_id(&stack.payload).cloned() else {
+            return Some(false);
+        };
+        let crusher = self.storage.crushers.entry(pos).or_default();
+        Some(crusher.insert(HeldItem { item_id: id, count: stack.count }))
     }
 
     fn solid_side(&self, pos: Pos, side: Dir) -> bool {
@@ -697,6 +717,7 @@ pub(crate) fn takes_from_machine(
                     | "create:chute"
                     | "create:smart_chute"
             ) || (parse_state_str(&s).id == crate::saw::ID && s.contains("facing=up"))
+                || s.starts_with(crate::crusher::ID)
         })
 }
 
