@@ -99,11 +99,15 @@ fn machines_keep_what_they_hold() {
     let held = |id: &str, count| HeldItem { item_id: id.into(), count };
     let mut basin = BasinState::default();
     assert!(write_basin(&basin).is_none());
-    basin.add_item("minecraft:sand", 3);
-    basin.add_fluid("minecraft:water", 250);
-    let basin = read_basin(&write_basin(&basin).unwrap());
-    assert_eq!((basin.items[0].item_id.as_str(), basin.items[0].count), ("minecraft:sand", 3));
-    assert_eq!(basin.fluid, Some(("minecraft:water".into(), 250)));
+    basin.insert("minecraft:sand", 3, 64, false);
+    basin.fill("minecraft:water", 250);
+    basin.fill("minecraft:lava", 100);
+    basin.filter = Some("minecraft:andesite".into());
+    basin.preferred = Some(Dir::East);
+    basin.disabled = vec![Dir::North];
+    let again = read_basin(&write_basin(&basin).unwrap());
+    assert_eq!(again.core, basin.core);
+    assert_eq!((again.filter, again.preferred, again.disabled), (basin.filter, basin.preferred, basin.disabled));
 
     let mill = MillstoneState {
         input: Some(held("minecraft:wheat", 9)),

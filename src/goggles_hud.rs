@@ -2,7 +2,7 @@ use mod_api::{DrawContext, ItemKey};
 
 use crate::engine::kinetics::Status;
 use crate::recipes::{
-    BasinState, DeployerState, FluidContainerState, display_fluid_name,
+    DeployerState, FluidContainerState, display_fluid_name,
     display_item_name,
 };
 use crate::world_kinetics::KineticRecord;
@@ -187,7 +187,7 @@ pub fn draw_basin_goggles_overlay(
     hud: &mut GogglesHudState,
     draw: &mut dyn DrawContext,
     goggles_item: Option<ItemKey>,
-    basin: &BasinState,
+    basin: &crate::basin_hooks::BasinState,
     wearing_goggles: bool,
 ) {
     if !wearing_goggles || basin.is_empty() {
@@ -198,23 +198,18 @@ pub fn draw_basin_goggles_overlay(
     let mut lines: Vec<Vec<(String, u32)>> = Vec::new();
     lines.push(vec![("Basin Contents:".to_owned(), 0xFFFF_FFFF)]);
 
-    for item in &basin.items {
-        if item.count == 0 {
-            continue;
-        }
+    for item in (0..crate::basin_hooks::SLOTS).filter_map(|s| basin.core.item(s)) {
         lines.push(vec![
-            (format!(" {}", display_item_name(&item.item_id)), 0xFFAA_AAAA),
+            (format!(" {}", display_item_name(&item.key)), 0xFFAA_AAAA),
             (format!(" x{}", item.count), 0xFF55_FF55),
         ]);
     }
 
-    if let Some((fluid_id, amt)) = &basin.fluid {
-        if *amt > 0 {
-            lines.push(vec![
-                (format!(" {} ", display_fluid_name(fluid_id)), 0xFFAA_AAAA),
-                (format!("{}mB", format_commas(*amt as f32)), 0xFF55_55FF),
-            ]);
-        }
+    for fluid in (0..4).filter_map(|t| basin.core.fluid(t)) {
+        lines.push(vec![
+            (format!(" {} ", display_fluid_name(&fluid.key)), 0xFFAA_AAAA),
+            (format!("{}mB", format_commas(fluid.amount as f32)), 0xFF55_55FF),
+        ]);
     }
 
     if lines.len() <= 1 {

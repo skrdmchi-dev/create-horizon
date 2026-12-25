@@ -16,7 +16,9 @@ use crate::engine::fan::{Processing, ProcessingType};
 use crate::engine::placement::Direction as Dir;
 use crate::engine::pressing::PressMode;
 use crate::engine::transport::{Inventory, Stack, Transported};
-use crate::recipes::{BasinState, DeployerState, FluidContainerState, HeldItem, MillstoneState};
+use crate::basin_hooks::BasinState;
+use crate::engine::basin::{Fluid, Item};
+use crate::recipes::{DeployerState, FluidContainerState, HeldItem, MillstoneState};
 use crate::render::MovingPiston;
 use crate::chutes::Chute;
 use crate::engine::saw_processing::CuttingCycle;
@@ -328,21 +330,79 @@ fn read_belt<T>(items: &impl Items<T>, c: &Compound) -> Inventory<T> {
     }
 }
 
+/// `BasinBlockEntity.write`
 fn write_basin(basin: &BasinState) -> Option<Compound> {
-    if basin.is_empty() {
+    let core = &basin.core;
+    let untouched = basin.preferred.is_none() && basin.disabled.is_empty() && core.can_continue_processing();
+    if basin.is_empty() && basin.filter.is_none() && untouched {
         return None;
     }
+    let item = |i: &Item<String>| {
+        let mut c = write_held(&HeldItem { item_id: i.key.clone(), count: i.count });
+        put_int(&mut c, "max", i.maximum as i32);
+        c
+    };
+    let fluid = |f: &Fluid<String>| {
+        let mut c = Compound::new();
+        put_text(&mut c, "id", &f.key);
+        put_int(&mut c, "amount", f.amount as i32);
+        c
+    };
     let mut c = Compound::new();
-    put(&mut c, "InputItems", list(basin.items.iter().filter(|h| h.count > 0).map(write_held)));
-    write_fluid(&mut c, &basin.fluid);
+    put(&mut c, "InputItems", list(core.input.iter().flatten().map(item)));
+    put(&mut c, "OutputItems", list(core.output.iter().flatten().map(item)));
+    put(&mut c, "InputTanks", list(core.input_fluids.iter().flatten().map(fluid)));
+    put(&mut c, "OutputTanks", list(core.output_fluids.iter().flatten().map(fluid)));
+    put(&mut c, "Overflow", list(core.overflow.iter().map(item)));
+    put(&mut c, "FluidOverflow", list(core.fluid_overflow.iter().map(fluid)));
+    if let Some(filter) = &basin.filter {
+        put_text(&mut c, "Filter", filter);
+    }
+    if let Some(side) = basin.preferred {
+        put_int(&mut c, "PreferredSpoutput", side as i32);
+    }
+    let disabled = basin.disabled.iter().map(|d| {
+        let mut c = Compound::new();
+        put_int(&mut c, "Side", *d as i32);
+        c
+    });
+    put(&mut c, "DisabledSpoutput", list(disabled));
     Some(c)
 }
 
 fn read_basin(c: &Compound) -> BasinState {
-    BasinState {
-        items: children(c, "InputItems").filter_map(read_held).collect(),
-        fluid: read_fluid(c),
+    let items = |key: &str| -> Vec<Item<String>> {
+        let read = |i: &Compound| {
+            let HeldItem { item_id: key, count: n } = read_held(i)?;
+            Some(Item { key, count: n, maximum: count(i, "max").unwrap_or(64) })
+        };
+        children(c, key).filter_map(read).collect()
+    };
+    let fluids = |key: &str| -> Vec<Fluid<String>> {
+        let read = |f: &Compound| {
+            Some(Fluid { key: text(f, "id")?, amount: count(f, "amount").filter(|n| *n > 0)? })
+        };
+        children(c, key).filter_map(read).collect()
+    };
+    fn fill<T, const N: usize>(from: Vec<T>) -> [Option<T>; N] {
+        let mut from = from.into_iter();
+        std::array::from_fn(|_| from.next())
     }
+    let mut basin = BasinState::default();
+    basin.core.input = fill(items("InputItems"));
+    basin.core.output = fill(items("OutputItems"));
+    basin.core.input_fluids = fill(fluids("InputTanks"));
+    basin.core.output_fluids = fill(fluids("OutputTanks"));
+    // Worlds saved before Basins had several tanks.
+    if let Some((key, amount)) = read_fluid(c) {
+        basin.core.input_fluids[0] = Some(Fluid { key, amount });
+    }
+    basin.core.overflow = items("Overflow");
+    basin.core.fluid_overflow = fluids("FluidOverflow");
+    basin.filter = text(c, "Filter");
+    basin.preferred = side(c, "PreferredSpoutput");
+    basin.disabled = children(c, "DisabledSpoutput").filter_map(|d| side(d, "Side")).collect();
+    basin
 }
 
 /// `MillstoneBlockEntity.write`.
@@ -621,10 +681,9 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
                 put_bool(&mut c, "Applied", node.press_cycle.applied);
                 put_int(&mut c, "Mode", node.press_mode as i32);
             }
-            "create:mechanical_mixer" if node.mixing || node.mixer_progress > 0.0 => {
-                put_bool(&mut c, "Running", node.mixing);
-                put_int(&mut c, "Ticks", node.mixer_hold_ticks as i32);
-                put_float(&mut c, "Progress", node.mixer_progress);
+            "create:mechanical_mixer" if node.mixer.running => {
+                put_bool(&mut c, "Running", true);
+                put_int(&mut c, "Ticks", node.mixer.ticks);
             }
             _ => {}
         }
@@ -785,10 +844,8 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
                     };
                 }
                 "create:mechanical_mixer" => {
-                    node.mixing = flag(k, "Running");
-                    node.mixer_hold_ticks = count(k, "Ticks").unwrap_or(0);
-                    node.mixer_progress = float(k, "Progress").unwrap_or(0.0);
-                    node.prev_mixer_progress = node.mixer_progress;
+                    node.mixer.running = flag(k, "Running");
+                    node.mixer.ticks = int(k, "Ticks").unwrap_or(0).clamp(0, 40);
                 }
                 _ => {}
             }

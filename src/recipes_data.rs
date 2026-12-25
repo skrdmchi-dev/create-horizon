@@ -1,28 +1,5 @@
 // Auto-generated from original create-1.21.1-6.0.10.jar recipes.
 
-pub const PRESSING_RECIPES: &[(&str, &str, u32)] = &[
-    ("create:brass_ingot", "create:brass_sheet", 1),
-    ("create:pulp", "create:cardboard", 1),
-    ("minecraft:dirt", "environmental:dirt_path", 1),
-    ("minecraft:coarse_dirt", "environmental:dirt_path", 1),
-    ("minecraft:rooted_dirt", "environmental:dirt_path", 1),
-    ("minecraft:mycelium", "environmental:mycelium_path", 1),
-    ("minecraft:podzol", "environmental:podzol_path", 1),
-    ("minecraft:crimson_nylium", "infernalexp:crimson_nylium_path", 1),
-    ("minecraft:soul_soil", "infernalexp:soul_soil_path", 1),
-    ("minecraft:warped_nylium", "infernalexp:warped_nylium_path", 1),
-    ("minecraft:copper_ingot", "create:copper_sheet", 1),
-    ("minecraft:gold_ingot", "create:golden_sheet", 1),
-    ("minecraft:iron_ingot", "create:iron_sheet", 1),
-    ("minecraft:dirt", "minecraft:dirt_path", 1),
-    ("minecraft:coarse_dirt", "minecraft:dirt_path", 1),
-    ("minecraft:rooted_dirt", "minecraft:dirt_path", 1),
-    ("minecraft:mycelium", "minecraft:dirt_path", 1),
-    ("minecraft:podzol", "minecraft:dirt_path", 1),
-    ("minecraft:grass_block", "minecraft:dirt_path", 1),
-    ("minecraft:sugar_cane", "minecraft:paper", 1),
-];
-
 pub const ITEM_APPLICATION_RECIPES: &[(&str, &str, &str)] = &[
     ("minecraft:stripped_oak_log", "create:andesite_alloy", "create:andesite_casing"),
     ("minecraft:stripped_spruce_log", "create:andesite_alloy", "create:andesite_casing"),
@@ -66,15 +43,6 @@ pub const ITEM_APPLICATION_RECIPES: &[(&str, &str, &str)] = &[
     ("minecraft:stripped_jungle_wood", "minecraft:copper_ingot", "create:copper_casing"),
     ("minecraft:stripped_acacia_wood", "minecraft:copper_ingot", "create:copper_casing"),
     ("minecraft:stripped_dark_oak_wood", "minecraft:copper_ingot", "create:copper_casing"),
-];
-
-pub const MIXING_RECIPES: &[(&[(&str, u32)], bool, &str, u32)] = &[
-    (&[("minecraft:andesite", 1), ("minecraft:iron_nugget", 1)], false, "create:andesite_alloy", 1),
-    (&[("minecraft:andesite", 1), ("create:zinc_nugget", 1)], false, "create:andesite_alloy", 1),
-    (&[("minecraft:copper_ingot", 1), ("create:zinc_ingot", 1)], true, "create:brass_ingot", 2),
-    (&[("create:bar_of_chocolate", 1)], true, "create:chocolate", 1),
-    (&[("minecraft:honey_block", 1)], true, "create:honey", 1),
-    (&[("minecraft:cobblestone", 1)], true, "minecraft:lava", 1),
 ];
 
 pub const KNOWN_CREATE_ITEMS: &[&str] = &[

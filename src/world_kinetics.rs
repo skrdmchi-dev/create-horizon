@@ -103,13 +103,11 @@ pub struct KineticRecord {
     pub press_cycle: PressCycle,
     pub press_mode: PressMode,
     pub prev_press_ticks: i32,
-    pub mixer_progress: f32,
-    pub prev_mixer_progress: f32,
+    pub mixer: crate::engine::basin::Mixer,
+    pub operator: crate::basin_hooks::Operator,
     /// `GaugeBlockEntity.dialState` and its previous tick.
     pub dial: f32,
     pub prev_dial: f32,
-    pub mixer_hold_ticks: u32,
-    pub mixing: bool,
     pub rpm: f32,
     pub prev_rpm: f32,
     pub speed_burst_ticks: u8,
@@ -156,12 +154,10 @@ impl KineticRecord {
             press_cycle: PressCycle::default(),
             press_mode: PressMode::World,
             prev_press_ticks: 0,
-            mixer_progress: 0.0,
-            prev_mixer_progress: 0.0,
+            mixer: Default::default(),
+            operator: Default::default(),
             dial: 0.0,
             prev_dial: 0.0,
-            mixer_hold_ticks: 0,
-            mixing: false,
             rpm: 0.0,
             prev_rpm: 0.0,
             speed_burst_ticks: 0,
@@ -563,7 +559,6 @@ impl KineticWorld {
             }
             // Every tick, running or not, or a stopped machine would replay its last step.
             rec.prev_press_ticks = rec.press_cycle.ticks;
-            rec.prev_mixer_progress = rec.mixer_progress;
             if matches!(rec.block_id.as_str(), "create:speedometer" | "create:stressometer") {
                 rec.tick_dial(self.next_dial_roll);
                 self.next_dial_roll = self
