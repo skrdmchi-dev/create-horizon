@@ -32,7 +32,9 @@ use crate::crusher::Crusher;
 use crate::saw::SawState;
 use crate::tunnels::{self, SameItem};
 use crate::vaults::Part;
+use crate::sequenced_gearshift::{Context, Instruction, Kind, Modifier, Sequencer};
 use crate::redstone::{Link, redstone};
+use crate::engine::contraption::glue::Volume;
 use crate::windmills::{Bearing, Held};
 use crate::CreateState;
 
@@ -109,6 +111,10 @@ pub struct Saves {
 impl Saves {
     pub fn arrived(&mut self, chunk: Chunk) {
         self.arrived.push(chunk);
+    }
+
+    pub fn woke(&mut self, pos: Pos) {
+        self.waking.remove(&pos);
     }
 
     pub fn is_waking(&self, pos: Pos, tick: u64) -> bool {
@@ -722,18 +728,29 @@ fn read_burner(c: &Compound, burner: &mut Burner) {
 
 /// `MechanicalBearingBlockEntity.write`, with the blocks that `ControlledContraptionEntity` saves.
 fn write_windmill(bearing: &Bearing) -> Option<Compound> {
-    let direction = bearing.direction as i32;
-    if !bearing.mill.running() && direction == 0 && bearing.error.is_none() {
+    let setting = bearing.setting();
+    let speed = bearing.seen_speed();
+    if !bearing.running() && setting == 0 && bearing.error.is_none() && speed == (0.0, 0.0) {
         return None;
     }
     let mut c = Compound::new();
-    put_int(&mut c, "ScrollValue", direction);
+    put_int(&mut c, "ScrollValue", setting);
+    if speed != (0.0, 0.0) {
+        put_float(&mut c, "Speed", speed.0);
+        put_float(&mut c, "EffectiveSpeed", speed.1);
+    }
     if let Some(error) = &bearing.error {
         put_text(&mut c, "LastException", error);
     }
-    if bearing.mill.running() {
+    if bearing.running() {
         put_bool(&mut c, "Running", true);
-        put_float(&mut c, "Angle", bearing.mill.angle());
+        put_float(&mut c, "Angle", bearing.angle(1.0));
+        if let Some(left) = bearing.sequence_left() {
+            put_float(&mut c, "SequencedAngleLimit", left as f32);
+        }
+        if !bearing.glue.is_empty() {
+            put(&mut c, "Superglue", Tag::IntArray(bearing.glue.iter().flat_map(|v| v.corners().concat()).collect()));
+        }
         put_int(&mut c, "Sails", bearing.sails as i32);
         let blocks = bearing.blocks.iter().map(|held| {
             let mut b = Compound::new();
@@ -750,7 +767,9 @@ fn write_windmill(bearing: &Bearing) -> Option<Compound> {
 }
 
 fn read_windmill(c: &Compound, bearing: &mut Bearing) {
-    bearing.set_direction(int(c, "ScrollValue").unwrap_or(0));
+    bearing.set_setting(int(c, "ScrollValue").unwrap_or(0));
+    let speed = |key| float(c, key).unwrap_or(0.0);
+    bearing.saw_speed(speed("Speed"), speed("EffectiveSpeed"));
     bearing.error = text(c, "LastException");
     if !flag(c, "Running") {
         return;
@@ -763,7 +782,90 @@ fn read_windmill(c: &Compound, bearing: &mut Bearing) {
             Some(Held { at, state: text(b, "State")?, data: child(b, "Data").cloned() })
         })
         .collect();
+    bearing.glue = read_glue(c, "Superglue");
     bearing.restore(true, float(c, "Angle").unwrap_or(0.0));
+    bearing.resume_sequence(float(c, "SequencedAngleLimit").map(f64::from));
+}
+
+const KINDS: [(&str, Kind); 5] = [
+    ("TURN_ANGLE", Kind::TurnAngle),
+    ("TURN_DISTANCE", Kind::TurnDistance),
+    ("DELAY", Kind::Delay),
+    ("AWAIT", Kind::Await),
+    ("END", Kind::End),
+];
+const MODIFIERS: [(&str, Modifier); 4] = [
+    ("FORWARD_FAST", Modifier::ForwardFast),
+    ("FORWARD", Modifier::Forward),
+    ("BACK", Modifier::Back),
+    ("BACK_FAST", Modifier::BackFast),
+];
+
+fn name_of<T: PartialEq>(names: &[(&'static str, T)], value: T) -> &'static str {
+    names.iter().find(|(_, v)| *v == value).map_or("", |(name, _)| name)
+}
+
+fn named<T: Copy>(names: &[(&str, T)], name: Option<String>) -> Option<T> {
+    names.iter().find(|(n, _)| Some(*n) == name.as_deref()).map(|(_, v)| *v)
+}
+
+/// `SequencedGearshiftBlockEntity.write`
+fn write_sequencer(s: &Sequencer) -> Compound {
+    let mut c = Compound::new();
+    put_int(&mut c, "InstructionIndex", s.current.map_or(-1, |i| i as i32));
+    put_int(&mut c, "InstructionDuration", s.duration);
+    put_float(&mut c, "InstructionProgress", s.progress);
+    put_int(&mut c, "Timer", s.timer);
+    put_bool(&mut c, "PrevPowered", s.powered_before);
+    put_float(&mut c, "Speed", s.seen.0);
+    put_float(&mut c, "EffectiveSpeed", s.seen.1);
+    if let Some((kind, relative)) = s.context.map(Context::parts) {
+        let mut sequence = Compound::new();
+        put_text(&mut sequence, "Mode", name_of(&KINDS, kind));
+        put(&mut sequence, "Value", Tag::Double(relative.to_bits()));
+        put(&mut c, "Sequence", Tag::Compound(sequence));
+    }
+    let instructions = s.instructions.iter().map(|i| {
+        let mut c = Compound::new();
+        put_text(&mut c, "Type", name_of(&KINDS, i.kind));
+        put_text(&mut c, "Modifier", name_of(&MODIFIERS, i.modifier));
+        put_int(&mut c, "Value", i.value);
+        c
+    });
+    put(&mut c, "Instructions", list(instructions));
+    c
+}
+
+fn read_sequencer(c: &Compound) -> Sequencer {
+    let mut s = Sequencer::default();
+    let instructions: Vec<Instruction> = children(c, "Instructions")
+        .filter_map(|i| {
+            let kind = named(&KINDS, text(i, "Type"))?;
+            let modifier = named(&MODIFIERS, text(i, "Modifier"))?;
+            Some(Instruction::new(kind, modifier, int(i, "Value").unwrap_or(1)))
+        })
+        .collect();
+    if !instructions.is_empty() {
+        s.instructions = instructions;
+    }
+    s.current = count(c, "InstructionIndex").map(|i| i as usize).filter(|i| *i < s.instructions.len());
+    s.duration = int(c, "InstructionDuration").unwrap_or(-1);
+    s.progress = float(c, "InstructionProgress").unwrap_or(0.0);
+    s.timer = int(c, "Timer").unwrap_or(0);
+    s.powered_before = flag(c, "PrevPowered");
+    s.seen = (float(c, "Speed").unwrap_or(0.0), float(c, "EffectiveSpeed").unwrap_or(0.0));
+    s.context = child(c, "Sequence").and_then(|x| {
+        let Some(Tag::Double(relative)) = get(x, "Value") else { return None };
+        Some(Context::from_parts(named(&KINDS, text(x, "Mode"))?, f64::from_bits(*relative)))
+    });
+    s
+}
+
+/// Boxes of glue as their two corner blocks.
+fn read_glue(c: &Compound, key: &str) -> Vec<Volume> {
+    let Some(Tag::IntArray(corners)) = get(c, key) else { return Vec::new() };
+    let span = |v: &[i32]| Volume::span([v[0], v[1], v[2]], [v[3], v[4], v[5]]);
+    corners.chunks_exact(6).map(span).collect()
 }
 
 /// The colour of a saved stack's `minecraft:dyed_color`.
@@ -999,6 +1101,10 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
                 put_bool(&mut c, "Running", true);
                 put_int(&mut c, "Ticks", node.mixer.ticks);
             }
+            crate::gearshifts::ADJUSTABLE if node.shift.signal > 0 => {
+                put_int(&mut c, "Signal", node.shift.signal.into());
+            }
+            crate::gearshifts::SEQUENCED => put_int(&mut c, "Output", node.shift.output),
             _ => {}
         }
         if !c.is_empty() {
@@ -1132,6 +1238,9 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
             add(pos, "Crusher", c);
         }
     }
+    for (&pos, sequencer) in &storage.sequencers {
+        add(pos, "Sequencer", write_sequencer(sequencer));
+    }
     for (pos, chute) in storage.chutes.iter() {
         blocks.insert(pos);
         add(pos, "Chute", write_chute(&host, chute));
@@ -1143,7 +1252,7 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
         }
     }
 
-    let mut out: BTreeMap<Chunk, (Vec<Pos>, Vec<Tag>)> = BTreeMap::new();
+    let mut out: BTreeMap<Chunk, (Vec<Pos>, Vec<Tag>, Vec<i32>)> = BTreeMap::new();
     for pos in blocks {
         out.entry(chunk_of(pos)).or_default().0.push(pos);
     }
@@ -1151,13 +1260,20 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
         put(&mut machine, "At", Tag::IntArray(pos.to_vec()));
         out.entry(chunk_of(pos)).or_default().1.push(Tag::Compound(machine));
     }
+    for volume in &storage.glue {
+        let corners = volume.corners();
+        out.entry(chunk_of(corners[0])).or_default().2.extend(corners.concat());
+    }
     out.into_iter()
-        .map(|(chunk, (mut blocks, machines))| {
+        .map(|(chunk, (mut blocks, machines, glue))| {
             blocks.sort_unstable();
             let mut c = Compound::new();
             put_int(&mut c, "Version", 1);
             put(&mut c, "Blocks", Tag::IntArray(blocks.concat()));
             put(&mut c, "Machines", Tag::List(machines));
+            if !glue.is_empty() {
+                put(&mut c, "Glue", Tag::IntArray(glue));
+            }
             (chunk, c)
         })
         .collect()
@@ -1194,6 +1310,12 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
                     node.mixer.running = flag(k, "Running");
                     node.mixer.ticks = int(k, "Ticks").unwrap_or(0).clamp(0, 40);
                 }
+                crate::gearshifts::ADJUSTABLE => {
+                    node.shift.signal = int(k, "Signal").unwrap_or(0).clamp(0, 15) as u8;
+                }
+                crate::gearshifts::SEQUENCED => {
+                    node.shift.output = if int(k, "Output") == Some(1) { 1 } else { -1 };
+                }
                 _ => {}
             }
             st.kinetics.dirty = true;
@@ -1227,9 +1349,18 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
                 diode.state = int(c, "State").unwrap_or(0);
             }
         }
-        crate::windmills::ID => {
+        crate::windmills::ID | crate::windmills::MECHANICAL => {
             if let (Some(c), Some(bearing)) = (child(c, "Windmill"), st.storage.windmills.get_mut(&pos)) {
                 read_windmill(c, bearing);
+                if bearing.mech.is_some() {
+                    st.saves.waking.insert(pos, st.tick_counter + WAKE_TICKS);
+                }
+            }
+        }
+        crate::gearshifts::SEQUENCED => {
+            if let (Some(c), Some(sequencer)) = (child(c, "Sequencer"), st.storage.sequencers.get_mut(&pos)) {
+                *sequencer = read_sequencer(c);
+                st.saves.waking.insert(pos, st.tick_counter + WAKE_TICKS);
             }
         }
         "create:mechanical_piston" | "create:sticky_mechanical_piston" => {
@@ -1390,6 +1521,11 @@ pub fn load(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState) {
             let Ok(pos) = Pos::try_from(at.as_slice()) else { continue };
             if let Some(id) = crate::adopt_block(host, level, st, pos) {
                 restore(host, st, pos, &id, machine);
+            }
+        }
+        for volume in read_glue(&saved, "Glue") {
+            if !st.storage.glue.contains(&volume) {
+                st.storage.glue.push(volume);
             }
         }
         st.saves.written.insert(chunk, saved);

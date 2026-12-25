@@ -1,23 +1,33 @@
 //! Windmill Bearings and sails: `WindmillBearingBlockEntity`, `MechanicalBearingBlockEntity`,
 //! `BearingContraption` and `SailBlock`. The blocks of a turning windmill are out of the world,
 //! as in Create, and kept here until it stops.
-use std::collections::{BTreeMap, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use mod_api::*;
 
+use crate::engine::contraption::bearing::{self, Mode, TickAction};
+use crate::engine::contraption::glue::Volume;
 use crate::engine::contraption::windmill::{Config, RotationDirection, Windmill};
 use crate::engine::contraption::{
-    Adhesion, Assembly, BlockRules, CaptureError, CaptureView, Cell, DEFAULT_MAX_BLOCKS,
+    Adhesion, Assembly, BlockRules, CaptureError, CaptureView, Cell, DEFAULT_MAX_BLOCKS, QuarterTurn, Rotation,
 };
 use crate::engine::kinetics::{Axis, Pos};
 use crate::engine::placement::Direction as Dir;
 use crate::engine::sail::{self, FRAME, Sail, WHITE, WINDMILL_TAG};
 use crate::funnels::{Slot, horizontal_angle};
 use crate::tunnels::add;
-use crate::{CreateState, belt_hooks::block_string, state};
+use crate::{CreateState, belt_hooks::block_string, replace_prop_in_state_str as with, state};
 
 pub const ID: &str = "create:windmill_bearing";
+pub const MECHANICAL: &str = "create:mechanical_bearing";
+/// `IControlContraption.RotationMode`: the icons and names.
+pub const MODES: [(&str, &str); 3] = [
+    ("rotate_place", "Always Place when Stopped"),
+    ("rotate_place_returned", "Only Place near Initial Angle"),
+    ("rotate_never_place", "Only Place when Anchor Destroyed"),
+];
 pub const DIRECTIONS: [&str; 2] = ["clockwise", "counter_clockwise"];
 pub const HINT: (&str, &str) = (
     "Update Bearing",
@@ -34,12 +44,28 @@ pub struct Held {
     pub data: Option<Compound>,
 }
 
+/// What a Mechanical Bearing has in place of a windmill's generator.
+#[derive(Default)]
+pub struct Mechanical {
+    core: bearing::Bearing,
+    mode: Mode,
+    /// The speed of the last tick, without and with overstress.
+    seen: (f32, f32),
+}
+
+pub fn is_bearing(id: &str) -> bool {
+    id == ID || id == MECHANICAL
+}
+
 pub struct Bearing {
     pub facing: Dir,
+    pub mech: Option<Mechanical>,
     pub mill: Windmill,
     pub direction: RotationDirection,
     pub sails: usize,
     pub blocks: Vec<Held>,
+    /// The glue between them, from the same block.
+    pub glue: Vec<Volume>,
     /// `AssemblyException`, as the goggles show it.
     pub error: Option<String>,
     /// The angle before the last tick, and what that tick added.
@@ -51,14 +77,65 @@ impl Bearing {
     pub fn new(facing: Dir) -> Self {
         Self {
             facing,
+            mech: None,
             mill: Windmill::default(),
             direction: RotationDirection::default(),
             sails: 0,
             blocks: Vec::new(),
+            glue: Vec::new(),
             error: None,
             turned: (0.0, 0.0),
             last_rpm: 0.0,
         }
+    }
+
+    pub fn mechanical(facing: Dir) -> Self {
+        Self { mech: Some(Mechanical::default()), ..Self::new(facing) }
+    }
+
+    pub fn running(&self) -> bool {
+        self.mech.as_ref().map_or(self.mill.running(), |m| m.core.running())
+    }
+
+    /// What the value box is set to: the movement mode, or the direction of a windmill.
+    pub fn setting(&self) -> i32 {
+        self.mech.as_ref().map_or(self.direction as i32, |m| m.mode as i32)
+    }
+
+    pub fn set_setting(&mut self, index: i32) -> bool {
+        let Some(mech) = &mut self.mech else { return self.set_direction(index) };
+        let mode = match index {
+            0 => Mode::Place,
+            1 => Mode::PlaceReturned,
+            2 => Mode::NeverPlace,
+            _ => return false,
+        };
+        std::mem::replace(&mut mech.mode, mode) != mode
+    }
+
+    pub fn seen_speed(&self) -> (f32, f32) {
+        self.mech.as_ref().map_or((0.0, 0.0), |m| m.seen)
+    }
+
+    pub fn saw_speed(&mut self, theoretical: f32, effective: f32) {
+        if let Some(mech) = &mut self.mech {
+            mech.seen = (theoretical, effective);
+        }
+    }
+
+    pub fn sequence_left(&self) -> Option<f64> {
+        self.mech.as_ref()?.core.sequence_left()
+    }
+
+    pub fn resume_sequence(&mut self, left: Option<f64>) {
+        if let Some(mech) = &mut self.mech {
+            mech.core.resume_sequence(left);
+        }
+    }
+
+    /// True to put the structure back at once.
+    fn toggle(&mut self) -> bool {
+        self.mech.as_mut().map_or_else(|| self.mill.toggle(), |m| m.core.toggle())
     }
 
     /// `getInterpolatedAngle`
@@ -66,7 +143,7 @@ impl Bearing {
         self.turned.0 + self.turned.1 * partial
     }
 
-    pub fn set_direction(&mut self, index: i32) -> bool {
+    fn set_direction(&mut self, index: i32) -> bool {
         let Some(direction) = RotationDirection::from_scroll_value(index) else { return false };
         let changed = self.direction != direction;
         self.direction = direction;
@@ -77,6 +154,11 @@ impl Bearing {
     }
 
     pub fn restore(&mut self, running: bool, angle: f32) {
+        if let Some(mech) = &mut self.mech {
+            mech.core = bearing::Bearing::resume(angle);
+            self.turned = (angle, 0.0);
+            return;
+        }
         self.mill = Windmill::restored(running, angle, 0.0, false);
         self.turned = (angle, 0.0);
         if running {
@@ -84,12 +166,22 @@ impl Bearing {
         }
     }
 
-    /// Stops the windmill and hands over its blocks.
-    fn stop(&mut self) -> Vec<Held> {
-        self.mill.disassembled(false);
+    /// Stops the bearing at `pos` and hands over its blocks. A windmill goes back to where it was
+    /// built, a Mechanical Bearing's structure stays turned to the nearest quarter.
+    fn stop(&mut self, pos: Pos) -> Landing {
+        let anchor = add(pos, self.facing.vector());
+        let mut turn = QuarterTurn::IDENTITY;
+        if let Some(mech) = &mut self.mech {
+            let turned = Rotation::new(anchor, self.facing.axis(), mech.core.angle());
+            turn = turned.map_or(turn, Rotation::snapped);
+            mech.core.disassembled();
+        } else {
+            self.mill.disassembled(false);
+        }
         self.turned = (0.0, 0.0);
         self.sails = 0;
-        std::mem::take(&mut self.blocks)
+        let (blocks, glue) = (std::mem::take(&mut self.blocks), std::mem::take(&mut self.glue));
+        Landing { anchor, blocks, glue, turn }
     }
 
     fn start(&mut self, blocks: Vec<Held>, sails: usize) {
@@ -119,6 +211,8 @@ impl Bearing {
 pub struct Landing {
     pub anchor: Pos,
     pub blocks: Vec<Held>,
+    pub glue: Vec<Volume>,
+    pub turn: QuarterTurn,
 }
 
 #[derive(Default)]
@@ -279,12 +373,29 @@ fn chest_half(state: &str) -> Option<Dir> {
     }
 }
 
-struct View<'a> {
+/// The world as contraptions and glue see it.
+pub struct View<'a> {
     host: &'a dyn Host,
     level: LevelRef,
+    glue: &'a [Volume],
+    /// The glue that held something together so far.
+    used: RefCell<BTreeSet<usize>>,
 }
 
-impl View<'_> {
+impl<'a> View<'a> {
+    pub fn new(host: &'a dyn Host, level: LevelRef, glue: &'a [Volume]) -> Self {
+        Self { host, level, glue, used: RefCell::default() }
+    }
+
+    pub fn text(&self, pos: Pos) -> Option<String> {
+        self.at(pos).map(|(_, text)| text)
+    }
+
+    /// `BlockMovementChecks.isMovementNecessary`
+    pub fn moves(&self, pos: Pos) -> bool {
+        matches!(self.inspect(pos), Cell::Block(_))
+    }
+
     fn at(&self, pos: Pos) -> Option<(BlockState, String)> {
         let state = self.level.block_state(self.host, pos)?;
         Some((state, self.host.block_state_string(state)?))
@@ -302,7 +413,9 @@ impl View<'_> {
         }
         let brittle = brittle(text) || self.tagged(state, "create:brittle");
         if !brittle && !self.tagged(state, "create:movable_empty_collider") {
-            let shape = self.level.block_shape(self.host, state, pos, BlockShapeKind::Collision);
+            let shape = self.level.block_shape(self.host, state, pos, BlockShapeKind::Collision)
+                // A client only knows the shapes in its world.
+                .or_else(|| crate::chute_hooks::block_boxes(self.host, self.level, pos));
             if shape.is_none_or(|s| s.is_empty()) || blocks.replaceable(state).unwrap_or(false) {
                 return None;
             }
@@ -318,6 +431,8 @@ impl View<'_> {
             )
             && (id == "minecraft:grindstone" || reaction != Some(PushReaction::Immoveable));
         let sail = sail_of(text);
+        // The moving end of these holds nothing.
+        let faces_only = matches!(id, MECHANICAL | "create:mechanical_drill" | "create:mechanical_saw");
         Some(BlockRules {
             movable,
             brittle,
@@ -330,7 +445,7 @@ impl View<'_> {
             attached: Dir::ALL.map(|side| attached(text, side)),
             unsupported_faces: Dir::ALL.map(|side| match sail {
                 Some(sail) => !sail.attaches(side),
-                None => brittle,
+                None => brittle || faces_only && facing_of(text) == Some(side),
             }),
         })
     }
@@ -365,8 +480,15 @@ impl CaptureView for View<'_> {
         Some(Held { at: pos, state: text, data })
     }
 
-    fn glued(&self, _: Pos, _: Dir) -> bool {
-        false
+    /// `SuperGlueEntity.isGlued`
+    fn glued(&self, pos: Pos, side: Dir) -> bool {
+        let mut used = self.used.borrow_mut();
+        if used.iter().any(|&i| self.glue[i].glues(pos, side)) {
+            return true;
+        }
+        let found = self.glue.iter().position(|v| v.glues(pos, side));
+        used.extend(found);
+        found.is_some()
     }
 
     fn expand(&self, pos: Pos, _: Option<Dir>) -> Result<Vec<Pos>, CaptureError> {
@@ -375,9 +497,25 @@ impl CaptureView for View<'_> {
     }
 }
 
+/// A structure ready to move.
+struct Found {
+    blocks: Vec<Held>,
+    sails: usize,
+    glue: Vec<Volume>,
+    /// The glue it takes out of the world.
+    used: BTreeSet<usize>,
+}
+
 /// `BearingContraption.assemble`
-fn assemble(host: &dyn Host, level: LevelRef, pos: Pos, facing: Dir) -> Result<(Vec<Held>, usize), String> {
-    let view = View { host, level };
+fn assemble(
+    host: &dyn Host,
+    level: LevelRef,
+    pos: Pos,
+    facing: Dir,
+    windmill: bool,
+    glue: &[Volume],
+) -> Result<Option<Found>, String> {
+    let view = View::new(host, level, glue);
     let anchor = add(pos, facing.vector());
     let found = Assembly::capture(&view, anchor, Some(pos), None, DEFAULT_MAX_BLOCKS).map_err(|e| match e {
         CaptureError::Immovable(p) | CaptureError::Unsupported(p) => {
@@ -399,14 +537,20 @@ fn assemble(host: &dyn Host, level: LevelRef, pos: Pos, facing: Dir) -> Result<(
             key.is_some_and(|k| host.block_in_tag(k, WINDMILL_TAG).unwrap_or(false))
         })
         .count();
-    if let Err(few) = Config::default().check_sails(sails) {
+    if windmill && let Err(few) = Config::default().check_sails(sails) {
         return Err(format!(
             "Attached structure does not include enough sail-like blocks: {}\nA minimum of {} are required",
             few.found, few.required
         ));
     }
-    let blocks = found.blocks().iter().map(|(at, held)| Held { at: *at, ..held.clone() }).collect();
-    Ok((blocks, sails))
+    let blocks: Vec<Held> = found.blocks().iter().map(|(at, held)| Held { at: *at, ..held.clone() }).collect();
+    if blocks.is_empty() {
+        return Ok(None);
+    }
+    let used = view.used.take();
+    let local = |&i: &usize| glue[i].relative_to(anchor)?.fit_to(blocks.iter().map(|b| b.at));
+    let glue = used.iter().filter_map(local).collect();
+    Ok(Some(Found { blocks, sails, glue, used }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -414,24 +558,25 @@ fn assemble(host: &dyn Host, level: LevelRef, pos: Pos, facing: Dir) -> Result<(
 // ---------------------------------------------------------------------------------------------
 
 /// Follows the block at `pos`.
-pub fn set_state(st: &mut CreateState, pos: Pos, facing: Option<Dir>) {
+pub fn set_state(st: &mut CreateState, pos: Pos, block: Option<(Dir, bool)>) {
     let mills = &mut st.storage.windmills;
-    match (mills.get_mut(&pos), facing) {
+    let new = |(facing, mechanical)| if mechanical { Bearing::mechanical(facing) } else { Bearing::new(facing) };
+    match (mills.get_mut(&pos), block) {
         (None, None) => {}
-        (None, Some(facing)) => {
-            mills.insert(pos, Bearing::new(facing));
+        (None, Some(block)) => {
+            mills.insert(pos, new(block));
         }
-        (Some(old), facing) if facing != Some(old.facing) => {
-            let anchor = add(pos, old.facing.vector());
-            let blocks = old.stop();
-            match facing {
-                Some(facing) => old.facing = facing,
+        (Some(old), block) if block != Some((old.facing, old.mech.is_some())) => {
+            let landing = old.stop(pos);
+            match block {
+                Some((facing, mechanical)) if mechanical == old.mech.is_some() => old.facing = facing,
+                Some(block) => *old = new(block),
                 None => {
                     mills.remove(&pos);
                 }
             }
-            if !blocks.is_empty() {
-                st.windmill_landings.push(Landing { anchor, blocks });
+            if !landing.blocks.is_empty() {
+                st.windmill_landings.push(landing);
             }
         }
         _ => {}
@@ -440,20 +585,71 @@ pub fn set_state(st: &mut CreateState, pos: Pos, facing: Option<Dir>) {
 
 pub fn tick(host: &dyn Host, level: LevelRef, st: &mut CreateState, writes: &mut Writes) {
     writes.landings.append(&mut st.windmill_landings);
-    let CreateState { storage, kinetics, .. } = st;
-    for (&pos, bearing) in &mut storage.windmills {
-        if bearing.mill.take_assembly_request() {
-            match assemble(host, level, pos, bearing.facing) {
-                Ok((blocks, sails)) => {
-                    let anchor = add(pos, bearing.facing.vector());
-                    writes.lifts.push(Landing { anchor, blocks: blocks.clone() });
-                    bearing.start(blocks, sails);
+    let CreateState { storage, kinetics, saves, tick_counter, .. } = st;
+    let crate::recipes::MachineStorage { windmills, glue, .. } = storage;
+    for (&pos, bearing) in windmills {
+        let anchor = add(pos, bearing.facing.vector());
+        let mut lift = |found: &mut Found, glue: &mut Vec<Volume>| {
+            for i in std::mem::take(&mut found.used).into_iter().rev() {
+                glue.remove(i);
+            }
+            let blocks = found.blocks.clone();
+            writes.lifts.push(Landing { anchor, blocks, glue: Vec::new(), turn: QuarterTurn::IDENTITY });
+        };
+        if let Some(mech) = &mut bearing.mech {
+            let (theoretical, rpm) = kinetics.nodes.get(&pos).map_or((0.0, 0.0), |n| (n.theoretical, n.rpm));
+            if theoretical != 0.0 {
+                saves.woke(pos);
+            } else if saves.is_waking(pos, *tick_counter) {
+                // The shafts of a loaded world turn a moment later.
+                continue;
+            }
+            if mech.seen != (theoretical, rpm) {
+                // What is left to turn for a Sequenced Gearshift.
+                let context = kinetics.nodes.get(&pos).and_then(|n| n.shift.context);
+                let angle = context.filter(|c| c.kind == crate::sequenced_gearshift::Kind::TurnAngle);
+                mech.core.speed_changed(mech.seen.1, rpm, false, angle.map(|c| c.effective(theoretical)));
+                mech.seen = (theoretical, rpm);
+            }
+            let mut found = Ok(None);
+            let action = mech.core.tick(theoretical, rpm, mech.mode, false, || {
+                found = assemble(host, level, pos, bearing.facing, false, glue);
+                matches!(found, Ok(Some(_)))
+            });
+            // Drawn a tick behind, from the angle before to the one now.
+            let step = if mech.core.running() { rpm * 0.3 } else { 0.0 };
+            bearing.turned = (mech.core.angle() - step, step);
+            match found {
+                Ok(Some(mut found)) => {
+                    lift(&mut found, glue);
+                    bearing.error = None;
+                    bearing.sails = found.sails;
+                    (bearing.blocks, bearing.glue) = (found.blocks, found.glue);
                 }
+                Ok(None) => {}
+                Err(error) => bearing.error = Some(error),
+            }
+            if action == TickAction::Disassemble {
+                writes.landings.push(bearing.stop(pos));
+            }
+            continue;
+        }
+        if bearing.mill.take_assembly_request() {
+            match assemble(host, level, pos, bearing.facing, true, glue) {
+                Ok(Some(mut found)) => {
+                    lift(&mut found, glue);
+                    bearing.start(found.blocks, found.sails);
+                    bearing.glue = found.glue;
+                }
+                Ok(None) => {}
                 Err(error) => bearing.error = Some(error),
             }
         }
         kinetics.set_windmill_rpm(pos, if bearing.mill.running() { bearing.mill.last_generated_rpm() } else { 0.0 });
         bearing.advance(kinetics.nodes.get(&pos).map_or(0.0, |n| n.rpm));
+    }
+    for landing in &writes.landings {
+        glue.extend(landing.glue.iter().filter_map(|v| v.place(landing.anchor, landing.turn)));
     }
 }
 
@@ -503,17 +699,151 @@ fn sound(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, name: &str, volum
     let _ = level.play_sound(host, name, at, SoundSource::Blocks, volume, pitch);
 }
 
-/// `Contraption.addBlocksToWorld`: a windmill always goes back to where it was built.
+/// `StructureTransform.apply`
+fn turned(blocks: &BlockStates<'_>, host: &dyn Host, pos: Pos, text: &str, turn: QuarterTurn) -> String {
+    let (axis, steps) = turn.parts();
+    if steps == 0 {
+        return text.to_owned();
+    }
+    let name = id_of(text).rsplit(':').next().unwrap_or("");
+    let quarter = |rotation| {
+        let state = blocks.rotated(host.block_state_id(text)?, pos, rotation)?;
+        host.block_state_string(state)
+    };
+    if name.contains("_encased_") && name.ends_with("cogwheel") {
+        return turned_cogwheel(text, turn);
+    }
+    if axis == Axis::Y {
+        // `Rotation.COUNTERCLOCKWISE_90` is a quarter in the direction the angle grows.
+        let rotation = match steps {
+            1 => StructureRotation::Counterclockwise90,
+            2 => StructureRotation::Clockwise180,
+            _ => StructureRotation::Clockwise90,
+        };
+        return quarter(rotation).unwrap_or_else(|| text.to_owned());
+    }
+    if let Some(text) = turned_upright(text, turn) {
+        return text;
+    }
+    if steps != 2 || facing_of(text).is_some_and(|f| f.axis() == axis) {
+        return text.to_owned();
+    }
+    let text = quarter(StructureRotation::Clockwise180).unwrap_or_else(|| text.to_owned());
+    if name.ends_with("_slab") { flip(&text, "type", "bottom", "top") } else { text }
+}
+
+fn flip(text: &str, key: &str, a: &str, b: &str) -> String {
+    match prop(text, key) {
+        Some(v) if v == a => with(text, key, b),
+        Some(v) if v == b => with(text, key, a),
+        _ => text.to_owned(),
+    }
+}
+
+/// `EncasedCogwheelBlock.transform`
+fn turned_cogwheel(text: &str, turn: QuarterTurn) -> String {
+    let axis = prop(text, "axis").map_or(Axis::Y, crate::world_kinetics::axis_from_str);
+    let end = Dir::ALL.into_iter().find(|d| d.axis() == axis && d.vector().iter().sum::<i32>() > 0);
+    let end = end.unwrap_or(Dir::Up);
+    let to = turn.facing(end);
+    let mut out = with(text, "axis", to.axis().name());
+    if to.vector().iter().sum::<i32>() < 0 {
+        let (top, bottom) = (prop(text, "top_shaft").unwrap_or("false"), prop(text, "bottom_shaft").unwrap_or("false"));
+        out = with(&with(&out, "top_shaft", bottom), "bottom_shaft", top);
+    }
+    out
+}
+
+/// The part of `StructureTransform.apply` for a turn about a level axis that needs no more than
+/// the state. `None` for blocks that only half a turn changes.
+fn turned_upright(text: &str, turn: QuarterTurn) -> Option<String> {
+    let (axis, steps) = turn.parts();
+    let clockwise = (4 - steps) % 4;
+    let name = id_of(text).rsplit(':').next().unwrap_or("");
+    let mut out = text.to_owned();
+    if is_button(name) || name == "grindstone" {
+        let z = axis == Axis::Z;
+        let forced = if z { Dir::West } else { Dir::South };
+        if prop(text, "face") == Some("wall") && facing_of(text)?.axis() == axis {
+            return Some(out);
+        }
+        for _ in 0..clockwise {
+            let (face, facing) = (prop(&out, "face")?.to_owned(), facing_of(&out)?);
+            let next = if face == "ceiling" { forced } else { forced.opposite() };
+            out = with(&out, "facing", next.name());
+            let positive = facing.vector().iter().sum::<i32>() > 0;
+            let face = match face.as_str() {
+                "wall" if positive != z => "floor",
+                "wall" => "ceiling",
+                _ => "wall",
+            };
+            out = with(&out, "face", face);
+        }
+        return Some(out);
+    }
+    if name.ends_with("_stairs") {
+        if facing_of(text)?.axis() == axis {
+            return Some(if steps == 2 { flip(text, "half", "bottom", "top") } else { out });
+        }
+        for _ in 0..clockwise {
+            let facing = facing_of(&out)?;
+            let positive = facing.vector().iter().sum::<i32>() > 0;
+            let bottom = prop(&out, "half") == Some("bottom");
+            out = if positive ^ bottom ^ (facing.axis() == Axis::Z) {
+                flip(&out, "half", "bottom", "top")
+            } else {
+                with(&out, "facing", facing.opposite().name())
+            };
+        }
+        return Some(out);
+    }
+    // `BlockStateProperties.FACING` has all six directions, unlike `HORIZONTAL_FACING`.
+    if six_ways(name) {
+        return Some(with(text, "facing", turn.facing(facing_of(text)?).name()));
+    }
+    let along = prop(text, "axis")?;
+    Some(with(text, "axis", turn.axis(crate::world_kinetics::axis_from_str(along)).name()))
+}
+
+/// Blocks that can also face up and down, of those a contraption can carry.
+fn six_ways(name: &str) -> bool {
+    name == "sail_frame"
+        || name.ends_with("_sail")
+        || name.ends_with("shulker_box")
+        || name.ends_with("amethyst_bud")
+        || name.ends_with("lightning_rod")
+        || matches!(
+            name,
+            "amethyst_cluster" | "barrel" | "dispenser" | "dropper" | "observer" | "end_rod" | "piston"
+                | "sticky_piston" | "command_block" | "chain_command_block" | "repeating_command_block"
+        )
+}
+
+/// `Contraption.addBlocksToWorld`
 fn land_blocks(host: &mut dyn ServerHost, level: LevelRef, landing: Landing) {
     let (last, first): (Vec<Held>, Vec<Held>) =
         landing.blocks.into_iter().partition(|b| is_brittle(&*host, &b.state));
     let flags =
         BlockUpdateFlags::MOVE_BY_PISTON | BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS;
-    for held in first.into_iter().chain(last) {
-        let pos = add(landing.anchor, held.at);
+    let (axis, steps) = landing.turn.parts();
+    let upended = axis != Axis::Y && steps != 0;
+    let solid_blocks = first.len();
+    for (i, held) in first.into_iter().chain(last).enumerate() {
+        let Some(pos) = landing.turn.place(landing.anchor, held.at) else { continue };
         let old = level.block_state(host, pos);
         let old_text = old.and_then(|b| host.block_state_string(b)).unwrap_or_default();
-        let mut text = held.state.clone();
+        let mut text = turned(&host.block_states(), &*host, pos, &held.state, landing.turn);
+        // Fences, walls and stairs join up again where they are now.
+        let halves = prop(&text, "half").is_some() && !id_of(&text).ends_with("_stairs") || prop(&text, "part").is_some();
+        if steps != 0
+            && i < solid_blocks
+            && !halves
+            && let Some(state) = host.block_state_id(&text)
+            && let Ok(joined) = level.update_from_neighbour_shapes_typed(host, pos, state)
+            && let Some(joined) = host.block_state_string(joined)
+        {
+            text = joined;
+        }
         if prop(&text, "waterlogged").is_some() {
             let wet = old_text.starts_with("minecraft:water[level=0") || old_text == "minecraft:water";
             let (from, to) = if wet { ("=false", "=true") } else { ("=true", "=false") };
@@ -536,6 +866,10 @@ fn land_blocks(host: &mut dyn ServerHost, level: LevelRef, landing: Landing) {
             let _ = level.destroy_block(host, pos, true, None, false);
         }
         let _ = level.set_block(host, pos, state, flags);
+        if upended && id_of(&text).ends_with("_door") {
+            let _ = level.destroy_block(host, pos, true, None, false);
+            continue;
+        }
         if let Some(data) = held.data
             && let Some(entity) = host.block_entity(level, pos)
             && let Err(error) = entity.replace_data(host, data)
@@ -589,7 +923,7 @@ pub fn classify(
     if sneaking {
         return None;
     }
-    if id_of(text) == ID {
+    if is_bearing(id_of(text)) {
         let local = std::array::from_fn(|i| hit[i] - f64::from(pos[i]));
         let on_slot = slot(facing_of(text)?, face).is_some_and(|s| crate::tunnels::hits(s, local));
         if on_slot && held != Some("create:wrench") {
@@ -636,10 +970,9 @@ pub fn click_server(
         Click::Toggle => {
             if let Ok(mut st) = state().lock()
                 && let Some(bearing) = st.storage.windmills.get_mut(&pos)
-                && bearing.mill.toggle()
+                && bearing.toggle()
             {
-                let landing =
-                    Landing { anchor: add(pos, bearing.facing.vector()), blocks: bearing.stop() };
+                let landing = bearing.stop(pos);
                 st.windmill_landings.push(landing);
             }
         }
@@ -676,7 +1009,7 @@ pub fn aimed_slot(host: &dyn ClientHost) -> Option<(Pos, Dir, Dir)> {
     let CrosshairTarget::Block { pos, hit, state, .. } = host.crosshair_target()? else {
         return None;
     };
-    let text = host.block_state_string(state).filter(|s| id_of(s) == ID)?;
+    let text = host.block_state_string(state).filter(|s| is_bearing(id_of(s)))?;
     let pos = [pos.x, pos.y, pos.z];
     let (facing, side) = (facing_of(&text)?, Dir::from_vector(hit.face)?);
     let local = std::array::from_fn(|i| hit.point[i] - f64::from(pos[i]));
@@ -713,7 +1046,7 @@ impl BlockPart for TurningBlocks {}
 impl BlockEntityPart for TurningBlocks {
     fn block_entity_submit(&self, host: &dyn ClientHost, event: &mut BlockEntitySubmitEvent<'_>) {
         let Ok(st) = state().lock() else { return };
-        let Some(bearing) = st.storage.windmills.get(&event.pos).filter(|b| b.mill.running()) else {
+        let Some(bearing) = st.storage.windmills.get(&event.pos).filter(|b| b.running()) else {
             return;
         };
         draw_turning(host, event.pos, bearing, event.draw);
@@ -733,7 +1066,7 @@ impl BlockEntityPart for TurningBlocks {
     }
 
     fn block_entity_view_distance(&self, _host: &dyn ClientHost, event: &mut BlockEntityViewDistanceEvent<'_>) {
-        if event.block == ID {
+        if is_bearing(event.block) {
             event.distance = 256.0;
         }
     }
@@ -773,7 +1106,7 @@ fn draw_turning(host: &dyn ClientHost, pos: Pos, bearing: &Bearing, draw: &mut d
 }
 
 pub fn register(registrar: &mut dyn Registrar) {
-    let kind = registrar.declare_block_entity_type("windmill_bearing", vec![ID.to_owned()]);
+    let kind = registrar.declare_block_entity_type("windmill_bearing", vec![ID.to_owned(), MECHANICAL.to_owned()]);
     if let Err(error) = registrar.attach_block_entity_part(&kind, "create_windmill", Arc::new(TurningBlocks)) {
         eprintln!("[create] turning windmills are not drawn: {error:?}");
     }
@@ -841,8 +1174,51 @@ mod tests {
         assert!(b.set_direction(1));
         assert_eq!(b.mill.last_generated_rpm(), -3.0);
         assert!(b.mill.toggle());
-        assert_eq!(b.stop().len(), 1);
+        assert_eq!(b.stop([0; 3]).blocks.len(), 1);
         assert!(!b.mill.running());
+    }
+
+    #[test]
+    fn a_structure_stays_turned_to_the_nearest_quarter() {
+        let mut b = Bearing::mechanical(Dir::North);
+        b.restore(true, 100.0);
+        b.blocks = vec![Held { at: [1, 0, 0], state: "minecraft:stone".into(), data: None }];
+        b.glue = vec![Volume::span([0, 0, 0], [1, 0, 0])];
+        assert!(b.running() && b.toggle());
+        let landing = b.stop([5, 5, 5]);
+        assert_eq!(landing.turn.parts(), (Axis::Z, 1));
+        assert_eq!(landing.turn.place(landing.anchor, landing.blocks[0].at), Some([5, 6, 4]));
+        let glue = landing.glue[0].place(landing.anchor, landing.turn).unwrap();
+        assert_eq!(glue.corners(), [[5, 5, 4], [5, 6, 4]]);
+        assert!(!b.running());
+        assert!(b.set_setting(2) && !b.set_setting(2) && !b.set_setting(3));
+        assert_eq!(b.setting(), 2);
+    }
+
+    #[test]
+    fn blocks_turn_as_in_create() {
+        let quarter = |axis, degrees| Rotation::new([0; 3], axis, degrees).unwrap().snapped();
+        let up = |text: &str, turn| turned_upright(text, turn);
+        let sail = "create:white_sail[facing=up]";
+        assert_eq!(up(sail, quarter(Axis::X, 90.0)).unwrap(), "create:white_sail[facing=south]");
+        assert_eq!(up("minecraft:oak_log[axis=x]", quarter(Axis::Z, 90.0)).unwrap(), "minecraft:oak_log[axis=y]");
+        assert_eq!(up("minecraft:furnace[facing=north,lit=false]", quarter(Axis::X, 90.0)), None);
+        // A quarter four times over changes nothing.
+        for text in [
+            "minecraft:oak_stairs[facing=east,half=bottom,shape=straight,waterlogged=false]",
+            "minecraft:lever[face=floor,facing=east,powered=false]",
+        ] {
+            let mut turned = text.to_owned();
+            for _ in 0..4 {
+                turned = up(&turned, quarter(Axis::Z, 90.0)).unwrap();
+            }
+            assert_eq!(turned, text);
+        }
+        let cog = "create:andesite_encased_cogwheel[axis=y,bottom_shaft=false,top_shaft=true]";
+        assert_eq!(
+            turned_cogwheel(cog, quarter(Axis::X, 180.0)),
+            "create:andesite_encased_cogwheel[axis=y,bottom_shaft=true,top_shaft=false]"
+        );
     }
 
     #[test]

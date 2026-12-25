@@ -185,6 +185,11 @@ impl QuarterTurn {
         steps: 0,
     };
 
+    /// The axis, and how many quarters it turns by (0 to 3).
+    pub fn parts(self) -> (Axis, u8) {
+        (self.axis, self.steps)
+    }
+
     fn rotate(self, mut position: [i64; 3]) -> [i64; 3] {
         for _ in 0..self.steps {
             let [x, y, z] = position;

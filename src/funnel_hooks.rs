@@ -1315,7 +1315,8 @@ pub enum FilterChange {
     TunnelItem { player: u128, side: Dir },
     TunnelMode(tunnels::Mode),
     ArmMode(crate::engine::mechanical_arm::SelectionMode),
-    WindmillDirection(i32),
+    /// A windmill's direction or a Mechanical Bearing's movement mode.
+    BearingSetting(i32),
     /// Row and value of a pulse block's board.
     Interval(i32, i32),
 }
@@ -1403,8 +1404,8 @@ fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut Funne
                     writes.amount_sounds.push(pos);
                 }
             }
-            FilterChange::WindmillDirection(index) => {
-                if st.storage.windmills.get_mut(&pos).is_some_and(|m| m.set_direction(index)) {
+            FilterChange::BearingSetting(index) => {
+                if st.storage.windmills.get_mut(&pos).is_some_and(|m| m.set_setting(index)) {
                     writes.amount_sounds.push(pos);
                 }
             }

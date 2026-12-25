@@ -348,7 +348,7 @@ fn transports_items(id: &str) -> bool {
     matches!(id, "create:belt" | "create:depot")
 }
 
-fn dir_of(face: BlockFace) -> Dir {
+pub fn dir_of(face: BlockFace) -> Dir {
     match face {
         BlockFace::Down => Dir::Down,
         BlockFace::Up => Dir::Up,

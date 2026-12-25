@@ -203,7 +203,7 @@ impl Access<'_> {
 }
 
 /// The collision boxes of one block, local to it.
-fn block_boxes(host: &dyn Host, level: LevelRef, pos: Pos) -> Option<Vec<[f64; 6]>> {
+pub fn block_boxes(host: &dyn Host, level: LevelRef, pos: Pos) -> Option<Vec<[f64; 6]>> {
     let [x, y, z] = pos.map(f64::from);
     let e = 1e-3;
     let cell = [x + e, y + e, z + e, x + 1.0 - e, y + 1.0 - e, z + 1.0 - e];
