@@ -2165,13 +2165,15 @@ impl State {
         let millis = host.millis();
         let names = rec.inputs.iter().filter(|a| !a.is_empty()).map(|alts| {
             let d = &alts[recipes::cycle_index(alts.len(), millis)];
-            (create::disp_name(host, d), d.count.max(1))
+            // " 500 mB Lava" beside " 1x Iron Ingot".
+            let unit = if create::fluid_of(d.sub.as_deref()).is_some() { " mB" } else { "x" };
+            (format!("{unit} {}", create::disp_name(host, d)), d.count.max(1))
         });
         let tally = bookmarks::tally(names);
         if !tally.is_empty() {
             out.push(styled(tr(host, "jei_horizon.bookmarks.ingredients", &[]), "gray", false));
             for (n, c) in tally {
-                out.push(styled(format!(" {c}x {n}"), "gray", false));
+                out.push(styled(format!(" {c}{n}"), "gray", false));
             }
         }
         // JEI's bookmark transfer hints.
