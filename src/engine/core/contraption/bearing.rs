@@ -38,6 +38,15 @@ impl Bearing {
         }
     }
 
+    /// What is left of a Sequenced Gearshift's angle.
+    pub fn sequence_left(&self) -> Option<f64> {
+        self.sequence_left
+    }
+
+    pub fn resume_sequence(&mut self, left: Option<f64>) {
+        self.sequence_left = left.filter(|value| value.is_finite() && *value >= 0.0);
+    }
+
     pub fn running(&self) -> bool {
         self.running
     }

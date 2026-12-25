@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 pub use crate::engine::kinetics::{Axis, Kind, Node, Pos, Status};
 pub use crate::engine::placement::Direction as Dir;
 use crate::belts::{BeltLink, BeltSegment};
+use crate::engine::sequenced_gearshift::Context;
 use crate::engine::pressing::{PressCycle, PressMode};
 use crate::engine::visual::{CrankMotion, FlywheelMotion, speed_dial, stress_dial};
 
@@ -52,6 +53,7 @@ pub fn is_kinetic_block(id: &str) -> bool {
             | "create:gearbox"
             | "create:clutch"
             | "create:gearshift"
+            | "create:sequenced_gearshift"
             | "create:mechanical_press"
             | "create:mechanical_mixer"
             | "create:mechanical_saw"
@@ -73,6 +75,7 @@ pub fn is_kinetic_block(id: &str) -> bool {
             | "create:mechanical_piston"
             | "create:sticky_mechanical_piston"
             | "create:steam_engine"
+            | "create:mechanical_bearing"
             | "create:windmill_bearing"
     )
 }
@@ -111,6 +114,8 @@ pub struct KineticRecord {
     pub dial: f32,
     pub prev_dial: f32,
     pub rpm: f32,
+    /// `KineticBlockEntity.speed`: the same without overstress.
+    pub theoretical: f32,
     pub prev_rpm: f32,
     pub speed_burst_ticks: u8,
     pub port_rpms: [f32; 6],
@@ -119,6 +124,29 @@ pub struct KineticRecord {
     pub status: Status,
     /// Set for `create:belt` segments only.
     pub belt: Option<BeltLink>,
+    pub shift: Shift,
+}
+
+/// What only gearshifts and chain drives have.
+#[derive(Clone, Copy, Debug)]
+pub struct Shift {
+    /// How a chain drive is joined to its neighbours.
+    pub chain: Option<crate::chain_drive::State>,
+    /// The analog signal an Adjustable Chain Gearshift goes by.
+    pub signal: u8,
+    pub signal_changed: bool,
+    /// What a Sequenced Gearshift does to its input now, 0 at rest.
+    pub modifier: i32,
+    /// The side it drives, the one its input isn't on: 1 or -1 along its axis.
+    pub output: i32,
+    /// `sequenceContext`: how far whatever it drives may turn.
+    pub context: Option<Context>,
+}
+
+impl Default for Shift {
+    fn default() -> Self {
+        Self { chain: None, signal: 0, signal_changed: true, modifier: 0, output: -1, context: None }
+    }
 }
 
 impl KineticRecord {
@@ -161,6 +189,7 @@ impl KineticRecord {
             dial: 0.0,
             prev_dial: 0.0,
             rpm: 0.0,
+            theoretical: 0.0,
             prev_rpm: 0.0,
             speed_burst_ticks: 0,
             port_rpms: [0.0; 6],
@@ -168,6 +197,7 @@ impl KineticRecord {
             stress_used: 0.0,
             status: Status::Idle,
             belt: None,
+            shift: Shift::default(),
         }
     }
 
@@ -270,6 +300,14 @@ impl KineticRecord {
             "create:gearshift" => Kind::Gearshift {
                 powered: self.powered,
             },
+            "create:sequenced_gearshift" => Kind::SequencedGearshift {
+                modifier: self.shift.modifier as f32,
+                output: self.shift.output,
+            },
+            "create:encased_chain_drive" | "create:adjustable_chain_gearshift" => match self.shift.chain {
+                Some(state) => Kind::Chain { state, signal: self.shift.signal },
+                None => Kind::Shaft,
+            },
             "create:mechanical_press" => Kind::Press,
             "create:mechanical_mixer" => Kind::Mixer,
             "create:millstone" => Kind::Millstone,
@@ -283,7 +321,7 @@ impl KineticRecord {
             "create:mechanical_saw" if self.facing.axis() == Axis::Y => Kind::VerticalSaw,
             // The same shaft through the block and the same impact.
             "create:deployer" => Kind::VerticalSaw,
-            "create:mechanical_drill" | "create:mechanical_saw" => Kind::Consumer {
+            "create:mechanical_drill" | "create:mechanical_saw" | "create:mechanical_bearing" => Kind::Consumer {
                 facing: self.facing.opposite().vector(),
                 impact: 4.0,
             },
@@ -615,6 +653,7 @@ impl KineticWorld {
         for _pass in 0..8 {
             for rec in self.nodes.values_mut() {
                 rec.rpm = 0.0;
+                rec.theoretical = 0.0;
                 rec.port_rpms = [0.0; 6];
                 rec.stress_capacity = 0.0;
                 rec.stress_used = 0.0;
@@ -688,8 +727,14 @@ impl KineticWorld {
 
                 for &(vpos, vhalf) in &net.vertices {
                     if let Some(rec) = self.nodes.get_mut(&vpos) {
-                        if vhalf == 0 || rec.rpm.abs() < 0.01 {
+                        // Of a block whose halves are apart, the one that turns counts.
+                        let speed = net.theoretical.get(&vpos).copied().unwrap_or(0.0);
+                        if rec.theoretical == 0.0 || vhalf == 0 && speed != 0.0 {
                             rec.rpm = net.speed(vpos);
+                            rec.theoretical = speed;
+                            if rec.shift.modifier == 0 && speed != 0.0 {
+                                rec.shift.output = if vhalf == 0 { -1 } else { 1 };
+                            }
                             rec.stress_capacity = net.capacity;
                             rec.stress_used = net.stress;
                             rec.status = net.status;
@@ -713,6 +758,7 @@ impl KineticWorld {
                 }
             }
         }
+        self.spread_contexts();
         // Trigger Create's iconic speed-colored RotationIndicatorParticle arc burst whenever
         // a kinetic block starts spinning or changes speed (`00_06_motor_box.png`, `00_33_cog_helper.png`)!
         for rec in self.nodes.values_mut() {
@@ -722,6 +768,65 @@ impl KineticWorld {
         }
     }
 }
+impl KineticWorld {
+    /// `copySequenceContextFrom`: all that a turning Sequenced Gearshift drives knows how far.
+    fn spread_contexts(&mut self) {
+        let is_sequenced = |r: &KineticRecord| r.block_id == "create:sequenced_gearshift";
+        let mut sources = Vec::new();
+        for rec in self.nodes.values_mut() {
+            if !is_sequenced(rec) {
+                rec.shift.context = None;
+            } else if let (true, Some(context)) = (rec.shift.modifier != 0, rec.shift.context) {
+                let mut out = [0; 3];
+                out[rec.axis.index()] = rec.shift.output;
+                sources.push((rec.pos, out, context));
+            }
+        }
+        for (start, out, context) in sources {
+            let mut seen = HashSet::from([start]);
+            let mut queue = vec![(start, Some(out))];
+            while let Some((from, only)) = queue.pop() {
+                let Some(node) = self.nodes.get(&from).map(KineticRecord::to_engine_node) else { continue };
+                for offset in (0..27).map(|i| [i / 9 - 1, i / 3 % 3 - 1, i % 3 - 1]) {
+                    let to: Pos = std::array::from_fn(|i| from[i] + offset[i]);
+                    if only.is_some_and(|o| o != offset) || seen.contains(&to) {
+                        continue;
+                    }
+                    let Some(rec) = self.nodes.get_mut(&to).filter(|r| !is_sequenced(r)) else { continue };
+                    let next = rec.to_engine_node();
+                    let joined = crate::engine::kinetics::ratio(node, next).is_some()
+                        || crate::engine::kinetics::speed_controller_link(node, next).is_some();
+                    if joined {
+                        seen.insert(to);
+                        rec.shift.context = Some(context);
+                        // An open clutch passes nothing on.
+                        if !matches!(next.kind, Kind::Clutch { powered: true }) {
+                            queue.push((to, None));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// What a Sequenced Gearshift does now, and how far.
+    pub fn set_modifier(&mut self, pos: Pos, modifier: i32, context: Option<Context>) {
+        if let Some(rec) = self.nodes.get_mut(&pos)
+            && (rec.shift.modifier, rec.shift.context) != (modifier, context)
+        {
+            (rec.shift.modifier, rec.shift.context) = (modifier, context);
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_chain(&mut self, pos: Pos, state: crate::chain_drive::State) {
+        if let Some(rec) = self.nodes.get_mut(&pos).filter(|r| r.shift.chain != Some(state)) {
+            rec.shift.chain = Some(state);
+            self.dirty = true;
+        }
+    }
+}
+
 /// `KineticBlockEntity.convertToDirection`: sources facing down, north or west turn the other way.
 fn directed(rpm: f32, facing: Dir) -> f32 {
     if facing.vector().iter().sum::<i32>() > 0 { rpm } else { -rpm }

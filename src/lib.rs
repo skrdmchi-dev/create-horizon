@@ -42,6 +42,8 @@ mod tank_hooks;
 mod tanks;
 mod vault_hooks;
 mod windmills;
+mod gearshifts;
+mod glue;
 mod vaults;
 mod world_kinetics;
 pub use engine::*;
@@ -141,6 +143,10 @@ struct CreateState {
     placing_vaults: Vec<vault_hooks::Placing>,
     /// The blocks of windmills that just stopped or lost their bearing.
     windmill_landings: Vec<windmills::Landing>,
+    glue: glue::Handler,
+    sequencer_ui: Option<gearshifts::Ui>,
+    /// Instructions chosen on the client: by whom, and where.
+    sequencer_edits: Vec<(u128, [i32; 3], Vec<sequenced_gearshift::Instruction>)>,
     dropped_stacks: Vec<([i32; 3], engine::transport::Stack<ItemStack>)>,
     /// What a broken machine held.
     dropped_items: Vec<([i32; 3], HeldItem)>,
@@ -181,6 +187,11 @@ impl CreateState {
         vault_hooks::forget_world();
         redstone::forget_world();
         self.placing_vaults.clear();
+        self.windmill_landings.clear();
+        self.glue.forget();
+        self.sequencer_ui = None;
+        self.sequencer_edits.clear();
+        gearshifts::forget_world();
         crusher::forget_world();
         self.piston_cooldowns.clear();
         self.moving_pistons.clear();
@@ -230,8 +241,8 @@ impl CreateState {
         } else if panel.board == value_settings::Board::Arm {
             let mode = engine::mechanical_arm::SelectionMode::from_index(panel.hovered.value);
             self.pending_filters.push((panel.pos, funnel_hooks::FilterChange::ArmMode(mode)));
-        } else if panel.board == value_settings::Board::Windmill {
-            let change = funnel_hooks::FilterChange::WindmillDirection(panel.hovered.value);
+        } else if matches!(panel.board, value_settings::Board::Windmill | value_settings::Board::Bearing) {
+            let change = funnel_hooks::FilterChange::BearingSetting(panel.hovered.value);
             self.pending_filters.push((panel.pos, change));
         } else if panel.board == value_settings::Board::Interval {
             let change = funnel_hooks::FilterChange::Interval(panel.hovered.row, panel.hovered.value);
@@ -744,7 +755,9 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     "create:blaze_burner",
     "create:clutch",
     "create:gearshift",
-    "create:encased_chain_drive",
+    gearshifts::CHAIN,
+    gearshifts::ADJUSTABLE,
+    gearshifts::SEQUENCED,
     "create:rotation_speed_controller",
     "create:piston_extension_pole",
     "create:mechanical_piston",
@@ -756,6 +769,7 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     arm_hooks::ID,
     vaults::ID,
     windmills::ID,
+    windmills::MECHANICAL,
     "create:sail_frame",
     "create:white_sail",
     "create:orange_sail",
@@ -869,11 +883,26 @@ impl BlockPart for CreatePlacementPart {
             | "create:crushing_wheel"
             | "create:large_water_wheel"
             | "create:clutch"
-            | "create:gearshift"
-            | "create:encased_chain_drive" => {
+            | "create:gearshift" => {
                 let axis = engine::placement::shaft(look, face, sneaking, ports);
                 if let Ok(ns) = s.with(&meta, "axis", axis.name()) {
                     s = ns;
+                }
+            }
+            gearshifts::CHAIN | gearshifts::ADJUSTABLE => {
+                let around = gearshifts::chains_around(dest, |p| level.state_string(level.block_state(p)?));
+                let chain = chain_drive::placement(look, sneaking, ports, around);
+                for (key, value) in gearshifts::chain_properties(chain) {
+                    if let Ok(ns) = s.with(&meta, key, value) {
+                        s = ns;
+                    }
+                }
+            }
+            gearshifts::SEQUENCED => {
+                for (key, value) in gearshifts::sequenced_placement(look, horiz, sneaking, ports) {
+                    if let Ok(ns) = s.with(&meta, key, value) {
+                        s = ns;
+                    }
                 }
             }
             "create:gearbox" => {
@@ -922,6 +951,7 @@ impl BlockPart for CreatePlacementPart {
             "create:water_wheel"
             | "create:mechanical_drill"
             | windmills::ID
+            | windmills::MECHANICAL
             | "create:encased_fan" => {
                 let by_chute = (block == "create:encased_fan")
                     .then(|| chute_hooks::fan_facing(level, dest, face))
@@ -1081,6 +1111,12 @@ impl BlockPart for CreatePlacementPart {
             }
             _ => return None,
         }
+        if matches!(block, "create:clutch" | "create:gearshift" | gearshifts::ADJUSTABLE)
+            && level.try_has_neighbor_signal(dest) == Some(true)
+            && let Ok(ns) = s.with(&meta, "powered", "true")
+        {
+            s = ns;
+        }
 
         Some(Some(s))
     }
@@ -1179,7 +1215,8 @@ fn apply_block_change(
                 let loggable = new.property(meta, "waterlogged").ok().flatten().is_some();
                 st.storage.pipes.neighbour_changed(pos, id, loggable);
             }
-            let bearing = (id == windmills::ID).then(|| dir_from_str(facing.as_deref().unwrap_or("north")));
+            let bearing = windmills::is_bearing(id)
+                .then(|| (dir_from_str(facing.as_deref().unwrap_or("north")), id == windmills::MECHANICAL));
             windmills::set_state(&mut st, pos, bearing);
             let vault = (id == vaults::ID).then(|| axis_from_str(axis.as_deref().unwrap_or("z")));
             let held = st.storage.vaults.set_state(pos, vault);
@@ -1208,6 +1245,7 @@ fn apply_block_change(
             extension,
             axis_along_first,
         );
+        gearshifts::follow(&mut st, pos, id, |key| new.property(meta, key).ok().flatten());
         if id != "create:depot" {
             let held = st.storage.depots.remove(&pos).into_iter();
             let outputs = st.storage.depot_outputs.remove(&pos).unwrap_or_default();
@@ -1304,8 +1342,10 @@ fn adopt_block(
                 st.storage.tanks.set_state(pos, tanks::kind(&s));
                 let _ = st.storage.pipes.set_state(pos, pipes::Shape::from_state(&s));
                 redstone::set_state(pos, Some(&s));
-                if p.id == windmills::ID {
-                    windmills::set_state(st, pos, p.facing.map(dir_from_str));
+                gearshifts::follow(st, pos, p.id, |key| gearshifts::prop(&s, key));
+                if windmills::is_bearing(p.id) {
+                    let mechanical = p.id == windmills::MECHANICAL;
+                    windmills::set_state(st, pos, p.facing.map(|f| (dir_from_str(f), mechanical)));
                 }
                 if let Some(axis) = vaults::axis_of(&s) {
                     st.storage.vaults.set_state(pos, Some(axis));
@@ -1338,6 +1378,7 @@ fn adopt_block(
                     st.kinetics.dirty = true;
                 }
                 redstone::set_state(pos, None);
+                st.storage.sequencers.remove(&pos);
                 st.known_basins.remove(&pos);
                 st.burners.remove(&pos);
                 st.funnels.set_state(pos, None);
@@ -1372,6 +1413,11 @@ impl Hooks for CreateMod {
         }
         real_items::register(registrar);
         windmills::register(registrar);
+        gearshifts::register(registrar);
+        let slime = registrar.particle_key("minecraft:item_slime");
+        if let Ok(mut st) = state().lock() {
+            st.glue.slime = Some(slime);
+        }
         redstone::register(registrar);
         let tunnel: Arc<dyn BlockPart> = Arc::new(tunnel_hooks::TunnelPart);
         for id in tunnel_hooks::TUNNEL_BLOCKS {
@@ -1518,6 +1564,7 @@ impl Hooks for CreateMod {
                 kinetics,
                 storage,
                 arm_selection,
+                glue,
                 ..
             } = &mut *st;
             render::draw_saw_items(host, models, kinetics, storage, view, partial, event.draw);
@@ -1525,6 +1572,7 @@ impl Hooks for CreateMod {
             render::draw_crafters(host, models, item_names, kinetics, storage, view, partial, event.draw);
             render::draw_arms(host, models, item_names, kinetics, storage, arm_selection, view, partial, event.draw);
             render::draw_windmills(host, models, item_names, storage, view, partial, event.draw);
+            render::draw_glue(host, models, storage, glue, event.draw);
             render::draw_redstone(host, models, item_names, view, event.draw);
         }
         {
@@ -1770,6 +1818,15 @@ impl Hooks for CreateMod {
         if event.key == mod_api::InteractionKey::Attack && arm_hooks::left_click_client(host) {
             return Flow::Cancel;
         }
+        if event.hand == Hand::Main && glue::click_client(host, event.key) {
+            return Flow::Cancel;
+        }
+        if event.hand == Hand::Main
+            && event.key == mod_api::InteractionKey::Use
+            && gearshifts::click_client(host)
+        {
+            return Flow::Cancel;
+        }
         Flow::Continue
     }
 
@@ -1799,6 +1856,9 @@ impl Hooks for CreateMod {
     }
 
     fn screen_key_pressed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenKeyPressedPreEvent<'_>) -> Flow {
+        if gearshifts::screen_key(host, event.key) {
+            return Flow::Cancel;
+        }
         jei::screen_key_pressed_pre(host, event)
     }
 
@@ -1807,6 +1867,9 @@ impl Hooks for CreateMod {
     }
 
     fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
+        if gearshifts::screen_pressed(host, event.screen, event.button) {
+            return Flow::Cancel;
+        }
         jei::screen_mouse_button_pressed_pre(host, event)
     }
 
@@ -1838,6 +1901,8 @@ impl Hooks for CreateMod {
         }
         millstone::client_tick(host);
         belt_hooks::connector_preview(host);
+        glue::client_tick(host);
+        gearshifts::client_tick(host);
         let use_down = host
             .mapping("key.use")
             .ok()
@@ -2039,7 +2104,11 @@ impl Hooks for CreateMod {
                         })
                         .or_else(|| {
                             let mill = st.storage.windmills.get(&pos)?;
-                            Some((value_settings::Board::Windmill, 0, mill.direction as i32))
+                            let board = match mill.mech {
+                                Some(_) => value_settings::Board::Bearing,
+                                None => value_settings::Board::Windmill,
+                            };
+                            Some((board, 0, mill.setting()))
                         })
                         .or_else(|| {
                             let (row, value) = redstone::redstone().diodes.get(&pos)?.setting();
@@ -2219,6 +2288,7 @@ impl Hooks for CreateMod {
 
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
         jei::screen_render_post(host, event);
+        gearshifts::screen_render_post(host, event);
         if host.mod_screen() != Some("create") {
             return;
         }
@@ -2276,6 +2346,9 @@ impl Hooks for CreateMod {
         }
         let shift = host.is_key_down("key.keyboard.left.shift")
             || host.is_key_down("key.keyboard.right.shift");
+        if gearshifts::screen_scrolled(host, event.screen, dy > 0.0, shift) {
+            return Flow::Cancel;
+        }
         let step = if shift { 16 } else { 1 };
         let pitch_opt = state().lock().ok().and_then(|mut st| {
             let panel = st.value_ui.panel.as_mut()?;
@@ -2285,6 +2358,7 @@ impl Hooks for CreateMod {
                     | value_settings::Board::Tunnel
                     | value_settings::Board::Arm
                     | value_settings::Board::Windmill
+                    | value_settings::Board::Bearing
                     | value_settings::Board::Interval
             ) {
                 panel.hovered = panel.board.scrolled(panel.hovered, dy > 0.0, shift);
@@ -2314,6 +2388,7 @@ impl Hooks for CreateMod {
 
     fn screen_closing(&self, host: &dyn ClientHost, event: &mut ScreenClosingEvent<'_>) {
         jei::screen_closing(host, event);
+        gearshifts::screen_closing(host);
         if host.mod_screen() == Some("create") {
             if let Ok(mut st) = state().lock() {
                 st.value_ui.panel = None;
@@ -2435,11 +2510,12 @@ impl Hooks for CreateMod {
             value_settings::draw_hover_tip(event.draw, &["Distribution Method", "Click and hold to edit"]);
         }
 
-        if s.starts_with(windmills::ID)
+        if windmills::is_bearing(s.split('[').next().unwrap_or(&s))
             && !host.is_key_down("key.keyboard.left.shift")
             && windmills::aimed_slot(host).is_some()
         {
-            value_settings::draw_hover_tip(event.draw, &["Rotation Direction", "Click and hold to edit"]);
+            let title = if s.starts_with(windmills::ID) { "Rotation Direction" } else { "Movement Mode" };
+            value_settings::draw_hover_tip(event.draw, &[title, "Click and hold to edit"]);
         }
 
         // `LinkRenderer` and `ScrollValueRenderer`
@@ -2720,7 +2796,7 @@ impl Hooks for CreateMod {
                             }
                             let mill = st.storage.windmills.get(&bpos);
                             let error = mill.and_then(|m| m.error.clone());
-                            if let Some(mill) = mill.filter(|m| !sneaking && !m.mill.running()) {
+                            if let Some(mill) = mill.filter(|m| !sneaking && !m.running() && (m.mech.is_none() || rec.rpm != 0.0)) {
                                 let ahead = tunnels::add(bpos, mill.facing.vector());
                                 let attached = host
                                     .client_session()
@@ -3147,6 +3223,12 @@ impl Hooks for CreateMod {
                 windmills::click_server(
                     server, level, pos, &state_str, held_id.as_deref(), click_point, player, click,
                 );
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            let face = Dir::from_vector(event.click.hit.face);
+            if let Some(click) = gearshifts::classify(&state_str, held_id.as_deref(), sneaking, face) {
+                gearshifts::click_server(server, level, pos, &state_str, event.click.player, click);
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
@@ -3744,6 +3826,10 @@ impl Hooks for CreateMod {
         Flow::Continue
     }
 
+    fn entity_place(&self, host: &mut dyn ServerHost, event: &mut mod_api::EntityPlaceEvent) -> Flow {
+        if glue::block_placed(host, event) { Flow::Cancel } else { Flow::Continue }
+    }
+
     fn prepare_hopper_transfer(&self, _host: &mut dyn ServerHost, event: &mut mod_api::PrepareHopperTransferEvent) {
         hopper_hooks::ready(event.pos);
     }
@@ -3788,7 +3874,9 @@ impl CreateMod {
         let mut tank_writes = tank_hooks::TankWrites::default();
         let mut pipe_writes = pipe_hooks::PipeWrites::default();
         let mut spout_writes = spout_hooks::SpoutWrites::default();
+        let mut shift_writes = gearshifts::Writes::default();
         let mut windmill_writes = windmills::Writes::default();
+        let mut glue_requests = Vec::new();
         let mut fan_writes = fan_hooks::FanWrites::default();
         let mut crusher_writes = crusher::CrusherWrites::default();
         let mut basin_writes = basin_hooks::BasinWrites::default();
@@ -3883,7 +3971,9 @@ impl CreateMod {
 
             // 3. Tick Hand Cranks, CrankMotion, FlywheelMotion, and solve dirty kinetic networks
             //    + collect any over-speed (> 256 RPM) / conflicting blocks to break!
+            gearshifts::before_shafts(host, overworld, &mut st, &mut shift_writes);
             breaks = st.kinetics.tick_sources();
+            gearshifts::after_shafts(host, overworld, &mut st, &mut shift_writes);
             for &bpos in &breaks {
                 st.pending_item_particles.push((
                     [bpos[0] as f64 + 0.5, bpos[1] as f64 + 0.5, bpos[2] as f64 + 0.5],
@@ -4139,6 +4229,7 @@ impl CreateMod {
             pipe_hooks::tick(host, overworld, &mut st, &mut pipe_writes);
             tank_hooks::tick(&mut st, &mut tank_writes);
             windmills::tick(host, overworld, &mut st, &mut windmill_writes);
+            glue_requests = std::mem::take(&mut st.glue.requests);
 
             // 11. Encased Fans.
             fan_hooks::tick(
@@ -4555,6 +4646,8 @@ impl CreateMod {
         pipe_hooks::apply_writes(host, overworld, pipe_writes);
         spout_hooks::apply_writes(host, overworld, spout_writes);
         windmills::apply_writes(host, overworld, windmill_writes);
+        gearshifts::apply_writes(host, overworld, shift_writes);
+        glue::answer(host, overworld, glue_requests);
         fan_hooks::apply_writes(host, overworld, fan_writes);
         crusher::apply_writes(host, overworld, crusher_writes);
         basin_hooks::apply_writes(host, overworld, basin_writes);

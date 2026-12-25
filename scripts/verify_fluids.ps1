@@ -261,6 +261,8 @@ try {
     Stop-Game
     Start-Sleep -Seconds 1
     Remove-Item -Recurse -Force "$run\saves\$world" -ErrorAction SilentlyContinue
+    # Holds junctions to the shared game files, which must not be followed.
+    cmd /c rd /s /q "$run\.horizon-cache" 2>$null
     Remove-Item Env:HORIZON_HOME -ErrorAction SilentlyContinue
     Set-Location $repo
 }

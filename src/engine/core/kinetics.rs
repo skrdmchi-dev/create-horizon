@@ -99,9 +99,11 @@ pub enum Kind {
     SpeedController {
         target_rpm: f32,
     },
-    /// Sequenced Gearshift decouples when `modifier == 0.0` or scales/reverses by `modifier`.
+    /// Sequenced Gearshift decouples when `modifier == 0.0` or scales/reverses by `modifier` on the
+    /// side that isn't driven: 1 or -1 along its axis.
     SequencedGearshift {
         modifier: f32,
+        output: i32,
     },
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -146,7 +148,9 @@ impl Node {
                 delta[axis] as f32 * if axis == reference { 1.0 } else { -1.0 }
             }
             Kind::Gearshift { powered: true } if delta[axis] < 0 => -1.0,
-            Kind::SequencedGearshift { modifier } if modifier.abs() > 1e-4 && delta[axis] < 0 => {
+            Kind::SequencedGearshift { modifier, output }
+                if modifier.abs() > 1e-4 && delta[axis] == output =>
+            {
                 modifier
             }
             _ => 1.0,
@@ -154,7 +158,7 @@ impl Node {
     }
     fn half(self, delta: Pos) -> u8 {
         if matches!(self.kind, Kind::Clutch { powered: true })
-            || matches!(self.kind, Kind::SequencedGearshift { modifier } if modifier.abs() <= 1e-4)
+            || matches!(self.kind, Kind::SequencedGearshift { modifier, .. } if modifier.abs() <= 1e-4)
         {
             u8::from(delta[self.axis.index()] < 0)
         } else {

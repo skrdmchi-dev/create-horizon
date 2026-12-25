@@ -472,6 +472,7 @@ TUNNEL_MODES = [
 ARM_MODES = ("round_robin", "forced_round_robin", "prefer_first")
 # `WindmillBearingBlockEntity.RotationDirection`: the icon's column and row.
 ROTATION_MODES = {"clockwise": (3, 1), "counter_clockwise": (4, 5)}
+MOVEMENT_MODES = {"rotate_place": (6, 1), "rotate_place_returned": (7, 1), "rotate_never_place": (8, 1)}
 
 
 def write_mode_icon(write, icons, folder, name, column, row):
@@ -542,6 +543,21 @@ def import_windmill(source: str, create_assets: str) -> int:
         icons = decode_png(f.read())
     for name, (column, row) in ROTATION_MODES.items():
         write_mode_icon(write, icons, "rotation_mode", name, column, row)
+    for name, (column, row) in MOVEMENT_MODES.items():
+        write_mode_icon(write, icons, "movement_mode", name, column, row)
+    # One block face of the box shown around glued blocks.
+    glue = os.path.join(source, "src", "main", "resources", "assets", "create", "textures", "special", "glue.png")
+    with open(glue, "rb") as f:
+        write("textures/block/super_glue_face.png", f.read())
+    texture = "create:block/super_glue_face"
+    write("models/block/super_glue_face.json", {
+        "ambientocclusion": False,
+        "textures": {"glue": texture, "particle": texture},
+        "elements": [{
+            "from": [0, 16, 0], "to": [16, 16, 16], "shade": False,
+            "faces": {"up": {"uv": [0, 0, 16, 16], "texture": "#glue"}},
+        }],
+    })
     # The light of the pulse blocks, which no block state uses.
     indicator = "models/block/diodes/indicator.json"
     with open(os.path.join(source, "src", "main", "resources", "assets", "create", *indicator.split("/")), "rb") as f:
@@ -748,6 +764,8 @@ def import_jei_pages(repo_root, source=None):
     for name, target in (
         ("gui/jei/widgets.png", "gui/sprites/gui/jei_widgets.png"),
         ("gui/icons.png", "gui/sprites/gui/icons.png"),
+        ("gui/sequencer.png", "gui/sprites/gui/sequencer.png"),
+        ("gui/widgets.png", "gui/sprites/gui/widgets.png"),
         ("fluid/potion_still.png", "fluid/potion_still.png"),
         ("fluid/potion_still.png.mcmeta", "fluid/potion_still.png.mcmeta"),
     ):

@@ -65,7 +65,10 @@ pub struct CreateModels {
     /// In `SelectionMode::ALL` order.
     pub arm_modes: [Option<ModelRef>; 3],
     rotation_modes: [Option<ModelRef>; 2],
+    movement_modes: [Option<ModelRef>; 3],
     wooden_top: Option<ModelRef>,
+    bearing_top: Option<ModelRef>,
+    glue_face: Option<ModelRef>,
     /// The frame and the white sail, for the next one to place.
     sails: [Option<ModelRef>; 2],
     diode_indicator: Option<ModelRef>,
@@ -152,12 +155,17 @@ const ARM_PARTS: [&str; 8] = [
     "create:block/mechanical_arm/upper_claw_grip",
     "create:block/mechanical_arm/lower_claw_grip",
 ];
-const WINDMILL_MODELS: [&str; 5] = [
+const WINDMILL_MODELS: [&str; 10] = [
     "create:block/rotation_mode/clockwise",
     "create:block/rotation_mode/counter_clockwise",
     "create:block/bearing/top_wooden",
     "create:block/sail_frame",
     "create:block/white_sail",
+    "create:block/movement_mode/rotate_place",
+    "create:block/movement_mode/rotate_place_returned",
+    "create:block/movement_mode/rotate_never_place",
+    "create:block/bearing/top",
+    "create:block/super_glue_face",
 ];
 const DIODE_INDICATOR: &str = "create:block/diodes/indicator";
 const ARM_MODES: [&str; 3] = [
@@ -422,6 +430,9 @@ impl CreateModels {
         self.arm_modes = ARM_MODES.map(get);
         self.rotation_modes = [get(WINDMILL_MODELS[0]), get(WINDMILL_MODELS[1])];
         self.wooden_top = get(WINDMILL_MODELS[2]);
+        self.movement_modes = [get(WINDMILL_MODELS[5]), get(WINDMILL_MODELS[6]), get(WINDMILL_MODELS[7])];
+        self.bearing_top = get(WINDMILL_MODELS[8]);
+        self.glue_face = get(WINDMILL_MODELS[9]);
         self.diode_indicator = get(DIODE_INDICATOR);
         self.sails = [get(WINDMILL_MODELS[3]), get(WINDMILL_MODELS[4])];
         self.crafter_lid = get("create:block/mechanical_crafter/lid");
@@ -777,7 +788,7 @@ pub fn draw_kinetics(
                     fl,
                 ));
             }
-            "create:gearbox" | "create:clutch" | "create:gearshift" => {
+            "create:gearbox" | "create:clutch" | "create:gearshift" | "create:sequenced_gearshift" => {
                 for d in Dir::ALL {
                     if !eng_node.shaft_port(d.vector()) {
                         continue;
@@ -930,7 +941,7 @@ pub fn draw_kinetics(
                     fl_front,
                 ));
             }
-            crate::windmills::ID => {
+            crate::windmills::ID | crate::windmills::MECHANICAL => {
                 let back = rec.facing.opposite();
                 half_shafts.push(make_instance(
                     pos,
@@ -2421,7 +2432,7 @@ pub fn packed_light(host: &dyn ClientHost, level: Option<LevelRef>, pos: [i32; 3
     16 * u32::from(light.sky) | 16 * u32::from(light.block) << 8
 }
 
-/// `BearingRenderer`'s wooden top, the direction slot, and where a sail in hand would go. The
+/// `BearingRenderer`'s top, the direction slot, and where a sail in hand would go. The
 /// turning blocks are drawn by the bearing's block entity.
 pub fn draw_windmills(
     host: &dyn ClientHost,
@@ -2433,7 +2444,7 @@ pub fn draw_windmills(
     draw: &mut dyn WorldDrawContext,
 ) {
     let level = host.client_session().client_level();
-    let mut tops = Vec::new();
+    let mut tops = [Vec::new(), Vec::new()];
     for (&pos, bearing) in &storage.windmills {
         let away: f64 = (0..3).map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).sum();
         if away > 256.0 * 256.0 {
@@ -2452,9 +2463,10 @@ pub fn draw_windmills(
             _ => -90.0,
         };
         pose = pose.rotate(Axis::X, tilt).translate([-0.5; 3]);
-        tops.push(make_instance(pos, pose.transform(), light));
+        tops[usize::from(bearing.mech.is_some())].push(make_instance(pos, pose.transform(), light));
     }
-    submit_parts(draw, models.wooden_top, &tops);
+    submit_parts(draw, models.wooden_top, &tops[0]);
+    submit_parts(draw, models.bearing_top, &tops[1]);
 
     if host.current_screen().is_some() || host.is_key_down("key.keyboard.left.shift") {
         return;
@@ -2465,7 +2477,12 @@ pub fn draw_windmills(
         let slot = slot_pose(slot);
         let icon = slot.translate([-0.25, -0.25, -5.0 / 64.0]).scale(0.5);
         let icon = make_instance(pos, icon.transform(), LightCoords::FULL_BRIGHT);
-        submit_parts(draw, models.rotation_modes[bearing.direction as usize], &[icon]);
+        let setting = bearing.setting() as usize;
+        let model = match bearing.mech {
+            Some(_) => models.movement_modes[setting],
+            None => models.rotation_modes[setting],
+        };
+        submit_parts(draw, model, &[icon]);
         let mut quads = Vec::new();
         push_slot_corners(&mut quads, pos, slot.translate([0.0, 0.0, -0.01]), true);
         let _ = draw.quads(&quads);
@@ -2492,7 +2509,73 @@ pub fn draw_windmills(
 
 /// `AABBOutline` with lines a sixteenth of a block wide.
 fn push_outline(quads: &mut Vec<WorldQuad>, low: [f64; 3], high: [f64; 3], color: u32) {
-    let half = 1.0 / 32.0;
+    push_box_lines(quads, low, high, 1.0 / 16.0, color);
+}
+
+/// `SuperGlueSelectionHandler`'s outlines while glue is in the main hand.
+pub fn draw_glue(
+    host: &dyn ClientHost,
+    models: &CreateModels,
+    storage: &MachineStorage,
+    glue: &crate::glue::Handler,
+    draw: &mut dyn WorldDrawContext,
+) {
+    use crate::glue::{HIGHLIGHT, PASSIVE};
+    if !glue.holding {
+        return;
+    }
+    let opaque = |color: u32| 0xFF00_0000 | color;
+    let bounds = |v: &crate::engine::contraption::glue::Volume| {
+        let [low, high] = v.corners();
+        (low.map(f64::from), high.map(|c| f64::from(c) + 1.0))
+    };
+    let mut quads = Vec::new();
+    let mut faces: Vec<([i32; 3], Dir, u32)> = Vec::new();
+    let mut boxes = Vec::new();
+    for volume in glue.nearby(host, &storage.glue) {
+        let chosen = glue.selected.is_some_and(|(v, _)| v == *volume);
+        boxes.push((*volume, if chosen { HIGHLIGHT } else { PASSIVE }, chosen));
+    }
+    boxes.extend(glue.shown.map(|(volume, color)| (volume, color, true)));
+    for (volume, color, chosen) in boxes {
+        let (low, high) = bounds(&volume);
+        push_box_lines(&mut quads, low, high, if chosen { 1.0 / 16.0 } else { 1.0 / 64.0 }, opaque(color));
+        if chosen {
+            faces.extend(crate::glue::box_faces(volume).map(|(pos, side)| (pos, side, color)));
+        }
+    }
+    if let Some((cluster, color, done)) = glue.shown_cluster() {
+        let width = if done { 1.0 / 24.0 } else { 1.0 / 64.0 };
+        for (low, high) in crate::glue::cluster_edges(cluster) {
+            push_line(&mut quads, low.map(f64::from), high.map(f64::from), width, opaque(color));
+        }
+        if done {
+            faces.extend(crate::glue::cluster_faces(cluster).map(|(pos, side)| (pos, side, color)));
+        }
+    }
+    let tiles: Vec<ModelInstance> = faces
+        .into_iter()
+        .map(|(pos, side, color)| {
+            // Just outside of the blocks' own faces.
+            let out = side.vector().map(|v| v as f32 / 128.0);
+            let transform = affine_centered(orient_y(side), out);
+            make_instance(pos, transform, LightCoords::FULL_BRIGHT).with_color(opaque(color))
+        })
+        .collect();
+    submit_parts(draw, models.glue_face, &tiles);
+    if !quads.is_empty() {
+        let _ = draw.quads(&quads);
+    }
+}
+
+fn push_line(quads: &mut Vec<WorldQuad>, low: [f64; 3], high: [f64; 3], width: f64, color: u32) {
+    let centre = std::array::from_fn(|i| (low[i] + high[i]) / 2.0);
+    let size = std::array::from_fn(|i| (high[i] - low[i] + width) / 2.0);
+    push_mini_box(quads, centre, size, color);
+}
+
+fn push_box_lines(quads: &mut Vec<WorldQuad>, low: [f64; 3], high: [f64; 3], width: f64, color: u32) {
+    let half = width / 2.0;
     for along in 0..3 {
         for corner in 0..4 {
             let (u, v) = ((along + 1) % 3, (along + 2) % 3);

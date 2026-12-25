@@ -184,3 +184,15 @@ fn a_saw_goes_on_where_it_stopped() {
     assert_eq!(read.input.map(|h| (h.item_id, h.count)), Some(("minecraft:gravel".into(), 7)));
     assert_eq!(read.cycle, crusher.cycle);
 }
+
+#[test]
+fn a_sequenced_gearshift_goes_on_where_it_was() {
+    let mut s = Sequencer::default();
+    s.instructions.insert(1, Instruction::new(Kind::Delay, Modifier::BackFast, 40));
+    s.redstone(true, false, -32.0, -32.0);
+    s.detached = false;
+    s.tick(-32.0, true);
+    s.seen = (-32.0, 0.0);
+    assert_eq!(read_sequencer(&write_sequencer(&s)), s);
+    assert_eq!(read_sequencer(&write_sequencer(&Sequencer::default())), Sequencer::default());
+}

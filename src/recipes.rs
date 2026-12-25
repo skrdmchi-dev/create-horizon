@@ -205,6 +205,9 @@ pub struct MachineStorage {
     pub arms: HashMap<BlockKey3, crate::arm_hooks::Arm>,
     pub vaults: crate::vault_hooks::Vaults,
     pub windmills: crate::windmills::Windmills,
+    pub sequencers: HashMap<BlockKey3, crate::sequenced_gearshift::Sequencer>,
+    /// Boxes of Super Glue, `SuperGlueEntity` in Create.
+    pub glue: Vec<crate::engine::contraption::glue::Volume>,
     /// The controllers between Crushing Wheels.
     pub crushers: HashMap<BlockKey3, crate::crusher::Crusher>,
 }

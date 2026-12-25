@@ -50,6 +50,9 @@ impl Setting {
         if board == Board::Windmill {
             return ["Clockwise", "Counter-Clockwise"][self.value.clamp(0, 1) as usize].to_owned();
         }
+        if board == Board::Bearing {
+            return crate::windmills::MODES[self.value.clamp(0, 2) as usize].1.to_owned();
+        }
         if board == Board::Interval {
             // `BrassDiodeScrollValueBehaviour.formatSettings`
             let value = self.value.max(1);
@@ -85,6 +88,8 @@ pub enum Board {
     Arm,
     /// The same for a Windmill Bearing.
     Windmill,
+    /// The movement mode of a Mechanical Bearing.
+    Bearing,
     /// `BrassDiodeScrollValueBehaviour.createBoard`
     Interval,
 }
@@ -97,6 +102,7 @@ impl Board {
             Self::Filter { .. } => "Extracted Amount",
             Self::Tunnel | Self::Arm => "Distribution Method",
             Self::Windmill => "Rotation Direction",
+            Self::Bearing => "Movement Mode",
             Self::Interval => "Redstone Interval",
         }
     }
@@ -104,7 +110,7 @@ impl Board {
     fn rows(self) -> &'static [&'static str] {
         match self {
             Self::Filter { .. } => &["Up to", "Exactly"],
-            Self::Tunnel | Self::Arm | Self::Windmill => &["Select"],
+            Self::Tunnel | Self::Arm | Self::Windmill | Self::Bearing => &["Select"],
             Self::Interval => &["Ticks", "Seconds", "Minutes"],
             _ => &["↺", "↻"],
         }
@@ -112,7 +118,7 @@ impl Board {
 
     /// `ValueSettingsScreen.iconMode`
     fn icons(self) -> bool {
-        matches!(self, Self::Tunnel | Self::Arm | Self::Windmill)
+        matches!(self, Self::Tunnel | Self::Arm | Self::Windmill | Self::Bearing)
     }
 
     pub fn max(self) -> i32 {
@@ -121,6 +127,7 @@ impl Board {
             Self::Tunnel => Mode::ALL.len() as i32 - 1,
             Self::Arm => SelectionMode::ALL.len() as i32 - 1,
             Self::Windmill => 1,
+            Self::Bearing => 2,
             Self::Interval => 60,
             _ => 256,
         }
@@ -129,7 +136,7 @@ impl Board {
     pub fn milestone(self) -> i32 {
         match self {
             Self::Filter { .. } => 16,
-            Self::Tunnel | Self::Arm | Self::Windmill => 1,
+            Self::Tunnel | Self::Arm | Self::Windmill | Self::Bearing => 1,
             Self::Interval => 10,
             _ => 32,
         }
@@ -529,6 +536,9 @@ pub fn draw_screen(
         let icon = match board {
             Board::Windmill => {
                 format!("create:rotation_mode/{}", crate::windmills::DIRECTIONS[hovered.value.clamp(0, 1) as usize])
+            }
+            Board::Bearing => {
+                format!("create:movement_mode/{}", crate::windmills::MODES[hovered.value.clamp(0, 2) as usize].0)
             }
             Board::Arm => format!("create:arm_mode/{}", SelectionMode::from_index(hovered.value).icon()),
             _ => format!("create:tunnel_mode/{}", Mode::from_index(hovered.value).icon()),
