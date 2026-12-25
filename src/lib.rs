@@ -4,6 +4,8 @@ mod belt_hooks;
 mod belts;
 mod chute_hooks;
 mod chutes;
+mod deployer_hooks;
+mod deployer_recipes;
 mod depots;
 mod crusher;
 mod crushing_recipes;
@@ -40,7 +42,8 @@ use mod_api::{
     BlockChangedEvent, BlockMetadata, BlockPart, BlockState, BlockUpdateFlags, ChunkLoadEvent, ClientHost,
     ClientResourcesReloadedEvent, ClientSetupEvent, ClientTickPostEvent, CrosshairTarget,
     Direction, Flow, Hand, Hooks, Host, HostSide, Identifier, InteractionResult, ItemKey,
-    ItemStack, KeyMappingPreEvent, LevelDimension, LevelHost, LevelTickPostEvent, LevelTickPreEvent, LivingDropsEvent, LivingEquipmentChangeEvent,
+    ItemStack, KeyMappingPreEvent, LevelDimension, LevelHost, LevelTickPostEvent, LevelTickPreEvent, LivingEquipmentChangeEvent,
+    LivingDropsEvent, LivingExperienceDropEvent,
     LogicalSide,
     MouseButtonPreEvent, ParticleKey, ParticleOptions, PlacementSource, Registrar,
     RegistrationContext, RenderGuiPostEvent, RightClickBlockEvent, RightClickItemEvent,
@@ -119,6 +122,7 @@ struct CreateState {
     dropped_items: Vec<([i32; 3], HeldItem)>,
     /// Item particles of Mixers and Presses: the item, where, and how fast.
     basin_crumbs: Vec<(String, [f64; 3], [f64; 3])>,
+    dropped_deployer_items: Vec<([i32; 3], ItemStack)>,
     /// Filter slot changes made on the client, applied by the next server tick.
     pending_filters: Vec<([i32; 3], funnel_hooks::FilterChange)>,
     /// Items that just arrived in a chute, for a crumb on the client.
@@ -164,6 +168,7 @@ impl CreateState {
         self.dropped_stacks.clear();
         self.dropped_items.clear();
         self.basin_crumbs.clear();
+        self.dropped_deployer_items.clear();
         self.chute_crumbs.clear();
         self.pending_filters.clear();
         self.saves = persistence::Saves::default();
@@ -240,6 +245,20 @@ fn aimed_saw_slot(host: &dyn ClientHost) -> Option<[i32; 3]> {
     };
     let pos = [pos.x, pos.y, pos.z];
     let aimed = saw::hits_filter_slot(&host.block_state_string(state)?, pos, hit.point);
+    (aimed && !host.is_key_down("key.keyboard.left.shift")).then_some(pos)
+}
+
+/// The Deployer whose filter slot is under the crosshair.
+fn aimed_deployer_slot(host: &dyn ClientHost) -> Option<[i32; 3]> {
+    let CrosshairTarget::Block {
+        pos, hit, state, ..
+    } = host.crosshair_target()?
+    else {
+        return None;
+    };
+    let pos = [pos.x, pos.y, pos.z];
+    let state = host.block_state_string(state)?;
+    let aimed = deployer_hooks::hits_filter_slot(&state, pos, Dir::from_vector(hit.face)?, hit.point);
     (aimed && !host.is_key_down("key.keyboard.left.shift")).then_some(pos)
 }
 
@@ -782,7 +801,7 @@ impl BlockPart for CreatePlacementPart {
                     s = ns;
                 }
             }
-            "create:mechanical_saw" => {
+            "create:mechanical_saw" | "create:deployer" => {
                 // `DirectionalAxisKineticBlock` and `SawBlock.getStateForPlacement`.
                 let facing = if sneaking { look } else { look.opposite() };
                 let side = |a: Dir, b: Dir| ports[a as usize] || ports[b as usize];
@@ -805,7 +824,6 @@ impl BlockPart for CreatePlacementPart {
             }
             "create:water_wheel"
             | "create:mechanical_drill"
-            | "create:deployer"
             | "create:encased_fan" => {
                 let by_chute = (block == "create:encased_fan")
                     .then(|| chute_hooks::fan_facing(level, dest, face))
@@ -1057,8 +1075,9 @@ fn apply_block_change(
         }
         if id == "create:deployer" {
             st.storage.deployers.entry(pos).or_default();
-        } else {
-            st.storage.deployers.remove(&pos);
+        } else if let Some(mut deployer) = st.storage.deployers.remove(&pos) {
+            let held = deployer.take_all();
+            st.dropped_deployer_items.extend(held.into_iter().map(|s| (pos, s)));
         }
         if id == "create:basin" {
             st.known_basins.insert(pos);
@@ -1304,11 +1323,13 @@ impl Hooks for CreateMod {
         {
             let CreateState {
                 models,
+                item_names,
                 kinetics,
                 storage,
                 ..
             } = &mut *st;
             render::draw_saw_items(host, models, kinetics, storage, view, partial, event.draw);
+            render::draw_deployer_items(host, models, item_names, kinetics, storage, view, partial, event.draw);
         }
         {
             let CreateState {
@@ -1559,11 +1580,6 @@ impl Hooks for CreateMod {
                 }
             }
         }
-        Flow::Continue
-    }
-
-    fn living_drops(&self, _host: &mut dyn ServerHost, event: &mut LivingDropsEvent<'_>) -> Flow {
-        crusher::still_drops(event);
         Flow::Continue
     }
 
@@ -2124,6 +2140,14 @@ impl Hooks for CreateMod {
             }
         }
 
+        if let Some(pos) = aimed_deployer_slot(host) {
+            if let Ok(st) = state().lock() {
+                let set = st.storage.deployers.get(&pos).is_some_and(|d| d.filter.is_some());
+                let tip = if set { "Click with item to replace" } else { "Click with item to set" };
+                value_settings::draw_hover_tip(event.draw, &["Filter", tip]);
+            }
+        }
+
         // A Smart Chute's filter tips, or what goggles show of a chute.
         if chutes::ChuteState::from_state(&s).is_some() {
             let slot = !host.is_key_down("key.keyboard.left.shift")
@@ -2344,11 +2368,16 @@ impl Hooks for CreateMod {
                         }
                         "create:deployer" => {
                             let dep = st.storage.deployers.get(&bpos).cloned().unwrap_or_default();
+                            let held = dep.hand().map(|h| {
+                                let id = resolve_item_with_state(host, &mut st, h.item());
+                                (id.unwrap_or_default(), h.count())
+                            });
                             goggles_hud::draw_deployer_goggles_overlay(
                                 &mut st.goggles_hud,
                                 event.draw,
                                 goggles_key,
                                 &dep,
+                                held,
                                 &rec,
                                 wear,
                             );
@@ -2511,6 +2540,19 @@ impl Hooks for CreateMod {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
+                if deployer_hooks::classify(
+                    &state_str,
+                    event.click.pos,
+                    held_id.as_deref(),
+                    sneaking,
+                    click_face,
+                    click_point,
+                )
+                .is_some()
+                {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
                 if let Some(click) = chute_hooks::classify(
                     &state_str,
                     event.click.pos,
@@ -2584,15 +2626,6 @@ impl Hooks for CreateMod {
                         return Flow::Cancel;
                     }
                     _ => {}
-                }
-            }
-            if !sneaking && parsed.id == "create:deployer" {
-                if held_id.as_deref() == Some("create:wrench")
-                    || held_id.is_none()
-                    || !matches!(held_id.as_deref(), Some("create:deployer"))
-                {
-                    *event.cancellation_result = InteractionResult::Success;
-                    return Flow::Cancel;
                 }
             }
             if parsed.id == saw::ID && parsed.facing == Some("up") && held_id.is_none() {
@@ -2704,6 +2737,23 @@ impl Hooks for CreateMod {
                     st.pending_filters.push((pos, funnel_hooks::FilterChange::Item { player }));
                 }
                 *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if let Some(click) = deployer_hooks::classify(
+                &state_str,
+                pos,
+                held_id.as_deref(),
+                sneaking,
+                click_face,
+                click_point,
+            ) {
+                let player = event.click.player;
+                let used = deployer_hooks::click_server(server, level, pos, &state_str, player, click);
+                *event.cancellation_result = if used {
+                    InteractionResult::Success
+                } else {
+                    InteractionResult::Pass
+                };
                 return Flow::Cancel;
             }
             if let Some(click) = chute_hooks::classify(
@@ -2821,23 +2871,7 @@ impl Hooks for CreateMod {
             }
         }
 
-        // 1. Wrench: toggles Deployer Mode (Use <-> Attack, BUG-09!) or rotates any kinetic block
-        if held_id.as_deref() == Some("create:wrench") && block_id == "create:deployer" && !sneaking {
-            if let Ok(mut st) = state().lock() {
-                let dep = st.storage.deployers.entry(pos).or_default();
-                dep.attack_mode = !dep.attack_mode;
-            }
-            let _ = level.play_sound(
-                server,
-                "minecraft:block.lever.click",
-                [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5],
-                SoundSource::Blocks,
-                0.5,
-                1.2,
-            );
-            *event.cancellation_result = InteractionResult::Success;
-            return Flow::Cancel;
-        }
+        // 1. Wrench: rotates any kinetic block
         if held_id.as_deref() == Some("create:wrench") && is_kinetic_block(&block_id) {
             let new_str = if let Some(axis_val) = axis_owned.as_deref() {
                 let next_axis = axis_next(axis_from_str(axis_val)).name();
@@ -3015,42 +3049,6 @@ impl Hooks for CreateMod {
             use_depot(server, level, pos, event.click.player, held_id.is_none());
             *event.cancellation_result = InteractionResult::Success;
             return Flow::Cancel;
-        }
-
-        // 4b. Deployer: give or take held item (BUG-09!)
-        if block_id == "create:deployer" && !sneaking {
-            if let Ok(mut st) = state().lock() {
-                let dep = st.storage.deployers.entry(pos).or_default();
-                if let Some(item_id) = held_id.clone() {
-                    if !matches!(item_id.as_str(), "create:wrench" | "create:deployer") {
-                        let prev = dep.held_item.replace(HeldItem {
-                            item_id: item_id.clone(),
-                            count: 1,
-                        });
-                        dep.filter_item = Some(item_id.clone());
-                        drop(st);
-                        consume_held_in_survival(server, event.click.player, &item_id);
-                        if let Some(old) = prev {
-                            if let (Some(p), Some(stack)) =
-                                (player, make_stack(server, &old.item_id, old.count))
-                            {
-                                let _ = p.give_stack(server, stack);
-                            }
-                        }
-                        *event.cancellation_result = InteractionResult::Success;
-                        return Flow::Cancel;
-                    }
-                } else if let Some(old) = dep.held_item.take() {
-                    drop(st);
-                    if let (Some(p), Some(stack)) =
-                        (player, make_stack(server, &old.item_id, old.count))
-                    {
-                        let _ = p.give_stack(server, stack);
-                    }
-                    *event.cancellation_result = InteractionResult::Success;
-                    return Flow::Cancel;
-                }
-            }
         }
 
         // 4c. Item Drain (1,500mB, BUG-06!), Fluid Tank / Creative Fluid Tank (8,000mB, BUG-08!), Spout (1,000mB) bucket pouring
@@ -3304,14 +3302,20 @@ impl Hooks for CreateMod {
                 }
             }
 
-            if let Some(out_block) = recipes::item_application_result(&block_id, item_id) {
-                if let Some(new_state) = server.block_state_id(out_block) {
+            // `ManualApplicationRecipe.manualApplicationRecipesApplyInWorld`
+            if let Some(found) = deployer_hooks::manual_application(&block_id, item_id) {
+                if let Some(new_state) = server.block_state_id(found.2) {
+                    let at = pos.map(|v| f64::from(v) + 0.5);
+                    let sound = "minecraft:block.copper.break";
+                    level.play_sound(server, sound, at, SoundSource::Players, 1.0, 1.45);
+                    let _ = level.destroy_block(server, pos, false, None, false);
                     let _ = level.set_block(
                         server,
                         pos,
                         new_state,
                         BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
                     );
+                    consume_held_in_survival(server, event.click.player, item_id);
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
@@ -3383,6 +3387,27 @@ impl Hooks for CreateMod {
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
+        }
+        Flow::Continue
+    }
+
+    fn living_drops(&self, host: &mut dyn ServerHost, event: &mut LivingDropsEvent<'_>) -> Flow {
+        crusher::still_drops(event);
+        let drops: Vec<ItemStack> = event.drops.iter().map(|d| d.stack.clone()).collect();
+        let killer = u32::try_from(event.source.causing).ok();
+        if deployer_hooks::collect_drops(host, event.entity, killer, &drops) {
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    fn living_experience_drop(
+        &self,
+        _host: &mut dyn ServerHost,
+        event: &mut LivingExperienceDropEvent,
+    ) -> Flow {
+        if deployer_hooks::is_deployer(event.attacking_player) {
+            return Flow::Cancel;
         }
         Flow::Continue
     }
@@ -3468,6 +3493,7 @@ impl CreateMod {
         let mut tunnel_writes = tunnel_hooks::TunnelWrites::default();
         let mut chute_writes = chute_hooks::ChuteWrites::default();
         let mut saw_writes = saw::SawWrites::default();
+        let mut deployer_writes = deployer_hooks::DeployerWrites::default();
         let mut fan_writes = fan_hooks::FanWrites::default();
         let mut crusher_writes = crusher::CrusherWrites::default();
         let mut basin_writes = basin_hooks::BasinWrites::default();
@@ -3964,49 +3990,8 @@ impl CreateMod {
                 &mut saw_writes.shrinks,
             );
 
-            // 10. Deployers: Exact `WAITING (500) -> EXPANDING (1000) -> RETRACTING (1000)` animation (BUG-09!)
-            let active_deployers: Vec<([i32; 3], f32)> = st
-                .kinetics
-                .nodes
-                .iter()
-                .filter(|(_, n)| n.block_id == "create:deployer" && n.rpm.abs() > 0.1)
-                .map(|(&p, n)| (p, n.rpm.abs()))
-                .collect();
-            for dep in st.storage.deployers.values_mut() {
-                dep.prev_extension = dep.extension;
-            }
-            for (dpos, rpm) in active_deployers {
-                let step = ((rpm * 2.0) as i32).clamp(8, 512);
-                let dep = st.storage.deployers.entry(dpos).or_default();
-                dep.timer -= step;
-                if dep.timer <= 0 {
-                    match dep.phase {
-                        0 => {
-                            dep.phase = 1;
-                            dep.timer = 1000;
-                        }
-                        1 => {
-                            dep.phase = 2;
-                            dep.timer = 1000;
-                            sounds.push((
-                                "minecraft:block.piston.extend",
-                                [dpos[0] as f64 + 0.5, dpos[1] as f64 + 0.5, dpos[2] as f64 + 0.5],
-                                0.12,
-                                1.6,
-                            ));
-                        }
-                        _ => {
-                            dep.phase = 0;
-                            dep.timer = 500;
-                        }
-                    }
-                }
-                dep.extension = match dep.phase {
-                    1 => ((1000 - dep.timer).clamp(0, 1000) as f32 / 1000.0) * 0.85,
-                    2 => (dep.timer.clamp(0, 1000) as f32 / 1000.0) * 0.85,
-                    _ => 0.0,
-                };
-            }
+            // 10. Deployers.
+            deployer_hooks::tick(host, overworld, &mut st, &mut deployer_writes);
 
             // 11. Encased Fans.
             fan_hooks::tick(
@@ -4703,6 +4688,7 @@ impl CreateMod {
             saw::fell(host, overworld, saw_pos, cut, &broken);
         }
         saw::apply_writes(host, overworld, saw_writes);
+        deployer_hooks::apply_writes(host, overworld, deployer_writes);
         fan_hooks::apply_writes(host, overworld, fan_writes);
         crusher::apply_writes(host, overworld, crusher_writes);
         basin_hooks::apply_writes(host, overworld, basin_writes);

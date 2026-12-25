@@ -57,6 +57,8 @@ function Ctl {
 # A window Windows has suspended draws nothing and takes no clicks: nothing seen after that counts.
 function Shot($name) {
     $reply = Ctl screenshot (Join-Path $out "$name.png")
+    # The game draws nothing while other windows cover it.
+    for ($i = 0; $i -lt 20 -and $reply -match "no frame was drawn"; $i++) { Start-Sleep -Seconds 3; $reply = Ctl screenshot (Join-Path $out "$name.png") }
     if ($reply -match "no frame was drawn") { Note "FAIL window suspended at $name, run again"; throw "The game window was suspended" }
     Note "shot $name"
 }
@@ -69,7 +71,8 @@ function Stand($x, $y, $z) {
     if ($script:floor) { Ctl setblock $floor[0] $floor[1] $floor[2] minecraft:air | Out-Null }
     $script:floor = @([math]::Floor($x), ($y - 1), [math]::Floor($z))
     Ctl setblock $floor[0] $floor[1] $floor[2] minecraft:barrier | Out-Null
-    Ctl tp $x $y $z | Out-Null
+    # `Ctl tp` counts as walking there, and stops at the blocks in between.
+    Ctl command "tp @s $x $y $z" | Out-Null
     Start-Sleep -Milliseconds 300
 }
 function Clear-Deck {
@@ -92,11 +95,17 @@ function Wait-Chest($what, $x, $y, $z, $match, $seconds) {
     Note ("{0} {1}: {2}" -f $(if ($found -match $match) { "PASS" } else { "FAIL" }), $what, ($found -replace ",null", ""))
 }
 
+Add-Type -Namespace Win32 -Name Window -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int cx, int cy, uint flags);'
 function Start-Game {
     $reply = Ctl launch --game $game --world $world --seed 42 --wait --resources "$versions\$Version\.local\horizon-client\26.3"
     if ($LASTEXITCODE -ne 0) { Write-Host $reply; throw "The game did not launch, see $log" }
     $reply = Ctl wait-ready
     if ($LASTEXITCODE -ne 0) { Write-Host $reply; throw "The world did not load, see $log" }
+    # Games open on top of each other, and a covered one draws nothing and takes no clicks.
+    Get-CimInstance Win32_Process -Filter "Name='horizon-client.exe'" | Where-Object { $_.CommandLine -like "*$run*" } | ForEach-Object {
+        $window = (Get-Process -Id $_.ProcessId).MainWindowHandle
+        if ($window -ne 0) { [Win32.Window]::SetWindowPos($window, 0, 0, 0, 0, 0, 0x15) | Out-Null }
+    }
     Note ("in the world after {0:n0} s" -f ((Get-Date) - $started).TotalSeconds)
 }
 function Stop-Game { Ctl quit | Out-Null
@@ -203,6 +212,10 @@ try {
     Shot "06_mixing_later"
     Start-Sleep -Seconds 27
     Shot "07_mixed"
+    Stand 4.5 121 3.7
+    Ctl look-at 4.5 120.2 2.5 | Out-Null
+    Start-Sleep -Milliseconds 400
+    Shot "07_mixed_from_above"
     Empty 4 2
     Has "eight andesite alloys" create:andesite_alloy 8
     Has "all andesite used" minecraft:andesite 0
@@ -259,9 +272,9 @@ try {
     Item 12.5 121.2 2.5 minecraft:iron_ingot 18
     Stand 12.5 121 5.5
     Ctl look-at 12.5 121.2 2.5 | Out-Null
-    # 120 ticks down at one a tick.
-    Start-Sleep -Milliseconds 5700
-    foreach ($n in 1..4) { Shot "09_press_$n"; Start-Sleep -Milliseconds 150 }
+    # Down after about two seconds at 16 RPM.
+    Start-Sleep -Milliseconds 1200
+    foreach ($n in 10..23) { Shot "09_press_$n" }
     Start-Sleep -Seconds 24
     Empty 12 2
     Has "two iron blocks" minecraft:iron_block 2
@@ -286,15 +299,18 @@ try {
     Goggles
     Stand 18 122 6
     Ctl look-at 18 120.8 2.5 | Out-Null
-    Start-Sleep -Milliseconds 3300
-    foreach ($n in 1..6) { Shot "10_spout_$n"; Start-Sleep -Milliseconds 100 }
+    foreach ($n in 10..29) { Shot "10_spout_$n" }
     Start-Sleep -Seconds 12
     Stand 19.5 122 6
     Ctl look-at 19.5 120.8 2.5 | Out-Null
     Start-Sleep -Milliseconds 400
     Shot "11_spouts_done"
     Empty 17 2
-    Has "alloys on the Depot" create:andesite_alloy 3
+    # A Depot takes a stack only while it is empty: the others wait in the Basin.
+    Has "one alloy on the Depot" create:andesite_alloy 1
+    Start-Sleep -Seconds 2
+    Empty 17 2
+    Has "then the next" create:andesite_alloy 1
     Hold minecraft:bucket 1
     Stand 21.5 121 5
     Click 21 120 2 up

@@ -1,8 +1,10 @@
 use mod_api::{DrawContext, ItemKey};
 
+use crate::deployer_hooks::DeployerState;
+use crate::engine::deployer::Mode;
 use crate::engine::kinetics::Status;
 use crate::recipes::{
-    DeployerState, FluidContainerState, display_fluid_name,
+    FluidContainerState, display_fluid_name,
     display_item_name,
 };
 use crate::world_kinetics::KineticRecord;
@@ -292,47 +294,51 @@ pub fn draw_fluid_container_goggles_overlay(
     render_goggle_box(hud, draw, goggles_item, &lines);
 }
 
-/// Exact 1:1 Create `DeployerBlockEntity.addToGoggleTooltip`:
-/// - `Deployer Information:` (white)
-/// - ` Mode: Use` / ` Mode: Attack` (gray + aqua)
-/// - ` Holding: <item>` (if holding)
-/// - ` Kinetic Stress Impact: Xsu at current speed`
+/// `DeployerBlockEntity.addToGoggleTooltip`, and `addToTooltip`'s hint once it is full. `held` is
+/// the item in its hand.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_deployer_goggles_overlay(
     hud: &mut GogglesHudState,
     draw: &mut dyn DrawContext,
     goggles_item: Option<ItemKey>,
     dep: &DeployerState,
+    held: Option<(String, u32)>,
     rec: &KineticRecord,
     wearing_goggles: bool,
 ) {
-    if !wearing_goggles {
-        hud.hover_frames = 0;
-        return;
-    }
+    let line = |text: &str, colour| vec![(text.to_owned(), colour)];
+    let (white, gray) = (0xFFFF_FFFF, 0xFFAA_AAAA);
     let mut lines: Vec<Vec<(String, u32)>> = Vec::new();
-    lines.push(vec![("Deployer Information:".to_owned(), 0xFFFF_FFFF)]);
-    lines.push(vec![
-        (" Mode: ".to_owned(), 0xFFAA_AAAA),
-        (
-            if dep.attack_mode { "Attack" } else { "Use" }.to_owned(),
-            0xFF55_FFFF,
-        ),
-    ]);
-    if let Some(held) = &dep.held_item {
-        if held.count > 0 {
+    if wearing_goggles {
+        lines.push(line("Deployer Information", white));
+        let mode = match dep.machine.mode {
+            Mode::Use => " Mode: Use",
+            Mode::Punch => " Mode: Attack",
+        };
+        lines.push(line(mode, 0xFFFF_FF55));
+        if let Some((id, count)) = held {
+            lines.push(line(&format!(" Item: {} x{count}", display_item_name(&id)), 0xFF55_FF55));
+        }
+        if rec.rpm != 0.0 {
+            lines.push(line("", white));
+            lines.push(line(" Kinetic Stress Impact:", gray));
             lines.push(vec![
-                (" Holding: ".to_owned(), 0xFFAA_AAAA),
-                (display_item_name(&held.item_id), 0xFF55_FF55),
-                (format!(" x{}", held.count), 0xFFAA_AAAA),
+                (format!(" {}su", format_commas(4.0 * rec.rpm.abs())), 0xFF55_FFFF),
+                (" at current speed".to_owned(), 0xFF55_5555),
             ]);
         }
     }
-    let used_su = 4.0 * rec.rpm.abs();
-    lines.push(vec![(" Kinetic Stress Impact:".to_owned(), 0xFFAA_AAAA)]);
-    lines.push(vec![
-        (format!(" {}su", format_commas(used_su)), 0xFF55_FFFF),
-        (" at current speed".to_owned(), 0xFF55_5555),
-    ]);
+    if rec.rpm != 0.0 && !dep.overflow.is_empty() {
+        if !lines.is_empty() {
+            lines.push(line("", white));
+        }
+        lines.push(line("Deployer cannot activate", 0xFFFF_AA00));
+        lines.push(line(" It appears this Deployer contains", gray));
+        lines.push(line(" excess items that need to be", gray));
+        lines.push(line(" extracted. Use a hopper, funnel or", gray));
+        lines.push(line(" other means to free it from its", gray));
+        lines.push(line(" overflow.", gray));
+    }
     render_goggle_box(hud, draw, goggles_item, &lines);
 }
 

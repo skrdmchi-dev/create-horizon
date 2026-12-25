@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use crate::kinetics::Pos as BlockKey3;
 use crate::basin_hooks::BasinState;
 use crate::basin_recipes::PRESSING;
-use crate::recipes_data::ITEM_APPLICATION_RECIPES;
 
 #[derive(Clone, Debug)]
 pub struct HeldItem {
@@ -92,19 +91,6 @@ impl Default for SpoutState {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct DeployerState {
-    /// `false` = Mode: Use (pointing hand), `true` = Mode: Attack (punching fist)
-    pub attack_mode: bool,
-    pub filter_item: Option<String>,
-    pub held_item: Option<HeldItem>,
-    /// `0` = WAITING, `1` = EXPANDING, `2` = RETRACTING
-    pub phase: u8,
-    pub timer: i32,
-    pub extension: f32,
-    pub prev_extension: f32,
-}
-
 #[derive(Default)]
 pub struct MachineStorage {
     pub depots: HashMap<BlockKey3, HeldItem>,
@@ -120,7 +106,10 @@ pub struct MachineStorage {
     pub drains: HashMap<BlockKey3, FluidContainerState>,
     pub fluid_tanks: HashMap<BlockKey3, FluidContainerState>,
     pub spouts: HashMap<BlockKey3, SpoutState>,
-    pub deployers: HashMap<BlockKey3, DeployerState>,
+    pub deployers: HashMap<BlockKey3, crate::deployer_hooks::DeployerState>,
+    /// What Deployers just struck: the fake player's entity id and the Deployer.
+    pub struck: HashMap<u32, (u32, BlockKey3)>,
+    pub deployer_sounds: Vec<(&'static str, [f64; 3], f32, f32)>,
     pub chutes: crate::chutes::Chutes<mod_api::ItemStack>,
     pub saws: HashMap<BlockKey3, crate::saw::SawState>,
     /// The controllers between Crushing Wheels.
@@ -177,14 +166,4 @@ pub fn display_fluid_name(fluid_id: &str) -> &'static str {
 pub fn pressing_result(input: &str) -> Option<(&'static str, u32)> {
     let i = PRESSING.binary_search_by(|r| r.0.cmp(input)).ok()?;
     Some((PRESSING[i].1, PRESSING[i].2))
-}
-
-/// Manual Item Application lookup (e.g. Stripped Log + Andesite Alloy -> Andesite Casing).
-pub fn item_application_result(block_id: &str, held_item: &str) -> Option<&'static str> {
-    for &(blk, item, out_block) in ITEM_APPLICATION_RECIPES {
-        if blk == block_id && item == held_item {
-            return Some(out_block);
-        }
-    }
-    None
 }

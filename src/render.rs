@@ -10,6 +10,8 @@ use mod_api::{
     WorldDepth, WorldDrawContext, WorldQuad, WorldRenderView,
 };
 
+use crate::deployer_hooks::DeployerState;
+use crate::engine::deployer::{self, Mode};
 use crate::belts::{BeltWorld, visual_rotation, visual_scroll};
 use crate::engine::transport::{Part, Slope};
 use crate::recipes::MachineStorage;
@@ -56,8 +58,8 @@ pub struct CreateModels {
     pub drill_head: Option<ModelRef>,
     pub millstone_inner: Option<ModelRef>,
     pub deployer_pole: Option<ModelRef>,
-    pub deployer_hand: Option<ModelRef>,
-    pub deployer_hand_punching: Option<ModelRef>,
+    /// Pointing, holding and punching.
+    pub deployer_hands: [Option<ModelRef>; 3],
     pub speed_controller_bracket: Option<ModelRef>,
     pub fan_propeller: Option<ModelRef>,
     /// Horizontal, then vertical: turning forwards, backwards and standing still.
@@ -154,7 +156,6 @@ const PRELOADED_ITEM_MODELS: &[(&str, &str)] = &[
     ("minecraft:raw_copper", "create:block/item_3d/raw_copper"),
     ("minecraft:raw_iron", "create:block/item_3d/raw_iron"),
     ("minecraft:raw_gold", "create:block/item_3d/raw_gold"),
-    ("minecraft:andesite", "minecraft:block/andesite"),
     ("minecraft:wheat", "create:block/item_3d/wheat"),
     ("minecraft:sugar_cane", "create:block/item_3d/sugar_cane"),
     ("minecraft:paper", "create:block/item_3d/paper"),
@@ -173,6 +174,39 @@ const PRELOADED_ITEM_MODELS: &[(&str, &str)] = &[
     ("create:crushed_raw_zinc", "create:block/item_3d/crushed_raw_zinc"),
     ("create:crushed_raw_iron", "create:block/item_3d/crushed_raw_iron"),
     ("create:crushed_raw_gold", "create:block/item_3d/crushed_raw_gold"),
+    ("minecraft:honeycomb", "create:block/item_3d/honeycomb"),
+    ("minecraft:string", "create:block/item_3d/string"),
+    ("minecraft:stick", "create:block/item_3d/stick"),
+    ("minecraft:shears", "create:block/item_3d/shears"),
+    ("minecraft:flint_and_steel", "create:block/item_3d/flint_and_steel"),
+    ("minecraft:bone_meal", "create:block/item_3d/bone_meal"),
+    ("minecraft:bucket", "create:block/item_3d/bucket"),
+    ("minecraft:water_bucket", "create:block/item_3d/water_bucket"),
+    ("minecraft:lava_bucket", "create:block/item_3d/lava_bucket"),
+    ("minecraft:wheat_seeds", "create:block/item_3d/wheat_seeds"),
+    ("minecraft:apple", "create:block/item_3d/apple"),
+    ("minecraft:bread", "create:block/item_3d/bread"),
+    ("minecraft:cooked_beef", "create:block/item_3d/cooked_beef"),
+    ("minecraft:iron_sword", "create:block/item_3d/iron_sword"),
+    ("minecraft:iron_pickaxe", "create:block/item_3d/iron_pickaxe"),
+    ("minecraft:iron_axe", "create:block/item_3d/iron_axe"),
+    ("minecraft:iron_shovel", "create:block/item_3d/iron_shovel"),
+    ("minecraft:iron_hoe", "create:block/item_3d/iron_hoe"),
+    ("minecraft:diamond_sword", "create:block/item_3d/diamond_sword"),
+    ("minecraft:diamond_pickaxe", "create:block/item_3d/diamond_pickaxe"),
+    ("minecraft:diamond_axe", "create:block/item_3d/diamond_axe"),
+    ("minecraft:diamond_shovel", "create:block/item_3d/diamond_shovel"),
+    ("minecraft:netherite_pickaxe", "create:block/item_3d/netherite_pickaxe"),
+    ("minecraft:netherite_sword", "create:block/item_3d/netherite_sword"),
+    ("minecraft:stone_pickaxe", "create:block/item_3d/stone_pickaxe"),
+    ("minecraft:golden_pickaxe", "create:block/item_3d/golden_pickaxe"),
+    ("minecraft:wooden_pickaxe", "create:block/item_3d/wooden_pickaxe"),
+    ("minecraft:copper_pickaxe", "create:block/item_3d/copper_pickaxe"),
+    ("create:sand_paper", "create:block/item_3d/sand_paper"),
+    ("create:red_sand_paper", "create:block/item_3d/red_sand_paper"),
+    ("create:rose_quartz", "create:block/item_3d/rose_quartz"),
+    ("create:polished_rose_quartz", "create:block/item_3d/polished_rose_quartz"),
+    ("create:sturdy_sheet", "create:block/item_3d/sturdy_sheet"),
 ];
 
 pub const STANDALONE_MODEL_IDS: &[&str] = &[
@@ -212,6 +246,7 @@ pub const STANDALONE_MODEL_IDS: &[&str] = &[
     "create:block/millstone/inner",
     "create:block/deployer/pole",
     "create:block/deployer/hand_pointing",
+    "create:block/deployer/hand_holding",
     "create:block/deployer/hand_punching",
     "create:block/rotation_speed_controller/bracket",
     "create:block/encased_fan/propeller",
@@ -244,6 +279,8 @@ pub const STANDALONE_MODEL_IDS: &[&str] = &[
     "create:block/fluid_surface/lava",
     "create:block/fluid_surface/chocolate",
     "create:block/fluid_surface/honey",
+    "create:block/fluid_surface/tea",
+    "create:block/fluid_surface/milk",
     "create:block/item_3d/copper_ingot",
     "create:block/item_3d/iron_ingot",
     "create:block/item_3d/gold_ingot",
@@ -270,6 +307,39 @@ pub const STANDALONE_MODEL_IDS: &[&str] = &[
     "create:block/item_3d/crushed_raw_zinc",
     "create:block/item_3d/crushed_raw_iron",
     "create:block/item_3d/crushed_raw_gold",
+    "create:block/item_3d/honeycomb",
+    "create:block/item_3d/string",
+    "create:block/item_3d/stick",
+    "create:block/item_3d/shears",
+    "create:block/item_3d/flint_and_steel",
+    "create:block/item_3d/bone_meal",
+    "create:block/item_3d/bucket",
+    "create:block/item_3d/water_bucket",
+    "create:block/item_3d/lava_bucket",
+    "create:block/item_3d/wheat_seeds",
+    "create:block/item_3d/apple",
+    "create:block/item_3d/bread",
+    "create:block/item_3d/cooked_beef",
+    "create:block/item_3d/iron_sword",
+    "create:block/item_3d/iron_pickaxe",
+    "create:block/item_3d/iron_axe",
+    "create:block/item_3d/iron_shovel",
+    "create:block/item_3d/iron_hoe",
+    "create:block/item_3d/diamond_sword",
+    "create:block/item_3d/diamond_pickaxe",
+    "create:block/item_3d/diamond_axe",
+    "create:block/item_3d/diamond_shovel",
+    "create:block/item_3d/netherite_pickaxe",
+    "create:block/item_3d/netherite_sword",
+    "create:block/item_3d/stone_pickaxe",
+    "create:block/item_3d/golden_pickaxe",
+    "create:block/item_3d/wooden_pickaxe",
+    "create:block/item_3d/copper_pickaxe",
+    "create:block/item_3d/sand_paper",
+    "create:block/item_3d/red_sand_paper",
+    "create:block/item_3d/rose_quartz",
+    "create:block/item_3d/polished_rose_quartz",
+    "create:block/item_3d/sturdy_sheet",
     // Common vanilla & Create blocks preloaded for smooth sliding Mechanical Piston contraptions!
     "minecraft:block/gold_block",
     "minecraft:block/iron_block",
@@ -366,8 +436,8 @@ impl CreateModels {
         self.drill_head = get("create:block/mechanical_drill/head");
         self.millstone_inner = get("create:block/millstone/inner");
         self.deployer_pole = get("create:block/deployer/pole");
-        self.deployer_hand = get("create:block/deployer/hand_pointing");
-        self.deployer_hand_punching = get("create:block/deployer/hand_punching");
+        self.deployer_hands = ["pointing", "holding", "punching"]
+            .map(|pose| get(&format!("create:block/deployer/hand_{pose}")));
         self.speed_controller_bracket = get("create:block/rotation_speed_controller/bracket");
         self.fan_propeller = get("create:block/encased_fan/propeller");
         self.saw_blades = ["horizontal", "vertical"].map(|way| {
@@ -598,8 +668,7 @@ pub fn draw_kinetics(
     let mut drill_heads = Vec::new();
     let mut millstone_inners = Vec::new();
     let mut deployer_poles = Vec::new();
-    let mut deployer_hands_point = Vec::new();
-    let mut deployer_hands_punch = Vec::new();
+    let mut deployer_hands: [Vec<ModelInstance>; 3] = Default::default();
     let mut sc_brackets = Vec::new();
     let mut fan_propellers = Vec::new();
     let mut saw_blades: [[Vec<ModelInstance>; 3]; 2] = Default::default();
@@ -863,35 +932,31 @@ pub fn draw_kinetics(
                 ));
             }
             "create:deployer" => {
-                let fl = sample_face_light(host, client_level, pos, rec.facing.opposite());
-                half_shafts.push(make_instance(
+                shafts.push(make_instance(
                     pos,
-                    world_spin_z(rec.facing.opposite(), shaft_deg, [0.0; 3]),
-                    fl,
+                    world_spin_y(axis_dir, shaft_deg, [0.0; 3]),
+                    light,
                 ));
-                let dep = storage.deployers.get(&pos);
-                let ext = dep.map_or(0.0, |d| {
-                    d.prev_extension + (d.extension - d.prev_extension) * partial
-                });
-                let fv = rec.facing.vector();
-                let off = [
-                    fv[0] as f32 * ext,
-                    fv[1] as f32 * ext,
-                    fv[2] as f32 * ext,
-                ];
-                let fl_front = sample_face_light(host, client_level, pos, rec.facing);
-                // Exact 1:1 `DeployerRenderer.java`: pole & hand point along `rec.facing`!
-                deployer_poles.push(make_instance(
-                    pos,
-                    world_spin_z(rec.facing, 0.0, off),
-                    fl_front,
-                ));
-                let hand_inst = make_instance(pos, world_spin_z(rec.facing, 0.0, off), fl_front);
-                if dep.is_some_and(|d| d.attack_mode) {
-                    deployer_hands_punch.push(hand_inst);
-                } else {
-                    deployer_hands_point.push(hand_inst);
-                }
+                let Some(dep) = storage.deployers.get(&pos) else { continue };
+                let has_item = dep.hand().is_some();
+                // `DeployerRenderer.transform`: the pole follows the shaft, the hand doesn't.
+                let pose = deployer_hand(dep, rec.facing, rec.rpm, partial)
+                    .rotate(Axis::Y, crate::funnels::horizontal_angle(rec.facing))
+                    .rotate(Axis::X, match rec.facing {
+                        Dir::Up => 270.0,
+                        Dir::Down => 90.0,
+                        _ => 0.0,
+                    });
+                let along_first = match rec.facing.axis() {
+                    Axis::X => rec.axis == Axis::Y,
+                    _ => rec.axis == Axis::X,
+                };
+                let turn = if along_first ^ (rec.facing.axis() == Axis::Z) { 90.0 } else { 0.0 };
+                let pole = pose.rotate(Axis::Z, turn).translate([-0.5; 3]);
+                deployer_poles.push(make_instance(pos, pole.transform(), light));
+                let hand = pose.translate([-0.5; 3]);
+                deployer_hands[deployer::hand_pose(dep.machine.mode, has_item) as usize]
+                    .push(make_instance(pos, hand.transform(), light));
             }
             "create:rotation_speed_controller" => {
                 // Shaft along `rec.axis`
@@ -1020,8 +1085,9 @@ pub fn draw_kinetics(
     submit(draw, models.drill_head, &drill_heads);
     submit(draw, models.millstone_inner, &millstone_inners);
     submit(draw, models.deployer_pole, &deployer_poles);
-    submit(draw, models.deployer_hand, &deployer_hands_point);
-    submit(draw, models.deployer_hand_punching, &deployer_hands_punch);
+    for (model, hands) in models.deployer_hands.into_iter().zip(&deployer_hands) {
+        submit(draw, model, hands);
+    }
     submit(draw, models.speed_controller_bracket, &sc_brackets);
     submit(draw, models.fan_propeller, &fan_propellers);
     for (models, lists) in models.saw_blades.iter().zip(&saw_blades) {
@@ -1820,6 +1886,132 @@ pub fn draw_saw_items(
             && let Some(slot) = crate::saw::filter_slot(&state)
         {
             let filled = storage.saws.get(&pos).is_some_and(|s| s.filter.is_some());
+            push_slot_corners(&mut quads, pos, slot_pose(slot), filled);
+        }
+    }
+    if !quads.is_empty() {
+        let _ = draw.quads(&quads);
+    }
+}
+
+/// The middle of a Deployer, moved along with its hand.
+fn deployer_hand(dep: &DeployerState, facing: Dir, rpm: f32, partial: f32) -> Pose {
+    let out = dep.machine.hand_extension(rpm, partial, dep.hand().is_some());
+    Pose::IDENTITY.translate(facing.vector().map(|v| 0.5 + v as f32 * out))
+}
+
+/// Items whose model extends `item/handheld`, held like tools.
+fn handheld(id: &str) -> bool {
+    ["_sword", "_pickaxe", "_axe", "_shovel", "_hoe"].iter().any(|end| id.ends_with(end))
+        || matches!(id, "minecraft:stick" | "minecraft:bone" | "minecraft:blaze_rod" )
+}
+
+/// `DeployerRenderer.renderItem`, and `FilteringRenderer` for the filter slot.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_deployer_items(
+    host: &dyn ClientHost,
+    models: &mut CreateModels,
+    names: &HashMap<mod_api::ItemKey, String>,
+    world: &KineticWorld,
+    storage: &MachineStorage,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    let level = host.client_session().client_level();
+    let mut quads = Vec::new();
+    for (&pos, dep) in &storage.deployers {
+        let away: f64 =
+            (0..3).map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).sum();
+        let Some(rec) = world.nodes.get(&pos).filter(|_| away < 64.0 * 64.0) else { continue };
+        let light = sample_light(host, level, pos);
+        if let Some(id) = dep.hand().and_then(|h| names.get(&h.item())) {
+            let punching = dep.machine.mode == Mode::Punch;
+            let on_show = rec.facing == Dir::Up && rec.rpm == 0.0 && !punching;
+            let mut pose = deployer_hand(dep, rec.facing, rec.rpm, partial)
+                .rotate(Axis::Y, crate::funnels::horizontal_angle(rec.facing) + 180.0);
+            if !on_show {
+                pose = pose
+                    .rotate(Axis::X, match rec.facing {
+                        Dir::Up => 90.0,
+                        Dir::Down => 270.0,
+                        _ => 0.0,
+                    })
+                    .translate([0.0, 0.0, -11.0 / 16.0]);
+            }
+            let (flat, model) = models.item_model(host, id);
+            // `item_3d` models lie flat; this stands them up as the item's own model is.
+            let stand = |pose: Pose| if flat { pose.rotate(Axis::X, 90.0) } else { pose };
+            pose = if on_show {
+                let time = view.game_time as f32 + view.partial_tick;
+                let pose = pose.translate([0.0, if flat { 11.0 } else { 9.0 } / 16.0, 0.0]);
+                // `ItemDisplayContext.GROUND`
+                let pose = if flat {
+                    pose.rotate(Axis::Y, time).translate([0.0, 2.0 / 16.0, 0.0]).scale(0.5)
+                } else {
+                    pose.scale(1.25).rotate(Axis::Y, time).translate([0.0, 3.0 / 16.0, 0.0]).scale(0.25)
+                };
+                stand(pose)
+            } else if punching {
+                // `ItemDisplayContext.THIRD_PERSON_RIGHT_HAND`
+                let pose = pose.translate([0.0, 1.0 / 8.0, -1.0 / 16.0]).scale(0.75);
+                stand(if !flat {
+                    pose.translate([0.0, 2.5 / 16.0, 0.0])
+                        .rotate(Axis::X, 75.0)
+                        .rotate(Axis::Y, 45.0)
+                        .scale(0.375)
+                } else if handheld(id) {
+                    pose.translate([0.0, 4.0 / 16.0, 0.5 / 16.0])
+                        .rotate(Axis::Y, -90.0)
+                        .rotate(Axis::Z, 55.0)
+                        .scale(0.85)
+                } else {
+                    pose.translate([0.0, 3.0 / 16.0, 1.0 / 16.0]).scale(0.55)
+                })
+            } else if flat {
+                // `ItemDisplayContext.FIXED`
+                stand(pose.scale(0.5).rotate(Axis::Y, 180.0))
+            } else {
+                pose.scale(0.75 - 1.0 / 64.0).scale(0.5)
+            };
+            match model {
+                Some(model) => {
+                    let at = pose.translate([-0.5; 3]).transform();
+                    let _ = draw.draw_model_instances(model, &[make_instance(pos, at, light)]);
+                }
+                None => push_mini_box(
+                    &mut quads,
+                    std::array::from_fn(|i| f64::from(pos[i]) + f64::from(pose.t[i])),
+                    [0.12; 3],
+                    item_color(id),
+                ),
+            }
+        }
+        let filter = dep.filter.as_ref().and_then(|f| names.get(&f.item()));
+        let Some(id) = filter.filter(|_| away <= 100.0) else { continue };
+        let state = level.and_then(|l| crate::belt_hooks::block_string(host, l, pos));
+        let (flat, model) = models.item_model(host, id);
+        for side in Dir::ALL {
+            let slot = state.as_deref().and_then(|s| crate::deployer_hooks::filter_slot(s, side));
+            let Some(slot) = slot else { continue };
+            match model {
+                Some(model) => {
+                    let pose = filter_pose(slot_pose(slot), flat).transform();
+                    let _ = draw.draw_model_instances(model, &[make_instance(pos, pose, light)]);
+                }
+                None => push_filter_box(&mut quads, pos, slot_pose(slot), id),
+            }
+        }
+    }
+    if let Some(mod_api::CrosshairTarget::Block { pos, hit, state, .. }) = host.crosshair_target() {
+        let pos = [pos.x, pos.y, pos.z];
+        let state = host.block_state_string(state).unwrap_or_default();
+        if !host.is_key_down("key.keyboard.left.shift")
+            && let Some(side) = Dir::from_vector(hit.face)
+            && crate::deployer_hooks::hits_filter_slot(&state, pos, side, hit.point)
+            && let Some(slot) = crate::deployer_hooks::filter_slot(&state, side)
+        {
+            let filled = storage.deployers.get(&pos).is_some_and(|d| d.filter.is_some());
             push_slot_corners(&mut quads, pos, slot_pose(slot), filled);
         }
     }
