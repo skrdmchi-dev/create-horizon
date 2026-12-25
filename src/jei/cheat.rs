@@ -161,17 +161,6 @@ pub fn uuid_string(uuid: u128) -> String {
     format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 
-/// Server side: whether the player holds a stack on the cursor (run as the console, so the
-/// player's chat sees nothing).
-pub fn holding_check_command(uuid: u128) -> String {
-    format!("execute if items entity {} player.cursor *", uuid_string(uuid))
-}
-
-/// Server side: empty the player's cursor.
-pub fn delete_command(uuid: u128) -> String {
-    format!("item replace entity {} player.cursor with minecraft:air", uuid_string(uuid))
-}
-
 /// Commands for a server without this mod, sent from the client in this order: give only when
 /// the cursor is empty, then delete the cursor stack when there is one (so one click never
 /// does both). Both need the operator level the server checks.
@@ -180,13 +169,6 @@ pub fn fallback_commands(item: &str, count: u32) -> [String; 2] {
         format!("/execute unless items entity @s player.cursor * run give @s {item} {count}"),
         "/execute if items entity @s player.cursor * run item replace entity @s player.cursor with minecraft:air".to_string(),
     ]
-}
-
-/// 0.4.1: server side: put `item` x `count` on the player's cursor, only when it is empty
-/// (Horizon's SDK reads the carried stack but has no write, so the vanilla command does it).
-pub fn cursor_give_command(uuid: u128, item: &str, count: u32) -> String {
-    let u = uuid_string(uuid);
-    format!("execute unless items entity {u} player.cursor * run item replace entity {u} player.cursor with {item} {count}")
 }
 
 /// 0.4.1: `fallback_commands` for the cursor give mode on a server without this mod.
@@ -236,15 +218,10 @@ mod tests {
         let u = 0x0123_4567_89ab_cdef_0011_2233_4455_6677u128;
         assert_eq!(uuid_string(u), "01234567-89ab-cdef-0011-223344556677");
         assert_eq!(uuid_string(1), "00000000-0000-0000-0000-000000000001");
-        assert!(delete_command(1).ends_with("player.cursor with minecraft:air"));
         let [give, del] = fallback_commands("minecraft:stone", 64);
         assert_eq!(give, "/execute unless items entity @s player.cursor * run give @s minecraft:stone 64");
         assert!(del.starts_with("/execute if items entity @s player.cursor * run item replace"));
         assert_eq!(fallback_delete_command(), del);
-        assert_eq!(
-            cursor_give_command(1, "minecraft:stone", 64),
-            "execute unless items entity 00000000-0000-0000-0000-000000000001 player.cursor * run item replace entity 00000000-0000-0000-0000-000000000001 player.cursor with minecraft:stone 64"
-        );
         let [cg, cd] = fallback_cursor_commands("minecraft:stone", 1);
         assert_eq!(cg, "/execute unless items entity @s player.cursor * run item replace entity @s player.cursor with minecraft:stone 1");
         assert_eq!(cd, del);

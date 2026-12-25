@@ -341,6 +341,7 @@ struct State {
     sort_waiting: bool,
     /// The machines of Create's pages.
     models: models::Models,
+    creative_screen: bool,
 }
 
 /// 0.4.3: a lookup waiting for its (unfinished) recipe reading.
@@ -433,6 +434,7 @@ impl State {
             want_tabs: false,
             sort_waiting: false,
             models: models::Models::default(),
+            creative_screen: false,
         }
     }
 
@@ -693,7 +695,8 @@ impl State {
             _ => subject.uid(host),
         };
         // 0.4.1: JEI's give mode: onto the cursor (its default) or into the inventory.
-        let action = if config::give_to_cursor(host) { cheat::ACT_GIVE_CURSOR } else { cheat::ACT_GIVE };
+        // The creative screen's cursor is the client's own, which a server can't fill.
+        let action = if config::give_to_cursor(host) && !self.creative_screen { cheat::ACT_GIVE_CURSOR } else { cheat::ACT_GIVE };
         self.outbox.push(Out::Request(CheatRequest { action: VarInt(action), item, count: VarInt(count as i32), uses }));
     }
 
@@ -1480,6 +1483,7 @@ impl State {
         self.hits.clear();
         let gui = draw.size();
         let mouse = screen.mouse;
+        self.creative_screen = screen.id == "creative";
         if self.transfer_targets.is_none() {
             let mut registrations = transfer::Registrations::default();
             // There is no resource enumeration API; inspect the conventional file in each
@@ -3303,10 +3307,10 @@ fn serve_cheat(req: CheatRequest, cx: &mut dyn IPayloadContext) -> Result<(), St
         } else if req.action.0 == cheat::ACT_QUERY {
             Some(cheat::REPLY_ALLOWED)
         } else {
-            let uuid = player.uuid();
-            let holding = host.commands().run_command_with_output(&cheat::holding_check_command(uuid)).success;
-            if holding {
-                Some(if host.commands().run_command(&cheat::delete_command(uuid)) { cheat::REPLY_DELETED } else { cheat::REPLY_FAILED })
+            // This game's commands know no `player.cursor` slot: the open menu's own cursor.
+            let menu = player.container_menu(&*host);
+            if menu.and_then(|m| m.carried(&*host)).flatten().is_some_and(|s| s.count() > 0) {
+                Some(if menu.and_then(|m| m.discard_carried(host)) == Some(true) { cheat::REPLY_DELETED } else { cheat::REPLY_FAILED })
             } else if req.action.0 == cheat::ACT_GIVE || req.action.0 == cheat::ACT_GIVE_CURSOR {
                 let (id, comps) = subtypes::split_uid(&req.item);
                 let key = Identifier::parse(id).ok().and_then(|i| host.item_key(&i));
@@ -3317,12 +3321,12 @@ fn serve_cheat(req: CheatRequest, cx: &mut dyn IPayloadContext) -> Result<(), St
                         None => ItemStack::new(k, n),
                     }
                 });
-                // 0.4.1: the cursor give mode puts the stack on the (empty) cursor by command;
+                // 0.4.1: the cursor give mode puts the stack on the (empty) cursor;
                 // if that fails it goes to the inventory, as JEI does without a container.
                 let on_cursor = req.action.0 == cheat::ACT_GIVE_CURSOR
-                    && given.as_ref().is_some_and(|stack| {
-                        let line = cheat::cursor_give_command(uuid, &subtypes::give_argument(&req.item), stack.count());
-                        host.commands().run_command_with_output(&line).success
+                    && menu.zip(given.as_ref()).is_some_and(|(menu, stack)| {
+                        let (what, n) = (ItemResource::of(stack), stack.count());
+                        run_transaction(host, |host, tx| if menu.cursor().insert(host, tx, &what, n) == n { Ok(()) } else { Err(()) }).is_ok()
                     });
                 let ok = on_cursor || given.is_some_and(|stack| player.give_stack(host, stack).is_ok());
                 Some(if ok { cheat::REPLY_GIVEN } else { cheat::REPLY_FAILED })
