@@ -277,9 +277,9 @@ impl KineticRecord {
                 target_rpm: self.source_rpm,
             },
             "create:mechanical_saw" if self.facing.axis() == Axis::Y => Kind::VerticalSaw,
-            "create:mechanical_drill"
-            | "create:mechanical_saw"
-            | "create:deployer" => Kind::Consumer {
+            // The same shaft through the block and the same impact.
+            "create:deployer" => Kind::VerticalSaw,
+            "create:mechanical_drill" | "create:mechanical_saw" => Kind::Consumer {
                 facing: self.facing.opposite().vector(),
                 impact: 4.0,
             },
@@ -393,6 +393,7 @@ impl KineticWorld {
                 }
                 "create:mechanical_piston"
                 | "create:sticky_mechanical_piston"
+                | "create:deployer"
                 | "create:stressometer"
                 | "create:speedometer" => directional_axis(facing, along_first),
                 "create:mechanical_saw" if facing.axis() == Axis::Y => {

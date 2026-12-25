@@ -538,12 +538,81 @@ def write_air_spawn_values(create_assets: str) -> int:
     return 2
 
 
+def generate_item_models(create_assets):
+    """Zero-seam 3D extruded models for items on Basins and Depots and in Deployers."""
+    create_item_tex = os.path.join(create_assets, "textures", "item")
+    mc_item_dirs = find_vanilla_item_dirs()
+    out_items = os.path.join(create_assets, "models", "block", "item_3d")
+    os.makedirs(out_items, exist_ok=True)
+    items = [
+        ("copper_ingot", "minecraft:item/copper_ingot"),
+        ("iron_ingot", "minecraft:item/iron_ingot"),
+        ("gold_ingot", "minecraft:item/gold_ingot"),
+        ("iron_nugget", "minecraft:item/iron_nugget"),
+        ("raw_copper", "minecraft:item/raw_copper"),
+        ("raw_iron", "minecraft:item/raw_iron"),
+        ("raw_gold", "minecraft:item/raw_gold"),
+        ("wheat", "minecraft:item/wheat"),
+        ("sugar_cane", "minecraft:item/sugar_cane"),
+        ("paper", "minecraft:item/paper"),
+        ("zinc_ingot", "create:item/zinc_ingot"),
+        ("zinc_nugget", "create:item/zinc_nugget"),
+        ("raw_zinc", "create:item/raw_zinc"),
+        ("brass_ingot", "create:item/brass_ingot"),
+        ("iron_sheet", "create:item/iron_sheet"),
+        ("golden_sheet", "create:item/golden_sheet"),
+        ("copper_sheet", "create:item/copper_sheet"),
+        ("brass_sheet", "create:item/brass_sheet"),
+        ("andesite_alloy", "create:item/andesite_alloy"),
+        ("wheat_flour", "create:item/wheat_flour"),
+        ("dough", "create:item/dough"),
+        ("crushed_raw_copper", "create:item/crushed_raw_copper"),
+        ("crushed_raw_zinc", "create:item/crushed_raw_zinc"),
+        ("crushed_raw_iron", "create:item/crushed_raw_iron"),
+        ("crushed_raw_gold", "create:item/crushed_raw_gold"),
+    ]
+    # What a Deployer is likely to hold.
+    for name in (
+        "honeycomb", "string", "stick", "shears", "flint_and_steel",
+        "bone_meal", "bucket", "water_bucket", "lava_bucket", "wheat_seeds",
+        "apple", "bread", "cooked_beef", "iron_sword", "iron_pickaxe",
+        "iron_axe", "iron_shovel", "iron_hoe", "diamond_sword", "diamond_pickaxe",
+        "diamond_axe", "diamond_shovel", "netherite_pickaxe", "netherite_sword", "stone_pickaxe",
+        "golden_pickaxe", "wooden_pickaxe", "copper_pickaxe",
+    ):
+        items.append((name, f"minecraft:item/{name}"))
+    for name in ("sand_paper", "red_sand_paper", "rose_quartz", "polished_rose_quartz", "sturdy_sheet"):
+        items.append((name, f"create:item/{name}"))
+    for name, tex_id in items:
+        ns, path = tex_id.split(":")
+        fname = path.split("/")[-1] + ".png"
+        png = None
+        if ns == "create":
+            cand = os.path.join(create_item_tex, fname)
+            if os.path.isfile(cand):
+                png = cand
+        else:
+            for d in mc_item_dirs:
+                cand = os.path.join(d, fname)
+                if os.path.isfile(cand):
+                    png = cand
+                    break
+        model = build_extruded_item_model(tex_id, png)
+        with open(os.path.join(out_items, f"{name}.json"), "w", encoding="utf-8") as f:
+            json.dump(model, f, separators=(",", ":"))
+    return len(items)
+
+
 def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if "--belt-frames" in sys.argv[1:]:
         # Only needs an `assets/` folder that was already imported, not the JAR.
         n = generate_belt_frames(os.path.join(repo_root, "assets", "create"))
         print(f"Generated {n} belt scroll models in assets/create/models/block/belt_scroll/")
+        return
+    if "--items" in sys.argv[1:]:
+        n = generate_item_models(os.path.join(repo_root, "assets", "create"))
+        print(f"Generated {n} extruded item models")
         return
     if "--air" in sys.argv[1:]:
         n = write_air_spawn_values(os.path.join(repo_root, "assets", "create"))
@@ -712,56 +781,7 @@ def main():
         with open(os.path.join(fluid_dir, f"{fname}.json"), "w", encoding="utf-8") as f:
             json.dump(fmodel, f, separators=(",", ":"))
 
-    # Generate zero-seam 3D extruded Basin/Depot item & ore models
-    create_item_tex = os.path.join(create_assets, "textures", "item")
-    mc_item_dirs = find_vanilla_item_dirs()
-    out_items = os.path.join(create_assets, "models", "block", "item_3d")
-    os.makedirs(out_items, exist_ok=True)
-    items = [
-        ("copper_ingot", "minecraft:item/copper_ingot"),
-        ("iron_ingot", "minecraft:item/iron_ingot"),
-        ("gold_ingot", "minecraft:item/gold_ingot"),
-        ("iron_nugget", "minecraft:item/iron_nugget"),
-        ("raw_copper", "minecraft:item/raw_copper"),
-        ("raw_iron", "minecraft:item/raw_iron"),
-        ("raw_gold", "minecraft:item/raw_gold"),
-        ("wheat", "minecraft:item/wheat"),
-        ("sugar_cane", "minecraft:item/sugar_cane"),
-        ("paper", "minecraft:item/paper"),
-        ("zinc_ingot", "create:item/zinc_ingot"),
-        ("zinc_nugget", "create:item/zinc_nugget"),
-        ("raw_zinc", "create:item/raw_zinc"),
-        ("brass_ingot", "create:item/brass_ingot"),
-        ("iron_sheet", "create:item/iron_sheet"),
-        ("golden_sheet", "create:item/golden_sheet"),
-        ("copper_sheet", "create:item/copper_sheet"),
-        ("brass_sheet", "create:item/brass_sheet"),
-        ("andesite_alloy", "create:item/andesite_alloy"),
-        ("wheat_flour", "create:item/wheat_flour"),
-        ("dough", "create:item/dough"),
-        ("crushed_raw_copper", "create:item/crushed_raw_copper"),
-        ("crushed_raw_zinc", "create:item/crushed_raw_zinc"),
-        ("crushed_raw_iron", "create:item/crushed_raw_iron"),
-        ("crushed_raw_gold", "create:item/crushed_raw_gold"),
-    ]
-    for name, tex_id in items:
-        ns, path = tex_id.split(":")
-        fname = path.split("/")[-1] + ".png"
-        png = None
-        if ns == "create":
-            cand = os.path.join(create_item_tex, fname)
-            if os.path.isfile(cand):
-                png = cand
-        else:
-            for d in mc_item_dirs:
-                cand = os.path.join(d, fname)
-                if os.path.isfile(cand):
-                    png = cand
-                    break
-        model = build_extruded_item_model(tex_id, png)
-        with open(os.path.join(out_items, f"{name}.json"), "w", encoding="utf-8") as f:
-            json.dump(model, f, separators=(",", ":"))
-    print(f"  Generated {len(items)} 3D extruded item/ore models + 4 fluid surface models")
+    print(f"  Generated {generate_item_models(create_assets)} 3D extruded item/ore models + 4 fluid surface models")
     print(f"  Generated {generate_belt_frames(create_assets)} belt scroll models")
     print(f"  Wrote {import_tunnels(jar_path, create_assets)} tunnel and belt casing files")
     print("Done! You can now build with `horizon-launcher native-build . ...`")

@@ -16,7 +16,9 @@ use crate::engine::fan::{Processing, ProcessingType};
 use crate::engine::placement::Direction as Dir;
 use crate::engine::pressing::PressMode;
 use crate::engine::transport::{Inventory, Stack, Transported};
-use crate::recipes::{BasinState, DeployerState, FluidContainerState, HeldItem, MillstoneState};
+use crate::deployer_hooks::DeployerState;
+use crate::engine::deployer::{Mode, Phase, Stationary};
+use crate::recipes::{BasinState, FluidContainerState, HeldItem, MillstoneState};
 use crate::render::MovingPiston;
 use crate::chutes::Chute;
 use crate::engine::saw_processing::CuttingCycle;
@@ -365,32 +367,42 @@ fn read_millstone(c: &Compound) -> MillstoneState {
 }
 
 /// `DeployerBlockEntity.write`.
-fn write_deployer(deployer: &DeployerState) -> Compound {
+fn write_deployer<T: Items<ItemStack>>(items: &T, deployer: &DeployerState) -> Compound {
     let mut c = Compound::new();
-    put_text(&mut c, "Mode", if deployer.attack_mode { "PUNCH" } else { "USE" });
-    put_int(&mut c, "State", i32::from(deployer.phase));
-    put_int(&mut c, "Timer", deployer.timer);
-    put_float(&mut c, "Extension", deployer.extension);
-    if let Some(held) = &deployer.held_item {
-        put(&mut c, "HeldItem", Tag::Compound(write_held(held)));
+    let machine = &deployer.machine;
+    put_text(&mut c, "Mode", machine.mode.saved_name());
+    put_text(&mut c, "State", machine.phase.saved_name());
+    put_int(&mut c, "Timer", machine.timer);
+    put_float(&mut c, "Reach", machine.reach);
+    put_bool(&mut c, "Fistbump", machine.fist_bump);
+    if let Some(held) = deployer.hand().and_then(|s| items.write(s)) {
+        put(&mut c, "HeldItem", Tag::Compound(held));
     }
-    if let Some(filter) = &deployer.filter_item {
-        put_text(&mut c, "Filter", filter);
+    put(&mut c, "Inventory", list(deployer.inventory().filter_map(|s| items.write(s))));
+    put(&mut c, "Overflow", list(deployer.overflow.iter().filter_map(|s| items.write(s))));
+    if let Some(filter) = deployer.filter.as_ref().and_then(|s| items.write(s)) {
+        put(&mut c, "Filter", Tag::Compound(filter));
     }
     c
 }
 
-fn read_deployer(c: &Compound) -> DeployerState {
-    let extension = float(c, "Extension").unwrap_or(0.0);
-    DeployerState {
-        attack_mode: text(c, "Mode").as_deref() == Some("PUNCH"),
-        filter_item: text(c, "Filter"),
-        held_item: child(c, "HeldItem").and_then(read_held),
-        phase: int(c, "State").and_then(|v| u8::try_from(v).ok()).filter(|v| *v <= 2).unwrap_or(0),
+fn read_deployer<T: Items<ItemStack>>(items: &T, c: &Compound) -> DeployerState {
+    let mut deployer = DeployerState::default();
+    // Saves from before the Deployer worked have a number for `State`.
+    deployer.machine = Stationary {
+        mode: Mode::from_saved(&text(c, "Mode").unwrap_or_default()),
+        phase: Phase::from_saved(&text(c, "State").unwrap_or_default()),
         timer: int(c, "Timer").unwrap_or(0),
-        extension,
-        prev_extension: extension,
+        reach: float(c, "Reach").unwrap_or(0.0),
+        fist_bump: flag(c, "Fistbump"),
+    };
+    deployer.set_hand(child(c, "HeldItem").and_then(|s| items.read(s)));
+    for stack in children(c, "Inventory").filter_map(|s| items.read(s)) {
+        deployer.keep(stack);
     }
+    deployer.overflow = children(c, "Overflow").filter_map(|s| items.read(s)).collect();
+    deployer.filter = child(c, "Filter").and_then(|s| items.read(s));
+    deployer
 }
 
 /// `BlazeBurnerBlockEntity.write`.
@@ -660,7 +672,7 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
     }
     for (&pos, deployer) in &storage.deployers {
         blocks.insert(pos);
-        add(pos, "Deployer", write_deployer(deployer));
+        add(pos, "Deployer", write_deployer(&host, deployer));
     }
 
     for (pos, funnel) in st.funnels.iter() {
@@ -822,7 +834,8 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
         }
         "create:deployer" => {
             if let Some(d) = child(c, "Deployer") {
-                st.storage.deployers.insert(pos, read_deployer(d));
+                let deployer = read_deployer(&host, d);
+                st.storage.deployers.insert(pos, deployer);
             }
         }
         _ => {}

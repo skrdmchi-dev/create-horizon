@@ -16,6 +16,7 @@ use crate::engine::transport::{
     self, Chain, DEFAULT_MAX_LENGTH, Part, ProcessingResult, ProcessingUpdate, Pulley, Space,
     Stack, Transported,
 };
+use crate::deployer_hooks;
 use crate::funnel_hooks::{self, Funnels};
 use crate::funnels::FunnelState;
 use crate::recipes::{self, HeldItem, MachineStorage};
@@ -377,6 +378,28 @@ impl ServerAccess<'_> {
         let id = self.names.get(&item.item())?;
         (make_stack(self.host, id, 1).as_ref() == Some(item)).then_some(id)
     }
+
+    /// The Deployer's answer, if the machine above the belt is one.
+    fn deploy(
+        &mut self,
+        pos: Pos,
+        item: &mut Transported<ItemStack>,
+        holding: bool,
+    ) -> Option<ProcessingUpdate<ItemStack>> {
+        let node = self.kinetics.nodes.get(&pos).filter(|n| n.block_id == deployer_hooks::ID)?;
+        let at = (pos, node.facing, node.rpm);
+        Some(deployer_hooks::on_belt(
+            self.host,
+            self.level,
+            self.names,
+            self.storage,
+            self.random,
+            self.particles,
+            at,
+            item,
+            holding,
+        ))
+    }
 }
 
 impl BeltAccess<ItemStack> for ServerAccess<'_> {
@@ -530,7 +553,7 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
         self.kinetics
             .nodes
             .get(&pos)
-            .is_some_and(|n| n.block_id == "create:mechanical_press")
+            .is_some_and(|n| matches!(n.block_id.as_str(), "create:mechanical_press" | deployer_hooks::ID))
     }
 
     fn processing_blocked(&self, pos: Pos) -> bool {
@@ -550,6 +573,9 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
         processor: Pos,
         item: &mut Transported<ItemStack>,
     ) -> ProcessingUpdate<ItemStack> {
+        if let Some(update) = self.deploy(processor, item, false) {
+            return update;
+        }
         let recipe = self
             .names
             .get(&item.stack.payload.item())
@@ -571,6 +597,9 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
         processor: Pos,
         item: &mut Transported<ItemStack>,
     ) -> ProcessingUpdate<ItemStack> {
+        if let Some(update) = self.deploy(processor, item, true) {
+            return update;
+        }
         let Some(press) = self.kinetics.nodes.get(&processor) else {
             return ProcessingResult::Pass.into();
         };

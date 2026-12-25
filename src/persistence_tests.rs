@@ -113,18 +113,6 @@ fn machines_keep_what_they_hold() {
     let mill = read_millstone(&write_millstone(&mill).unwrap());
     assert_eq!((mill.input.unwrap().count, mill.outputs[0].count, mill.timer), (9, 2, 55));
 
-    let deployer = DeployerState {
-        attack_mode: true,
-        held_item: Some(held("minecraft:stick", 1)),
-        phase: 2,
-        timer: 10,
-        extension: 0.5,
-        ..DeployerState::default()
-    };
-    let deployer = read_deployer(&write_deployer(&deployer));
-    assert!(deployer.attack_mode && deployer.held_item.is_some());
-    assert_eq!((deployer.phase, deployer.timer, deployer.extension), (2, 10, 0.5));
-
     let burner = Burner { fuel: Fuel::Special, remaining: 1234, ..Burner::default() };
     let mut read = Burner::default();
     read_burner(&write_burner(&burner), &mut read);

@@ -336,6 +336,7 @@ enum Place {
     Saw,
     Belt,
     Chute,
+    Deployer,
 }
 
 /// What a funnel hangs on, as `InvManipulationBehaviour` reaches it.
@@ -374,6 +375,7 @@ impl<'a> Target<'a> {
             "create:basin" => Place::Basin,
             "create:millstone" => Place::Millstone,
             "create:chute" | "create:smart_chute" => Place::Chute,
+            crate::deployer_hooks::ID => Place::Deployer,
             crate::saw::ID if state.contains("facing=up") && facing != Dir::Down => Place::Saw,
             "create:belt" => {
                 belts.as_ref()?;
@@ -461,6 +463,7 @@ impl Slots<ItemStack> for Target<'_> {
         match &self.place {
             Place::Container(items) => items.size(self.host),
             Place::Depot | Place::Belt | Place::Chute | Place::Saw => 1,
+            Place::Deployer => self.storage.deployers.get(&self.pos).map_or(0, |d| d.slots()),
             Place::Basin => self
                 .storage
                 .basins
@@ -484,6 +487,7 @@ impl Slots<ItemStack> for Target<'_> {
             }
             Place::Belt => self.belts.as_ref()?.stack_at(self.pos),
             Place::Chute => self.storage.chutes.get(self.pos)?.item.clone(),
+            Place::Deployer => to_stack(self.host, self.storage.deployers.get(&self.pos)?.slot(slot)?),
             _ => {
                 let held = self.held(slot).filter(|h| h.count > 0)?;
                 let count = held.count;
@@ -516,6 +520,11 @@ impl Slots<ItemStack> for Target<'_> {
                 .chutes
                 .get_mut(self.pos)
                 .map_or(0, |c| c.extract(amount, simulate)),
+            Place::Deployer => self
+                .storage
+                .deployers
+                .get_mut(&self.pos)
+                .map_or(0, |d| d.extract(slot, amount, simulate)),
             // `MillstoneInventoryHandler`: nothing comes out of the input.
             Place::Millstone if slot == 0 => 0,
             Place::Saw => 0,
@@ -564,6 +573,11 @@ impl Slots<ItemStack> for Target<'_> {
                 .chutes
                 .get_mut(self.pos)
                 .map_or(0, |c| c.insert(stack, simulate)),
+            Place::Deployer => self
+                .storage
+                .deployers
+                .get_mut(&self.pos)
+                .map_or(0, |d| d.insert(slot, stack, simulate)),
             Place::Depot => {
                 let free = self.held(0).is_none_or(|h| h.count == 0);
                 let Some(id) = self.plain_id(&stack.payload).filter(|_| free) else {
@@ -1341,6 +1355,11 @@ fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut Funne
                     if !filter.up_to && filter.item.is_some() {
                         filter.count = filter.count.min(filter.max);
                     }
+                    writes.filter_sounds.push(pos);
+                    continue;
+                }
+                if let Some(deployer) = st.storage.deployers.get_mut(&pos) {
+                    deployer.filter = held;
                     writes.filter_sounds.push(pos);
                     continue;
                 }
