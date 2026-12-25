@@ -47,6 +47,9 @@ Note "Using $name"
 $run = Join-Path $out "run"
 New-Item -ItemType Directory -Force $run | Out-Null
 Set-Location $run
+# Silent: the player may be watching or listening to something else.
+$options = if (Test-Path "$run\options.txt") { @(Get-Content "$run\options.txt" | Where-Object { $_ -notmatch "^soundCategory_master:" }) } else { @() }
+Set-Content "$run\options.txt" ($options + "soundCategory_master:0.0") -Encoding ascii
 $socket = Join-Path $run "ctl.sock"
 $started = Get-Date
 $env:HORIZON_HOME = $instance
