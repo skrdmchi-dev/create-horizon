@@ -372,13 +372,6 @@ struct ServerAccess<'a> {
 }
 
 impl ServerAccess<'_> {
-    /// The mod's machines store items by id, so a stack with extra data must stay on the belt
-    /// rather than lose it.
-    fn plain_id(&self, item: &ItemStack) -> Option<&String> {
-        let id = self.names.get(&item.item())?;
-        (make_stack(self.host, id, 1).as_ref() == Some(item)).then_some(id)
-    }
-
     /// The Deployer's answer, if the machine above the belt is one.
     fn deploy(
         &mut self,
@@ -480,16 +473,10 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
             }
             return left;
         }
-        let Some(id) = self.plain_id(&item.stack.payload).cloned() else {
-            return left;
-        };
         let Some(block) = block_string(self.host, self.level, pos) else {
             return left;
         };
-        let held = HeldItem {
-            item_id: id.clone(),
-            count: left.count,
-        };
+        let held = HeldItem::of(self.host, &item.stack.payload).with_count(left.count);
         match parse_state_str(&block).id {
             "create:depot" => {
                 if self.storage.depots.get(&pos).is_none_or(|h| h.count == 0) {
@@ -500,16 +487,16 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
                 }
             }
             "create:basin" => {
-                left.count = self.storage.basin(pos).insert(&id, left.count, left.maximum, simulate);
+                left.count = self.storage.basin(pos).insert(held.kind(), left.count, left.maximum, simulate);
             }
             crate::millstone::ID => {
                 let mill = self.storage.millstones.entry(pos).or_default();
-                left.count -= mill.insert(&id, left.count, left.maximum, simulate);
+                left.count -= mill.insert(&held, left.maximum, simulate);
             }
             crate::saw::ID if block.contains("facing=up") => {
                 if self.storage.saws.get(&pos).is_none_or(|s| s.is_empty()) {
                     if !simulate {
-                        self.storage.saws.entry(pos).or_default().insert(&id);
+                        self.storage.saws.entry(pos).or_default().insert(held);
                     }
                     left.count -= 1;
                 }
@@ -537,11 +524,8 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
         if !crate::crusher::faces(&block, movement) {
             return None;
         }
-        let Some(id) = self.plain_id(&stack.payload).cloned() else {
-            return Some(false);
-        };
         let crusher = self.storage.crushers.entry(pos).or_default();
-        Some(crusher.insert(HeldItem { item_id: id, count: stack.count }))
+        Some(crusher.insert(HeldItem::of(self.host, &stack.payload).with_count(stack.count)))
     }
 
     fn solid_side(&self, pos: Pos, side: Dir) -> bool {
@@ -720,7 +704,7 @@ pub(crate) fn insert_from_machine(
     side: Dir,
 ) -> u32 {
     crate::ensure_item_cache(host, st);
-    let Some(stack) = make_stack(host, &item.item_id, 1).and_then(|s| to_stack(host, &s)) else {
+    let Some(stack) = item.with_count(1).stack(host).and_then(|s| to_stack(host, &s)) else {
         return item.count;
     };
     let CreateState {

@@ -3,6 +3,19 @@ use crate::chutes::{ChuteState, Chutes};
 
 struct Names;
 
+/// For items without anything special.
+struct Plain;
+
+impl Items<ItemStack> for Plain {
+    fn write(&self, _: &ItemStack) -> Option<Compound> {
+        None
+    }
+
+    fn read(&self, _: &Compound) -> Option<ItemStack> {
+        None
+    }
+}
+
 impl Items<&'static str> for Names {
     fn write(&self, item: &&'static str) -> Option<Compound> {
         let mut c = Compound::new();
@@ -96,16 +109,16 @@ fn a_moving_piston_keeps_the_blocks_it_carries() {
 
 #[test]
 fn machines_keep_what_they_hold() {
-    let held = |id: &str, count| HeldItem { item_id: id.into(), count };
+    let held = |id: &str, count| HeldItem::new(id, count);
     let mut basin = BasinState::default();
-    assert!(write_basin(&basin).is_none());
+    assert!(write_basin(&Plain, &basin).is_none());
     basin.insert("minecraft:sand", 3, 64, false);
     basin.fill("minecraft:water", 250);
     basin.fill("minecraft:lava", 100);
     basin.filter = Some("minecraft:andesite".into());
     basin.preferred = Some(Dir::East);
     basin.disabled = vec![Dir::North];
-    let again = read_basin(&write_basin(&basin).unwrap());
+    let again = read_basin(&Plain, &write_basin(&Plain, &basin).unwrap());
     assert_eq!(again.core, basin.core);
     assert_eq!((again.filter, again.preferred, again.disabled), (basin.filter, basin.preferred, basin.disabled));
 
@@ -114,7 +127,7 @@ fn machines_keep_what_they_hold() {
         outputs: vec![held("create:wheat_flour", 2)],
         timer: 55,
     };
-    let mill = read_millstone(&write_millstone(&mill).unwrap());
+    let mill = read_millstone(&Plain, &write_millstone(&Plain, &mill).unwrap());
     assert_eq!((mill.input.unwrap().count, mill.outputs[0].count, mill.timer), (9, 2, 55));
 
     let burner = Burner { fuel: Fuel::Special, remaining: 1234, ..Burner::default() };
@@ -154,20 +167,20 @@ fn a_chute_keeps_its_item_and_filter() {
 #[test]
 fn a_saw_goes_on_where_it_stopped() {
     let mut saw = SawState::default();
-    assert!(saw.insert("minecraft:oak_log"));
+    assert!(saw.insert(HeldItem::new("minecraft:oak_log", 1)));
     saw.cycle.remaining = 12.5;
     saw.cycle.recipe_index = 3;
     saw.filter = Some("minecraft:oak_planks".to_owned());
-    let read = read_saw(&write_saw(&saw).unwrap());
+    let read = read_saw(&Plain, &write_saw(&Plain, &saw).unwrap());
     assert_eq!(read.input.unwrap().item_id, "minecraft:oak_log");
     assert_eq!((read.cycle, read.filter), (saw.cycle, saw.filter));
-    assert!(write_saw(&SawState::default()).is_none());
+    assert!(write_saw(&Plain, &SawState::default()).is_none());
 
     let mut crusher = Crusher::default();
-    assert!(write_crusher(&crusher).is_none());
-    crusher.insert(HeldItem { item_id: "minecraft:gravel".into(), count: 7 });
+    assert!(write_crusher(&Plain, &crusher).is_none());
+    crusher.insert(HeldItem::new("minecraft:gravel", 7));
     crusher.cycle.remaining = 31.0;
-    let read = read_crusher(&write_crusher(&crusher).unwrap());
+    let read = read_crusher(&Plain, &write_crusher(&Plain, &crusher).unwrap());
     assert_eq!(read.input.map(|h| (h.item_id, h.count)), Some(("minecraft:gravel".into(), 7)));
     assert_eq!(read.cycle, crusher.cycle);
 }

@@ -10,7 +10,7 @@ use crate::engine::kinetics::{Axis, Pos};
 use crate::engine::placement::Direction as Dir;
 use crate::fan_hooks::{roll, unit};
 use crate::recipes::HeldItem;
-use crate::{CreateState, make_stack, resolve_item_with_state, state};
+use crate::{CreateState, make_stack, state};
 use mod_api::*;
 
 pub const WHEEL: &str = "create:crushing_wheel";
@@ -72,7 +72,7 @@ impl Crusher {
         self.outputs = roll(recipe.2, input.count, maximum, chance)
             .into_iter()
             .take(31)
-            .map(|(id, count)| HeldItem { item_id: id.to_owned(), count })
+            .map(|(id, count)| HeldItem::new(id, count))
             .collect();
     }
 
@@ -451,10 +451,8 @@ fn tick_entity(
         // `intakeItem`
         crusher.entity = None;
         let stack = &world_items[index].1;
-        if let Some(item_id) = resolve_item_with_state(host, st, stack.item())
-            && let Some(crusher) = st.storage.crushers.get_mut(&pos)
-        {
-            crusher.take_in(HeldItem { item_id, count: stack.count() });
+        if let Some(crusher) = st.storage.crushers.get_mut(&pos) {
+            crusher.take_in(HeldItem::of(host, stack));
             taken.insert(index);
             writes.discards.push(entity);
         }
@@ -521,7 +519,7 @@ pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: CrusherW
         let _ = entity.hurt(host, "create:crush", DAMAGE, None, None);
     }
     for (item, at, velocity, from) in writes.ejected {
-        let Some(stack) = make_stack(host, &item.item_id, item.count) else { continue };
+        let Some(stack) = item.stack(host) else { continue };
         let spawned = level.spawn_item_with_motion(host, at[0], at[1], at[2], stack, velocity, 0);
         if let Ok(Some(entity)) = spawned {
             let mut tag = Compound::new();
@@ -634,7 +632,7 @@ mod tests {
     use super::*;
 
     fn item(id: &str, count: u32) -> HeldItem {
-        HeldItem { item_id: id.into(), count }
+        HeldItem::new(id, count)
     }
 
     #[test]

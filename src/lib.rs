@@ -4,6 +4,7 @@ mod belt_hooks;
 mod belts;
 mod chute_hooks;
 mod chutes;
+mod crafter_hooks;
 mod deployer_hooks;
 mod deployer_recipes;
 mod depots;
@@ -550,7 +551,7 @@ fn convert_on_depot(host: &dyn Host, st: &mut CreateState, pos: [i32; 3], id: &s
         .and_then(|s| host.max_stack_size(s.item()))
         .unwrap_or(64);
     let angle = st.belt_random.next(360) as i32;
-    st.storage.convert_one(pos, HeldItem { item_id: id.to_owned(), count }, maximum, angle)
+    st.storage.convert_one(pos, HeldItem::new(id, count), maximum, angle)
 }
 
 /// Whether `SharedDepotBlockMethods.onUse` takes the click: only the top, and as with any block not
@@ -564,7 +565,7 @@ fn give_items(server: &mut dyn ServerHost, player: u128, items: impl IntoIterato
     let Some(p) = server.player(player) else { return items.into_iter().collect() };
     let mut left_over = Vec::new();
     for old in items {
-        let Some(stack) = make_stack(server, &old.item_id, old.count) else { continue };
+        let Some(stack) = old.stack(server) else { continue };
         let item = stack.item();
         let carried = |server: &dyn ServerHost| -> u32 {
             let slots = p.inventory_slots(server).unwrap_or_default();
@@ -599,8 +600,8 @@ fn use_depot(server: &mut dyn ServerHost, level: mod_api::LevelRef, pos: [i32; 3
         slots.into_iter().find(|(s, _)| *s == slot).map(|(_, stack)| stack)
     });
     let held = held
-        .and_then(|stack| Some((resolve_item_id(server, stack.item())?, stack.count())))
-        .filter(|(id, count)| *count > 0 && id != "create:mechanical_arm");
+        .map(|stack| HeldItem::of(server, &stack))
+        .filter(|h| h.count > 0 && h.item_id != "create:mechanical_arm");
     let facing = p.entity().rotation(server).map_or(Dir::North, |r| horizontal_from_yaw(r[0]));
     if let (Some(slot), Some(_)) = (slot, &held) {
         let _ = p.set_inventory_slot(server, slot, None);
@@ -611,9 +612,9 @@ fn use_depot(server: &mut dyn ServerHost, level: mod_api::LevelRef, pos: [i32; 3
     let Ok(mut st) = state().lock() else { return };
     let st = &mut *st;
     st.dropped_items.extend(left_over.into_iter().map(|h| (pos, h)));
-    if let Some((item_id, count)) = held {
+    if let Some(held) = held {
         let angle = st.belt_random.next(360) as i32;
-        st.storage.put_on_depot(pos, HeldItem { item_id, count }, Some(facing), angle);
+        st.storage.put_on_depot(pos, held, Some(facing), angle);
         // A hand lays it down halfway in.
         st.storage.depot_slides.insert(pos, depots::Slide::new(Some(facing), 0.25, angle));
     }
@@ -678,6 +679,7 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     "create:stressometer",
     "create:speedometer",
     "create:mechanical_pump",
+    crafter_hooks::ID,
 ];
 
 /// Exact 1:1 Create 6.0.10 block placement backed by `create_engine::placement`
@@ -924,6 +926,28 @@ impl BlockPart for CreatePlacementPart {
                     s = ns;
                 }
             }
+            crafter_hooks::ID => {
+                // `MechanicalCrafterBlock.getStateForPlacement`
+                let back = face.vector();
+                let on = level
+                    .block_state([dest[0] - back[0], dest[1] - back[1], dest[2] - back[2]])
+                    .and_then(|b| {
+                        let id = meta.name(b.block()).ok()?;
+                        crafter_hooks::layout_from(id, |key| b.property(&meta, key).ok().flatten())
+                    })
+                    .filter(|_| !sneaking);
+                let facing = on.map_or_else(|| horiz.opposite(), |l| l.facing);
+                let pointing = if on.is_none() && facing == face {
+                    engine::crafter::Pointing::Up
+                } else {
+                    engine::crafter::Pointing::from_clicked_face(face, facing)
+                };
+                for (key, value) in [("facing", facing.name()), ("pointing", pointing.name())] {
+                    if let Ok(ns) = s.with(&meta, key, value) {
+                        s = ns;
+                    }
+                }
+            }
             "create:mechanical_pump" => {
                 let facing = if sneaking { look } else { look.opposite() };
                 if let Ok(ns) = s.with(&meta, "facing", facing.name()) {
@@ -1004,8 +1028,12 @@ fn apply_block_change(
     let tunnel =
         tunnels::TunnelState::from_props(id, |key| new.property(meta, key).ok().flatten());
     let chute = chutes::ChuteState::from_props(id, |key| new.property(meta, key).ok().flatten());
+    let crafter = crafter_hooks::layout_from(id, |key| new.property(meta, key).ok().flatten());
     if let Ok(mut st) = state().lock() {
         if dimension == LevelDimension::Overworld {
+            if st.storage.crafters.set_state(pos, crafter) {
+                st.dropped_items.push((pos, HeldItem::new("create:crafter_slot_cover", 1)));
+            }
             if let Some(held) = st.storage.chutes.set_state(pos, chute) {
                 st.dropped_stacks.push((pos, held));
             }
@@ -1136,6 +1164,9 @@ fn adopt_block(
                 st.storage
                     .chutes
                     .set_state(pos, chutes::ChuteState::from_state(&s));
+                if let Some(layout) = crafter_hooks::layout(&s) {
+                    st.storage.crafters.set_state(pos, Some(layout));
+                }
                 if p.id == "create:basin" {
                     st.known_basins.insert(pos);
                 } else if p.id == "create:millstone" {
@@ -1290,6 +1321,8 @@ impl Hooks for CreateMod {
         if st.models.cogwheel.is_none() {
             st.models.resolve(host);
         }
+        // Machines loaded with their items need the names before anything else asks for them.
+        ensure_item_cache(host, &mut st);
         st.camera_pos = Some([
             event.view.camera[0].floor() as i32,
             event.view.camera[1].floor() as i32,
@@ -1335,6 +1368,7 @@ impl Hooks for CreateMod {
             } = &mut *st;
             render::draw_saw_items(host, models, kinetics, storage, view, partial, event.draw);
             render::draw_deployer_items(host, models, item_names, kinetics, storage, view, partial, event.draw);
+            render::draw_crafters(host, models, item_names, kinetics, storage, view, partial, event.draw);
         }
         {
             let CreateState {
@@ -1632,6 +1666,7 @@ impl Hooks for CreateMod {
         let crit = state().lock().ok().and_then(|st| st.crit_particle_key);
         if let Some(crit) = crit {
             crusher::client_tick(host, crit);
+            crafter_hooks::client_tick(host, crit);
         }
         millstone::client_tick(host);
         belt_hooks::connector_preview(host);
@@ -2192,6 +2227,24 @@ impl Hooks for CreateMod {
             }
         }
 
+        // `EdgeInteractionRenderer`: a wrench on the edge between two crafters.
+        if s.starts_with(crafter_hooks::ID) {
+            let held = host
+                .local_held_stack(Hand::Main)
+                .and_then(|stack| resolve_item_id(host, stack.item()));
+            if let Ok(st) = state().lock()
+                && let Some(edge) =
+                    crafter_hooks::aimed_edge(host, &st.storage.crafters, held.as_deref())
+            {
+                let tip = if edge.connected {
+                    "Click to separate Inventories"
+                } else {
+                    "Click to merge Inventories"
+                };
+                value_settings::draw_hover_tip(event.draw, &["Connected Crafters", tip]);
+            }
+        }
+
         // A Smart Chute's filter tips, or what goggles show of a chute.
         if chutes::ChuteState::from_state(&s).is_some() {
             let slot = !host.is_key_down("key.keyboard.left.shift")
@@ -2584,6 +2637,22 @@ impl Hooks for CreateMod {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
+                if let Some(click) = crafter_hooks::classify(
+                    client,
+                    level,
+                    event.click.pos,
+                    held_id.as_deref(),
+                    sneaking,
+                    click_face,
+                    click_point,
+                ) {
+                    *event.cancellation_result = if click == crafter_hooks::CrafterClick::Refuse {
+                        InteractionResult::Pass
+                    } else {
+                        InteractionResult::Success
+                    };
+                    return Flow::Cancel;
+                }
                 if deployer_hooks::classify(
                     &state_str,
                     event.click.pos,
@@ -2781,6 +2850,24 @@ impl Hooks for CreateMod {
                     st.pending_filters.push((pos, funnel_hooks::FilterChange::Item { player }));
                 }
                 *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if let Some(click) = crafter_hooks::classify(
+                &*server,
+                level,
+                pos,
+                held_id.as_deref(),
+                sneaking,
+                click_face,
+                click_point,
+            ) {
+                let player = event.click.player;
+                crafter_hooks::click_server(server, level, pos, player, event.click.stack, click);
+                *event.cancellation_result = if click == crafter_hooks::CrafterClick::Refuse {
+                    InteractionResult::Pass
+                } else {
+                    InteractionResult::Success
+                };
                 return Flow::Cancel;
             }
             if let Some(click) = deployer_hooks::classify(
@@ -3538,6 +3625,7 @@ impl CreateMod {
         let mut chute_writes = chute_hooks::ChuteWrites::default();
         let mut saw_writes = saw::SawWrites::default();
         let mut deployer_writes = deployer_hooks::DeployerWrites::default();
+        let mut crafter_writes = crafter_hooks::CrafterWrites::default();
         let mut fan_writes = fan_hooks::FanWrites::default();
         let mut crusher_writes = crusher::CrusherWrites::default();
         let mut basin_writes = basin_hooks::BasinWrites::default();
@@ -4036,6 +4124,7 @@ impl CreateMod {
 
             // 10. Deployers.
             deployer_hooks::tick(host, overworld, &mut st, &mut deployer_writes);
+            crafter_hooks::tick(host, overworld, &mut st, &mut crafter_writes);
 
             // 11. Encased Fans.
             fan_hooks::tick(
@@ -4733,6 +4822,7 @@ impl CreateMod {
         }
         saw::apply_writes(host, overworld, saw_writes);
         deployer_hooks::apply_writes(host, overworld, deployer_writes);
+        crafter_hooks::apply_writes(host, overworld, crafter_writes);
         fan_hooks::apply_writes(host, overworld, fan_writes);
         crusher::apply_writes(host, overworld, crusher_writes);
         basin_hooks::apply_writes(host, overworld, basin_writes);

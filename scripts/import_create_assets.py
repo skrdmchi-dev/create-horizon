@@ -88,6 +88,66 @@ def generate_belt_frames(create_assets: str) -> int:
     return written
 
 
+def generate_crafter_belts(create_assets: str) -> int:
+    """`MechanicalCrafterRenderer` shifts the belt by a quarter of its texture per frame."""
+    folder = os.path.join(create_assets, "models", "block", "mechanical_crafter")
+    with open(os.path.join(folder, "belt_animated.json"), "r", encoding="utf-8") as f:
+        source = f.read()
+    for frame in range(4):
+        model = json.loads(source)
+        for element in model["elements"]:
+            for face in element["faces"].values():
+                u0, v0, u1, v1 = face["uv"]
+                face["uv"] = [u0 + 4 * frame, v0, u1 + 4 * frame, v1]
+        with open(os.path.join(folder, f"belt_animated_{frame}.json"), "w", encoding="utf-8") as f:
+            json.dump(model, f, separators=(",", ":"))
+
+    # `CrafterCTBehaviour`: the casing of crafters filled together, one model per face and tile.
+    # They lie just above the block's own faces.
+    textures = os.path.join(create_assets, "textures", "block")
+    names = ("brass_casing_connected", "crafter_side_connected")
+    missing = [n for n in names if not os.path.exists(os.path.join(textures, f"{n}.png"))]
+    if missing:
+        jar_path = find_create_jar(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        with zipfile.ZipFile(jar_path) as jar:
+            for name in missing:
+                with open(os.path.join(textures, f"{name}.png"), "wb") as f:
+                    f.write(jar.read(f"assets/create/textures/block/{name}.png"))
+    with open(os.path.join(folder, "block.json"), "r", encoding="utf-8") as f:
+        elements = json.load(f)["elements"]
+    out = os.path.join(folder, "connected")
+    os.makedirs(out, exist_ok=True)
+    lift = 0.05
+    for side in ("north", "south", "up", "down", "east", "west"):
+        front = side in ("north", "south")
+        sheet, texture = (8, "brass_casing_connected") if front else (2, "crafter_side_connected")
+        for tile in range(sheet * sheet):
+            shift = (tile % sheet * 16, tile // sheet * 16) * 2
+            shell = []
+            for element in elements:
+                face = element["faces"].get(side)
+                low, high = element["from"], element["to"]
+                spans = [high[i] - low[i] for i in ((0, 1) if front else (0, 2) if side in ("up", "down") else (1, 2))]
+                axis, end = {"west": (0, 0), "east": (0, 16), "down": (1, 0), "up": (1, 16),
+                             "north": (2, 0), "south": (2, 16)}[side]
+                at = high[axis] if end else low[axis]
+                if not face or spans[0] < 16 or at != end or (front and spans[1] < 16):
+                    continue
+                low, high, by = list(low), list(high), lift if end else -lift
+                low[axis] += by
+                high[axis] += by
+                # A hair inside the tile, so that its edge never shows the next one.
+                u0, v0, u1, v1 = face["uv"]
+                inset = [0.02 if a < b else -0.02 for a, b in ((u0, u1), (v0, v1))]
+                inset += [-i for i in inset]
+                uv = [(v + i + s) / sheet for v, i, s in zip(face["uv"], inset, shift)]
+                shell.append({"from": low, "to": high, "faces": {side: {**face, "uv": uv, "texture": "#0"}}})
+            model = {"parent": "block/block", "textures": {"0": f"create:block/{texture}"}, "elements": shell}
+            with open(os.path.join(out, f"{side}_{tile}.json"), "w", encoding="utf-8") as f:
+                json.dump(model, f, separators=(",", ":"))
+    return 4 + 2 * 64 + 4 * 4
+
+
 def import_funnels(jar_path: str, create_assets: str) -> int:
     """Copies the funnel files that are missing here; existing files stay as they are."""
     wanted = re.compile(
@@ -393,6 +453,10 @@ def main():
         n = generate_belt_frames(os.path.join(repo_root, "assets", "create"))
         print(f"Generated {n} belt scroll models in assets/create/models/block/belt_scroll/")
         return
+    if "--crafter" in sys.argv[1:]:
+        n = generate_crafter_belts(os.path.join(repo_root, "assets", "create"))
+        print(f"Generated {n} Mechanical Crafter models")
+        return
     if "--items" in sys.argv[1:]:
         n = generate_item_models(os.path.join(repo_root, "assets", "create"))
         print(f"Generated {n} extruded item models")
@@ -532,6 +596,7 @@ def main():
 
     print(f"  Generated {generate_item_models(create_assets)} item models + the fluid surface models")
     print(f"  Generated {generate_belt_frames(create_assets)} belt scroll models")
+    print(f"  Generated {generate_crafter_belts(create_assets)} Mechanical Crafter models")
     print(f"  Wrote {import_tunnels(jar_path, create_assets)} tunnel and belt casing files")
     print("Done! You can now build with `horizon-launcher native-build . ...`")
 

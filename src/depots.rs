@@ -122,14 +122,14 @@ impl MachineStorage {
 /// `ItemHandlerHelper.insertItemStacked` into the eight output slots. Returns what is left over.
 pub fn add_to_slots(slots: &mut Vec<HeldItem>, item: HeldItem, maximum: u32) -> u32 {
     let mut left = item.count;
-    for slot in slots.iter_mut().filter(|s| s.item_id == item.item_id) {
+    for slot in slots.iter_mut().filter(|s| s.same(&item)) {
         let moved = left.min(maximum.saturating_sub(slot.count));
         slot.count += moved;
         left -= moved;
     }
     while left > 0 && slots.len() < 8 {
         let moved = left.min(maximum.max(1));
-        slots.push(HeldItem { item_id: item.item_id.clone(), count: moved });
+        slots.push(item.with_count(moved));
         left -= moved;
     }
     left
@@ -140,7 +140,7 @@ mod tests {
     use super::*;
 
     fn stack(id: &str, count: u32) -> HeldItem {
-        HeldItem { item_id: id.into(), count }
+        HeldItem::new(id, count)
     }
 
     #[test]

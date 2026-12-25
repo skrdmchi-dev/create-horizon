@@ -202,7 +202,7 @@ pub fn draw_basin_goggles_overlay(
 
     for item in (0..crate::basin_hooks::SLOTS).filter_map(|s| basin.core.item(s)) {
         lines.push(vec![
-            (format!(" {}", display_item_name(&item.key)), 0xFFAA_AAAA),
+            (format!(" {}", display_item_name(&item.key.id)), 0xFFAA_AAAA),
             (format!(" x{}", item.count), 0xFF55_FF55),
         ]);
     }

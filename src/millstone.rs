@@ -6,7 +6,7 @@ use crate::engine::kinetics::Pos;
 use crate::engine::milling::{self, Action, MillCycle};
 use crate::fan_hooks::{roll, unit};
 use crate::recipes::{HeldItem, MillstoneState};
-use crate::{CreateState, make_stack, resolve_item_with_state, state};
+use crate::{CreateState, make_stack, state};
 use mod_api::*;
 
 pub const ID: &str = "create:millstone";
@@ -16,20 +16,20 @@ pub fn recipe(item: &str) -> Option<&'static CrushingRecipe> {
 }
 
 impl MillstoneState {
-    /// `MillstoneInventoryHandler.insertItem`: how many of `count` go in. Only what can be milled
-    /// does, and `maximum` is its stack size.
-    pub fn insert(&mut self, item: &str, count: u32, maximum: u32, simulate: bool) -> u32 {
-        if recipe(item).is_none() {
+    /// `MillstoneInventoryHandler.insertItem`: how many go in. Only what can be milled does, and
+    /// `maximum` is its stack size.
+    pub fn insert(&mut self, item: &HeldItem, maximum: u32, simulate: bool) -> u32 {
+        if recipe(&item.item_id).is_none() {
             return 0;
         }
         let held = self.input.as_ref().filter(|h| h.count > 0);
-        if held.is_some_and(|h| h.item_id != item) {
+        if held.is_some_and(|h| !h.same(item)) {
             return 0;
         }
         let have = held.map_or(0, |h| h.count);
-        let taken = count.min(maximum.saturating_sub(have));
+        let taken = item.count.min(maximum.saturating_sub(have));
         if taken > 0 && !simulate {
-            self.input = Some(HeldItem { item_id: item.to_owned(), count: have + taken });
+            self.input = Some(item.with_count(have + taken));
         }
         taken
     }
@@ -52,13 +52,13 @@ impl MillstoneState {
     /// `ItemHandlerHelper.insertItemStacked` into the nine output slots. What does not fit is lost.
     fn put_out(&mut self, item: &str, count: u32, maximum: u32) {
         let mut left = count;
-        for slot in self.outputs.iter_mut().filter(|h| h.item_id == item) {
+        for slot in self.outputs.iter_mut().filter(|h| h.item_id == item && h.data.is_none()) {
             let moved = left.min(maximum.saturating_sub(slot.count));
             slot.count += moved;
             left -= moved;
         }
         if left > 0 && self.outputs.len() < milling::OUTPUT_SLOTS {
-            self.outputs.push(HeldItem { item_id: item.to_owned(), count: left });
+            self.outputs.push(HeldItem::new(item, left));
         }
     }
 
@@ -109,13 +109,9 @@ pub(crate) fn tick(
         if taken.contains(&i) || entity.on_ground(host) != Some(true) {
             continue;
         }
-        let Some(id) = resolve_item_with_state(host, st, stack.item()) else { continue };
-        if make_stack(host, &id, stack.count()).as_ref() != Some(stack) {
-            continue;
-        }
         let maximum = host.max_stack_size(stack.item()).unwrap_or(64);
         let mill = st.storage.millstones.entry(pos).or_default();
-        let moved = mill.insert(&id, stack.count(), maximum, false);
+        let moved = mill.insert(&HeldItem::of(host, stack), maximum, false);
         if moved == 0 {
             continue;
         }
@@ -147,7 +143,7 @@ pub fn take_items(host: &mut dyn ServerHost, pos: Pos, player: u128) {
         .unwrap_or_default();
     let Some(player) = host.player(player) else { return };
     for item in items {
-        if let Some(stack) = make_stack(host, &item.item_id, item.count) {
+        if let Some(stack) = item.stack(host) {
             let _ = player.give_stack(host, stack);
         }
     }
@@ -194,10 +190,10 @@ mod tests {
     #[test]
     fn a_recipe_takes_its_own_time_and_rolls_every_result() {
         let mut mill = MillstoneState::default();
-        assert_eq!(mill.insert("minecraft:dirt", 1, 64, false), 0);
-        assert_eq!(mill.insert("minecraft:wheat", 2, 64, false), 2);
-        assert_eq!(mill.insert("minecraft:gravel", 1, 64, false), 0);
-        assert_eq!(mill.insert("minecraft:wheat", 70, 64, true), 62);
+        assert_eq!(mill.insert(&HeldItem::new("minecraft:dirt", 1), 64, false), 0);
+        assert_eq!(mill.insert(&HeldItem::new("minecraft:wheat", 2), 64, false), 2);
+        assert_eq!(mill.insert(&HeldItem::new("minecraft:gravel", 1), 64, false), 0);
+        assert_eq!(mill.insert(&HeldItem::new("minecraft:wheat", 70), 64, true), 62);
         let ticks = recipe("minecraft:wheat").unwrap().1;
         for _ in 0..ticks {
             mill.tick(16.0, |_| 64, || 0.0);

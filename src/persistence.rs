@@ -17,10 +17,11 @@ use crate::engine::placement::Direction as Dir;
 use crate::engine::pressing::PressMode;
 use crate::engine::transport::{Inventory, Stack, Transported};
 use crate::basin_hooks::BasinState;
+use crate::crafter_hooks::{ConnectedInput, Crafter};
 use crate::deployer_hooks::DeployerState;
 use crate::engine::basin::{Fluid, Item};
 use crate::engine::deployer::{Mode, Phase, Stationary};
-use crate::recipes::{FluidContainerState, HeldItem, MillstoneState};
+use crate::recipes::{FluidContainerState, HeldItem, ItemKind, MillstoneState};
 use crate::render::MovingPiston;
 use crate::chutes::Chute;
 use crate::engine::saw_processing::CuttingCycle;
@@ -217,17 +218,21 @@ fn read_stack<T>(items: &impl Items<T>, c: &Compound) -> Option<Stack<T>> {
     })
 }
 
-fn write_held(held: &HeldItem) -> Compound {
+fn write_held(items: &impl Items<ItemStack>, held: &HeldItem) -> Compound {
     let mut c = Compound::new();
     put_text(&mut c, "id", &held.item_id);
     put_int(&mut c, "count", held.count as i32);
+    if let Some(item) = held.data.as_ref().and_then(|data| items.write(data)) {
+        put(&mut c, "Item", Tag::Compound(item));
+    }
     c
 }
 
-fn read_held(c: &Compound) -> Option<HeldItem> {
+fn read_held(items: &impl Items<ItemStack>, c: &Compound) -> Option<HeldItem> {
     Some(HeldItem {
         item_id: text(c, "id")?,
         count: count(c, "count").filter(|n| *n > 0)?,
+        data: child(c, "Item").and_then(|i| items.read(i)).map(Box::new),
     })
 }
 
@@ -333,14 +338,14 @@ fn read_belt<T>(items: &impl Items<T>, c: &Compound) -> Inventory<T> {
 }
 
 /// `BasinBlockEntity.write`
-fn write_basin(basin: &BasinState) -> Option<Compound> {
+fn write_basin(items: &impl Items<ItemStack>, basin: &BasinState) -> Option<Compound> {
     let core = &basin.core;
     let untouched = basin.preferred.is_none() && basin.disabled.is_empty() && core.can_continue_processing();
     if basin.is_empty() && basin.filter.is_none() && untouched {
         return None;
     }
-    let item = |i: &Item<String>| {
-        let mut c = write_held(&HeldItem { item_id: i.key.clone(), count: i.count });
+    let item = |i: &Item<ItemKind>| {
+        let mut c = write_held(items, &HeldItem::from_kind(i.key.clone(), i.count));
         put_int(&mut c, "max", i.maximum as i32);
         c
     };
@@ -372,11 +377,11 @@ fn write_basin(basin: &BasinState) -> Option<Compound> {
     Some(c)
 }
 
-fn read_basin(c: &Compound) -> BasinState {
-    let items = |key: &str| -> Vec<Item<String>> {
+fn read_basin(stacks: &impl Items<ItemStack>, c: &Compound) -> BasinState {
+    let items = |key: &str| -> Vec<Item<ItemKind>> {
         let read = |i: &Compound| {
-            let HeldItem { item_id: key, count: n } = read_held(i)?;
-            Some(Item { key, count: n, maximum: count(i, "max").unwrap_or(64) })
+            let held = read_held(stacks, i)?;
+            Some(Item { count: held.count, key: held.kind(), maximum: count(i, "max").unwrap_or(64) })
         };
         children(c, key).filter_map(read).collect()
     };
@@ -408,23 +413,71 @@ fn read_basin(c: &Compound) -> BasinState {
 }
 
 /// `MillstoneBlockEntity.write`.
-fn write_millstone(mill: &MillstoneState) -> Option<Compound> {
+fn write_millstone(items: &impl Items<ItemStack>, mill: &MillstoneState) -> Option<Compound> {
     if mill.input.is_none() && mill.outputs.is_empty() {
         return None;
     }
     let mut c = Compound::new();
     put_int(&mut c, "Timer", mill.timer);
-    put(&mut c, "InputInventory", list(mill.input.iter().map(write_held)));
-    put(&mut c, "OutputInventory", list(mill.outputs.iter().map(write_held)));
+    put(&mut c, "InputInventory", list(mill.input.iter().map(|h| write_held(items, h))));
+    put(&mut c, "OutputInventory", list(mill.outputs.iter().map(|h| write_held(items, h))));
     Some(c)
 }
 
-fn read_millstone(c: &Compound) -> MillstoneState {
+fn read_millstone(items: &impl Items<ItemStack>, c: &Compound) -> MillstoneState {
     MillstoneState {
-        input: children(c, "InputInventory").find_map(read_held),
-        outputs: children(c, "OutputInventory").filter_map(read_held).collect(),
+        input: children(c, "InputInventory").find_map(|i| read_held(items, i)),
+        outputs: children(c, "OutputInventory").filter_map(|i| read_held(items, i)).collect(),
         timer: int(c, "Timer").unwrap_or(0),
     }
+}
+
+/// `MechanicalCrafterBlockEntity.write`.
+fn write_crafter<T>(items: &impl Items<T>, crafter: &Crafter<T>) -> Compound {
+    let mut c = Compound::new();
+    if let Some(item) = crafter.slot.as_ref().and_then(|s| items.write(s)) {
+        put(&mut c, "Inventory", Tag::Compound(item));
+    }
+    let mut input = Compound::new();
+    put_bool(&mut input, "Controller", crafter.input.controller);
+    put(&mut input, "Data", Tag::IntArray(crafter.input.data.concat()));
+    put(&mut c, "ConnectedInput", Tag::Compound(input));
+    let cells = crafter.grid.grid.iter().map(|(&(x, y), item)| {
+        let mut cell = Compound::new();
+        put_int(&mut cell, "x", x);
+        put_int(&mut cell, "y", y);
+        if let Some(item) = item.as_ref().and_then(|i| items.write(i)) {
+            put(&mut cell, "item", Tag::Compound(item));
+        }
+        cell
+    });
+    put(&mut c, "GroupedItems", list(cells));
+    put_text(&mut c, "Phase", crafter.cycle.phase.name());
+    put_int(&mut c, "CountDown", crafter.cycle.countdown);
+    put_bool(&mut c, "Cover", crafter.covered);
+    c
+}
+
+fn read_crafter<T>(items: &impl Items<T>, c: &Compound, crafter: &mut Crafter<T>) {
+    crafter.slot = child(c, "Inventory").and_then(|i| items.read(i));
+    if let Some(input) = child(c, "ConnectedInput")
+        && let Some(Tag::IntArray(data)) = get(input, "Data")
+        && data.len() >= 3
+    {
+        crafter.input = ConnectedInput {
+            controller: flag(input, "Controller"),
+            data: data.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect(),
+        };
+    }
+    crafter.grid.grid = children(c, "GroupedItems")
+        .filter_map(|cell| {
+            let at = (int(cell, "x")?, int(cell, "y")?);
+            Some((at, child(cell, "item").and_then(|i| items.read(i))))
+        })
+        .collect();
+    crafter.cycle.phase = text(c, "Phase").and_then(|p| crate::engine::crafter::Phase::from_name(&p)).unwrap_or_default();
+    crafter.cycle.countdown = int(c, "CountDown").unwrap_or(0);
+    crafter.covered = flag(c, "Cover");
 }
 
 /// `DeployerBlockEntity.write`.
@@ -568,15 +621,15 @@ fn read_tunnel<T>(items: &impl Items<T>, c: &Compound, tunnel: &mut tunnels::Tun
 }
 
 /// `SawBlockEntity.write` with its `ProcessingInventory`.
-fn write_saw(saw: &SawState) -> Option<Compound> {
+fn write_saw(items: &impl Items<ItemStack>, saw: &SawState) -> Option<Compound> {
     if saw.is_empty() && saw.filter.is_none() && saw.cycle == CuttingCycle::default() {
         return None;
     }
     let mut c = Compound::new();
     if let Some(input) = &saw.input {
-        put(&mut c, "Input", Tag::Compound(write_held(input)));
+        put(&mut c, "Input", Tag::Compound(write_held(items, input)));
     }
-    put(&mut c, "Outputs", list(saw.outputs.iter().map(write_held)));
+    put(&mut c, "Outputs", list(saw.outputs.iter().map(|h| write_held(items, h))));
     put_float(&mut c, "ProcessingTime", saw.cycle.remaining);
     put_float(&mut c, "RecipeTime", saw.cycle.duration);
     put_bool(&mut c, "AppliedRecipe", saw.cycle.applied);
@@ -587,10 +640,10 @@ fn write_saw(saw: &SawState) -> Option<Compound> {
     Some(c)
 }
 
-fn read_saw(c: &Compound) -> SawState {
+fn read_saw(items: &impl Items<ItemStack>, c: &Compound) -> SawState {
     let mut saw = SawState {
-        input: child(c, "Input").and_then(read_held),
-        outputs: children(c, "Outputs").filter_map(read_held).collect(),
+        input: child(c, "Input").and_then(|i| read_held(items, i)),
+        outputs: children(c, "Outputs").filter_map(|i| read_held(items, i)).collect(),
         filter: text(c, "Filter"),
         ..SawState::default()
     };
@@ -602,24 +655,24 @@ fn read_saw(c: &Compound) -> SawState {
 }
 
 /// `CrushingWheelControllerBlockEntity.write`. A mob in it is found again.
-fn write_crusher(crusher: &Crusher) -> Option<Compound> {
+fn write_crusher(items: &impl Items<ItemStack>, crusher: &Crusher) -> Option<Compound> {
     if crusher.is_empty() {
         return None;
     }
     let mut c = Compound::new();
     if let Some(input) = &crusher.input {
-        put(&mut c, "Input", Tag::Compound(write_held(input)));
+        put(&mut c, "Input", Tag::Compound(write_held(items, input)));
     }
-    put(&mut c, "Outputs", list(crusher.outputs.iter().map(write_held)));
+    put(&mut c, "Outputs", list(crusher.outputs.iter().map(|h| write_held(items, h))));
     put_float(&mut c, "ProcessingTime", crusher.cycle.remaining);
     put_bool(&mut c, "AppliedRecipe", crusher.cycle.applied);
     Some(c)
 }
 
-fn read_crusher(c: &Compound) -> Crusher {
+fn read_crusher(items: &impl Items<ItemStack>, c: &Compound) -> Crusher {
     let mut crusher = Crusher {
-        input: child(c, "Input").and_then(read_held),
-        outputs: children(c, "Outputs").filter_map(read_held).collect(),
+        input: child(c, "Input").and_then(|i| read_held(items, i)),
+        outputs: children(c, "Outputs").filter_map(|i| read_held(items, i)).collect(),
         ..Crusher::default()
     };
     crusher.cycle.remaining = float(c, "ProcessingTime").unwrap_or(0.0);
@@ -719,7 +772,7 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
 
     let storage = &st.storage;
     for (&pos, held) in storage.depots.iter().filter(|(_, h)| h.count > 0) {
-        let mut c = write_held(held);
+        let mut c = write_held(&host, held);
         if let Some((_, fan)) = storage.depot_fans.get(&pos).filter(|f| f.0 == held.item_id)
             && let Some(kind) = fan.kind
         {
@@ -732,17 +785,17 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
             put_int(&mut c, "InDirection", slide.from.unwrap_or(Dir::Up) as i32);
         }
         if let Some(outputs) = storage.depot_outputs.get(&pos) {
-            put(&mut c, "OutputBuffer", list(outputs.iter().map(write_held)));
+            put(&mut c, "OutputBuffer", list(outputs.iter().map(|h| write_held(&host, h))));
         }
         add(pos, "Depot", c);
     }
     for (&pos, basin) in &storage.basins {
-        if let Some(c) = write_basin(basin) {
+        if let Some(c) = write_basin(&host, basin) {
             add(pos, "Basin", c);
         }
     }
     for (&pos, mill) in &storage.millstones {
-        if let Some(c) = write_millstone(mill) {
+        if let Some(c) = write_millstone(&host, mill) {
             add(pos, "Millstone", c);
         }
     }
@@ -764,6 +817,10 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
     for (&pos, deployer) in &storage.deployers {
         blocks.insert(pos);
         add(pos, "Deployer", write_deployer(&host, deployer));
+    }
+    for (pos, crafter) in storage.crafters.iter() {
+        blocks.insert(pos);
+        add(pos, "Crafter", write_crafter(&host, crafter));
     }
 
     for (pos, funnel) in st.funnels.iter() {
@@ -787,12 +844,12 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
         }
     }
     for (&pos, saw) in &storage.saws {
-        if let Some(c) = write_saw(saw) {
+        if let Some(c) = write_saw(&host, saw) {
             add(pos, "Saw", c);
         }
     }
     for (&pos, crusher) in &storage.crushers {
-        if let Some(c) = write_crusher(crusher) {
+        if let Some(c) = write_crusher(&host, crusher) {
             blocks.insert(pos);
             add(pos, "Crusher", c);
         }
@@ -871,12 +928,12 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
                 st.drills.insert(pos, (read("Progress"), read("NextTick")));
             }
             if let Some(saw) = child(c, "Saw") {
-                st.storage.saws.insert(pos, read_saw(saw));
+                st.storage.saws.insert(pos, read_saw(&host, saw));
             }
         }
         crate::crusher::ID => {
             if let Some(crusher) = child(c, "Crusher") {
-                st.storage.crushers.insert(pos, read_crusher(crusher));
+                st.storage.crushers.insert(pos, read_crusher(&host, crusher));
             }
         }
         "create:mechanical_piston" | "create:sticky_mechanical_piston" => {
@@ -892,14 +949,14 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
         }
         "create:depot" => {
             if let Some(d) = child(c, "Depot")
-                && let Some(held) = read_held(d)
+                && let Some(held) = read_held(&host, d)
             {
                 if let Some(kind) = text(d, "FanProcessingType").and_then(|k| ProcessingType::parse(&k)) {
                     let time = int(d, "FanProcessingTime").unwrap_or(0);
                     let fan = Processing { kind: Some(kind), time };
                     st.storage.depot_fans.insert(pos, (held.item_id.clone(), fan));
                 }
-                let outputs: Vec<HeldItem> = children(d, "OutputBuffer").filter_map(read_held).collect();
+                let outputs: Vec<HeldItem> = children(d, "OutputBuffer").filter_map(|i| read_held(&host, i)).collect();
                 if !outputs.is_empty() {
                     st.storage.depot_outputs.insert(pos, outputs);
                 }
@@ -912,12 +969,12 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
         }
         "create:basin" => {
             if let Some(b) = child(c, "Basin") {
-                st.storage.basins.insert(pos, read_basin(b));
+                st.storage.basins.insert(pos, read_basin(&host, b));
             }
         }
         "create:millstone" => {
             if let Some(m) = child(c, "Millstone") {
-                st.storage.millstones.insert(pos, read_millstone(m));
+                st.storage.millstones.insert(pos, read_millstone(&host, m));
             }
         }
         "create:item_drain" | "create:fluid_tank" | "create:creative_fluid_tank" => {
@@ -934,6 +991,13 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
             if let (Some(s), Some(spout)) = (child(c, "Spout"), st.storage.spouts.get_mut(&pos)) {
                 spout.processing_ticks = int(s, "ProcessingTicks").unwrap_or(-1);
                 fill(&mut spout.tank, read_fluid(s));
+            }
+        }
+        crate::crafter_hooks::ID => {
+            if let (Some(saved), Some(crafter)) =
+                (child(c, "Crafter"), st.storage.crafters.get_mut(pos))
+            {
+                read_crafter(&host, saved, crafter);
             }
         }
         "create:deployer" => {
