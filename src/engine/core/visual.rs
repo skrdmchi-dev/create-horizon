@@ -21,7 +21,8 @@ pub fn rotation_offset(pos: Pos, axis: Axis, large: bool) -> f32 {
     }
 }
 pub fn angle(time: f64, rpm: f32, offset: f32) -> f32 {
-    (time as f32 * rpm * 3.0 / 10.0 + offset) % 360.0
+    // In f64: as f32 the game time loses sub-tick steps in long-played worlds.
+    ((time * f64::from(rpm) * 3.0 / 10.0 + f64::from(offset)) % 360.0) as f32
 }
 pub fn positive_axis(axis: Axis) -> [f32; 3] {
     let mut result = [0.0; 3];

@@ -1,9 +1,13 @@
 {
-  "template": "minecraft:stone",
+  "template": "minecraft:glass",
   "item": true,
   "properties": {
     "occludes": false,
-    "requires_tool": true
+    "requires_tool": true,
+    "hardness": 1.5,
+    "explosion_resistance": 6.0,
+    "map_color": 11,
+    "sounds": "minecraft:andesite"
   },
   "state_properties": {
     "facing": {

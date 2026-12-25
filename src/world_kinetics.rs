@@ -2,8 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 pub use crate::engine::kinetics::{Axis, Kind, Node, Pos, Status};
 pub use crate::engine::placement::Direction as Dir;
+use crate::belts::{BeltLink, BeltSegment};
 use crate::engine::pressing::{PressCycle, PressMode};
-use crate::engine::visual::{CrankMotion, FlywheelMotion};
+use crate::engine::visual::{CrankMotion, FlywheelMotion, speed_dial, stress_dial};
 
 pub fn dir_from_str(s: &str) -> Dir {
     match s {
@@ -103,6 +104,10 @@ pub struct KineticRecord {
     pub press_mode: PressMode,
     pub prev_press_ticks: i32,
     pub mixer_progress: f32,
+    pub prev_mixer_progress: f32,
+    /// `GaugeBlockEntity.dialState` and its previous tick.
+    pub dial: f32,
+    pub prev_dial: f32,
     pub mixer_hold_ticks: u32,
     pub mixing: bool,
     pub rpm: f32,
@@ -112,6 +117,8 @@ pub struct KineticRecord {
     pub stress_capacity: f32,
     pub stress_used: f32,
     pub status: Status,
+    /// Set for `create:belt` segments only.
+    pub belt: Option<BeltLink>,
 }
 
 impl KineticRecord {
@@ -150,6 +157,9 @@ impl KineticRecord {
             press_mode: PressMode::World,
             prev_press_ticks: 0,
             mixer_progress: 0.0,
+            prev_mixer_progress: 0.0,
+            dial: 0.0,
+            prev_dial: 0.0,
             mixer_hold_ticks: 0,
             mixing: false,
             rpm: 0.0,
@@ -159,6 +169,25 @@ impl KineticRecord {
             stress_capacity: 0.0,
             stress_used: 0.0,
             status: Status::Idle,
+            belt: None,
+        }
+    }
+
+    /// `GaugeBlockEntity.tick`. `roll` supplies its two random draws.
+    fn tick_dial(&mut self, roll: u32) {
+        let target = if self.block_id == "create:speedometer" {
+            speed_dial(self.rpm)
+        } else {
+            stress_dial(
+                self.stress_capacity,
+                self.stress_used,
+                self.status == Status::Overstressed,
+            )
+        };
+        self.prev_dial = self.dial;
+        self.dial += (target - self.dial) * 0.125;
+        if self.dial > 1.0 && roll >> 31 == 0 {
+            self.dial -= (self.dial - 1.0) * ((roll >> 8) & 0xFFFF) as f32 / 65536.0;
         }
     }
 
@@ -175,6 +204,18 @@ impl KineticRecord {
 
     /// Build the exact 1:1 `crate::engine::kinetics::Node` for this block.
     pub fn to_engine_node(&self) -> Node {
+        if let Some(link) = self.belt {
+            return Node {
+                pos: self.pos,
+                axis: self.axis,
+                kind: Kind::Belt {
+                    controller: link.controller,
+                    index: link.index,
+                    pulley: link.pulley,
+                    diagonal: link.diagonal,
+                },
+            };
+        }
         let kind = match self.block_id.as_str() {
             "create:creative_motor" => Kind::Motor {
                 facing: self.facing.vector(),
@@ -270,6 +311,7 @@ pub struct KineticWorld {
     pub dirty: bool,
     pub next_seq: u64,
     pub pending_breaks: Vec<Pos>,
+    next_dial_roll: u32,
 }
 
 impl KineticWorld {
@@ -404,6 +446,32 @@ impl KineticWorld {
         }
     }
 
+    /// Registers one belt segment. Belts are not in `is_kinetic_block`: a segment only joins the
+    /// graph once its whole chain is known.
+    pub fn set_belt(&mut self, pos: Pos, segment: BeltSegment, link: BeltLink) {
+        let axis = segment.rotation_axis();
+        if let Some(rec) = self.nodes.get(&pos) {
+            if rec.belt == Some(link) && rec.axis == axis && rec.facing == segment.facing {
+                return;
+            }
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let mut rec = KineticRecord::new(
+            pos,
+            "create:belt",
+            axis,
+            segment.facing,
+            false,
+            true,
+            true,
+            false,
+            self.next_seq,
+        );
+        rec.belt = Some(link);
+        self.nodes.insert(pos, rec);
+        self.dirty = true;
+    }
+
     pub fn crank(&mut self, pos: Pos, reverse: bool) -> Option<f32> {
         let rec = self.nodes.get_mut(&pos)?;
         if rec.block_id != "create:hand_crank" {
@@ -487,6 +555,16 @@ impl KineticWorld {
         for rec in self.nodes.values_mut() {
             if rec.speed_burst_ticks > 0 {
                 rec.speed_burst_ticks -= 1;
+            }
+            // Every tick, running or not, or a stopped machine would replay its last step.
+            rec.prev_press_ticks = rec.press_cycle.ticks;
+            rec.prev_mixer_progress = rec.mixer_progress;
+            if matches!(rec.block_id.as_str(), "create:speedometer" | "create:stressometer") {
+                rec.tick_dial(self.next_dial_roll);
+                self.next_dial_roll = self
+                    .next_dial_roll
+                    .wrapping_mul(1_664_525)
+                    .wrapping_add(1_013_904_223);
             }
             if rec.block_id == "create:hand_crank" {
                 if rec.crank_ticks > 0 {

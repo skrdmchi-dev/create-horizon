@@ -1,0 +1,1284 @@
+//! Horizon side of funnels: placement and block updates, clicks, inventories and the server tick.
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+
+use mod_api::{
+    BlockPart, BlockPos, BlockState, BlockUpdateFlags, Capability, Direction, EntityRef, Flow,
+    Host, ITEMS, ItemKey, ItemResource, ItemStack, LevelDimension, LevelHost, LevelRef,
+    LevelTicksHost, LevelWriteHost, NeighborChangedEvent, OnPlaceEvent, PlacementSource, ResourceHandler,
+    ServerHost, SoundSource, StateForPlacementEvent, TickBlockEvent, UpdateShapeEvent,
+    run_transaction,
+};
+
+use crate::belt_hooks::{BeltRandom, block_string, set_state, to_item, to_stack};
+use crate::belts::BeltWorld;
+use crate::engine::kinetics::{Axis, Pos};
+use crate::engine::placement::Direction as Dir;
+use crate::engine::transport::{Stack, Transported};
+use crate::funnels::{
+    self, Flap, FunnelState, Mode, Slots, Support, extract, insert_stacked, take_from_belt,
+};
+use crate::recipes::{self, HeldItem, MachineStorage};
+use crate::tunnels;
+use crate::{CreateState, dir_from_api, horizontal_from_yaw, make_stack, state};
+
+pub const FUNNEL_BLOCKS: [&str; 4] = [
+    "create:andesite_funnel",
+    "create:brass_funnel",
+    "create:andesite_belt_funnel",
+    "create:brass_belt_funnel",
+];
+
+/// `defaultExtractionTimer`
+const EXTRACTION_TIMER: u32 = 8;
+/// `Item.ABSOLUTE_MAX_STACK_SIZE`
+const ANY_AMOUNT: u32 = 99;
+
+/// `FunnelBlockEntity`.
+#[derive(Debug)]
+pub struct Funnel {
+    pub state: FunnelState,
+    pub flap: Flap,
+    pub filter: Option<ItemStack>,
+    pub count: u32,
+    pub up_to: bool,
+    cooldown: u32,
+    last_observed: Option<EntityRef>,
+}
+
+impl Funnel {
+    fn new(state: FunnelState) -> Self {
+        Self {
+            state,
+            flap: Flap::default(),
+            filter: None,
+            count: ANY_AMOUNT,
+            up_to: true,
+            cooldown: 0,
+            last_observed: None,
+        }
+    }
+
+    /// `FilteringBehaviour.test` for a plain item: components are ignored.
+    pub fn passes(&self, item: ItemKey) -> bool {
+        !self.state.brass || self.filter.as_ref().is_none_or(|f| f.item() == item)
+    }
+
+    /// `FilteringBehaviour.getMaxStackSize`.
+    pub fn max_count(&self, host: &dyn Host) -> u32 {
+        self.filter
+            .as_ref()
+            .map_or(ANY_AMOUNT, |f| host.max_stack_size(f.item()).unwrap_or(64))
+    }
+
+    /// `isCountVisible`.
+    pub fn count_visible(&self, host: &dyn Host, above_belt: bool) -> bool {
+        self.state.supports_amount(above_belt) && self.max_count(host) > 1
+    }
+
+    /// `getCountLabelForValueBox`.
+    pub fn count_label(&self, host: &dyn Host, above_belt: bool) -> String {
+        if !self.count_visible(host, above_belt) {
+            String::new()
+        } else if self.up_to && self.count == self.max_count(host) {
+            "*".to_owned()
+        } else {
+            self.count.to_string()
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Funnels(HashMap<Pos, Funnel>);
+
+impl Funnels {
+    /// Records the block now at `pos`. Turning into the belt funnel of the same material, or
+    /// back, keeps the block entity.
+    pub fn set_state(&mut self, pos: Pos, new: Option<FunnelState>) {
+        let Some(new) = new else {
+            self.0.remove(&pos);
+            return;
+        };
+        match self.0.get_mut(&pos) {
+            Some(old) if old.state.brass == new.brass => old.state = new,
+            _ => {
+                self.0.insert(pos, Funnel::new(new));
+            }
+        }
+    }
+
+    pub fn get(&self, pos: Pos) -> Option<&Funnel> {
+        self.0.get(&pos)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (Pos, &Funnel)> + '_ {
+        self.0.iter().map(|(p, f)| (*p, f))
+    }
+
+    pub fn tick_flaps(&mut self) {
+        for funnel in self.0.values_mut() {
+            funnel.flap.tick();
+        }
+    }
+}
+
+fn add(a: Pos, b: Pos) -> Pos {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn below(pos: Pos) -> Pos {
+    add(pos, [0, -1, 0])
+}
+
+fn dir_to_api(d: Dir) -> Direction {
+    match d {
+        Dir::Up => Direction::Up,
+        Dir::Down => Direction::Down,
+        Dir::North => Direction::North,
+        Dir::South => Direction::South,
+        Dir::East => Direction::East,
+        Dir::West => Direction::West,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Block changes while the state is locked
+// ---------------------------------------------------------------------------------------------
+
+type BlockChange = (LevelDimension, BlockPos, BlockState, BlockState);
+
+thread_local! {
+    static DEFERRED: RefCell<Option<Vec<BlockChange>>> = const { RefCell::new(None) };
+}
+
+/// Moving items into a container can change blocks at once (a comparator beside a chest), which
+/// calls back into the mod while it holds its state. Those changes wait until [`end_deferring`].
+pub fn begin_deferring() {
+    DEFERRED.with_borrow_mut(|d| *d = Some(Vec::new()));
+}
+
+/// Returns whether the change was put off.
+pub fn defer(change: BlockChange) -> bool {
+    DEFERRED.with_borrow_mut(|d| d.as_mut().map(|d| d.push(change)).is_some())
+}
+
+pub fn end_deferring() -> Vec<BlockChange> {
+    DEFERRED.with_borrow_mut(Option::take).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Placement and block updates
+// ---------------------------------------------------------------------------------------------
+
+thread_local! {
+    /// The funnel `state_for_placement` last chose, for the `on_place` that follows.
+    static PLACING: Cell<Option<(Pos, FunnelState)>> = const { Cell::new(None) };
+}
+
+pub struct FunnelPart;
+
+fn state_at(level: &(impl LevelHost + ?Sized), pos: Pos) -> Option<String> {
+    level
+        .block_state(pos)
+        .and_then(|s| level.state_string(s))
+}
+
+fn support_at(level: &(impl LevelHost + ?Sized), pos: Pos) -> Support {
+    state_at(level, pos).map_or(Support::None, |s| Support::from_state(&s))
+}
+
+fn is_funnel_id(state: &str) -> bool {
+    FUNNEL_BLOCKS.contains(&state.split('[').next().unwrap_or(state))
+}
+
+impl BlockPart for FunnelPart {
+    fn block_subscribed(&self) -> &'static [Option<mod_api::HookId>] {
+        &[
+            Some(mod_api::HookId::StateForPlacement),
+            Some(mod_api::HookId::OnPlace),
+            Some(mod_api::HookId::UpdateShape),
+            Some(mod_api::HookId::NeighborChanged),
+            Some(mod_api::HookId::TickBlock),
+        ]
+    }
+
+    fn state_for_placement(
+        &self,
+        level: &dyn LevelHost,
+        event: &mut StateForPlacementEvent<'_>,
+    ) -> Option<Option<BlockState>> {
+        let default = FunnelState::from_state(&level.state_string(event.state)?)?;
+        let ctx = event.context;
+        let pos = [ctx.pos.x, ctx.pos.y, ctx.pos.z];
+        let clicked = dir_from_api(ctx.face);
+        let (directions, look, sneaking) = match ctx.source {
+            PlacementSource::Player {
+                yaw,
+                pitch,
+                sneaking,
+            } => (
+                funnels::nearest_looking_directions(
+                    yaw,
+                    pitch,
+                    (!ctx.replace_clicked).then_some(clicked),
+                ),
+                horizontal_from_yaw(yaw),
+                sneaking,
+            ),
+            _ => (vec![clicked.opposite()], Dir::North, false),
+        };
+        let placed = funnels::placement(
+            default.brass,
+            &directions,
+            |facing| {
+                state_at(level, add(pos, facing.opposite().vector()))
+                    .is_some_and(|s| is_funnel_id(&s))
+            },
+            support_at(level, below(pos)),
+            clicked,
+            look,
+            sneaking,
+        );
+        let Some(mut placed) = placed else {
+            return Some(None);
+        };
+        placed.powered = level.try_has_neighbor_signal(pos).unwrap_or(false);
+        placed.waterlogged = state_at(level, pos).is_some_and(|s| s == "minecraft:water[level=0]");
+        // An item can only place its own block here, so `on_place` makes it a belt funnel.
+        PLACING.set(Some((pos, placed)));
+        let parent = FunnelState {
+            belt: None,
+            extracting: !sneaking,
+            ..placed
+        };
+        Some(level.block_state_id(&parent.state_string()))
+    }
+
+    fn on_place(&self, level: &mut dyn LevelWriteHost, event: &mut OnPlaceEvent) -> Flow {
+        let pos = [event.pos.x, event.pos.y, event.pos.z];
+        let name = |state| level.state_string(state).unwrap_or_default();
+        let (Some(new), None) = (
+            FunnelState::from_state(&name(event.state)),
+            FunnelState::from_state(&name(event.old)),
+        ) else {
+            return Flow::Continue;
+        };
+        let chosen = PLACING.take().filter(|(at, s)| *at == pos && s.facing == new.facing);
+        let belt = match chosen {
+            Some((_, placed)) => placed,
+            None => new.update(support_at(level, below(pos))),
+        };
+        if let Some(state) = level
+            .block_state_id(&belt.state_string())
+            .filter(|_| new.belt.is_none() && belt.belt.is_some())
+        {
+            level.set_block(pos, state, BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS);
+        }
+        Flow::Continue
+    }
+
+    fn update_shape(
+        &self,
+        level: &mut dyn LevelTicksHost,
+        event: &mut UpdateShapeEvent,
+    ) -> Option<BlockState> {
+        let old = FunnelState::from_state(&level.state_string(event.state)?)?;
+        if old.belt.is_none() && event.direction != Direction::Down {
+            return None;
+        }
+        let pos = [event.pos.x, event.pos.y, event.pos.z];
+        let support = if event.direction == Direction::Down {
+            level
+                .state_string(event.neighbour)
+                .map_or(Support::None, |s| Support::from_state(&s))
+        } else {
+            support_at(level, below(pos))
+        };
+        let new = old.update(support);
+        (new != old).then(|| level.block_state_id(&new.state_string()))?
+    }
+
+    fn neighbor_changed(&self, level: &mut dyn LevelWriteHost, event: &mut NeighborChangedEvent) {
+        let pos = [event.pos.x, event.pos.y, event.pos.z];
+        level.schedule_block_tick(pos, event.state.block(), 1);
+    }
+
+    fn tick_block(&self, level: &mut dyn LevelWriteHost, event: &mut TickBlockEvent) -> Flow {
+        let pos = [event.pos.x, event.pos.y, event.pos.z];
+        let powered = level.has_neighbor_signal(pos);
+        let old = level
+            .state_string(event.state)
+            .and_then(|s| FunnelState::from_state(&s));
+        if let Some(old) = old.filter(|s| s.powered != powered) {
+            let new = FunnelState { powered, ..old };
+            if let Some(new) = level.block_state_id(&new.state_string()) {
+                level.set_block(pos, new, BlockUpdateFlags::CLIENTS);
+            }
+        }
+        Flow::Cancel
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Inventories
+// ---------------------------------------------------------------------------------------------
+
+enum Place {
+    Container(Capability<dyn ResourceHandler<ItemResource>>),
+    Depot,
+    Basin,
+    Millstone,
+    Belt,
+}
+
+/// What a funnel hangs on, as `InvManipulationBehaviour` reaches it.
+struct Target<'a> {
+    host: &'a mut dyn ServerHost,
+    storage: &'a mut MachineStorage,
+    belts: Option<&'a mut BeltWorld<ItemStack>>,
+    names: &'a HashMap<ItemKey, String>,
+    angle: i32,
+    pos: Pos,
+    place: Place,
+    level: LevelRef,
+    /// Container blocks whose contents moved.
+    changed: Vec<Pos>,
+}
+
+/// `BasinInventory` keeps nine stacks for input and nine for output.
+const BASIN_SLOTS: usize = 9;
+
+impl<'a> Target<'a> {
+    fn find(
+        host: &'a mut dyn ServerHost,
+        level: LevelRef,
+        storage: &'a mut MachineStorage,
+        belts: Option<&'a mut BeltWorld<ItemStack>>,
+        names: &'a HashMap<ItemKey, String>,
+        angle: i32,
+        funnel: Pos,
+        facing: Dir,
+    ) -> Option<Self> {
+        let pos = add(funnel, facing.opposite().vector());
+        let state = block_string(host, level, pos)?;
+        let place = match state.split('[').next().unwrap_or(&state) {
+            "create:depot" => Place::Depot,
+            "create:basin" => Place::Basin,
+            "create:millstone" => Place::Millstone,
+            "create:belt" => {
+                belts.as_ref()?;
+                Place::Belt
+            }
+            _ => Place::Container(level.capability(host, &ITEMS, pos, Some(dir_to_api(facing)))?),
+        };
+        Some(Self {
+            host,
+            storage,
+            belts,
+            names,
+            angle,
+            pos,
+            place,
+            level,
+            changed: Vec::new(),
+        })
+    }
+
+    /// The mod's machines keep items by id only, so stacks with extra data must stay out.
+    fn plain_id(&self, item: &ItemStack) -> Option<String> {
+        let id = self.names.get(&item.item())?;
+        (make_stack(self.host, id, 1).as_ref() == Some(item)).then(|| id.clone())
+    }
+
+    fn held(&self, slot: usize) -> Option<&HeldItem> {
+        match self.place {
+            Place::Depot => self.storage.depots.get(&self.pos),
+            Place::Basin => self.storage.basins.get(&self.pos)?.items.get(slot),
+            Place::Millstone => {
+                let mill = self.storage.millstones.get(&self.pos)?;
+                match slot {
+                    0 => mill.input.as_ref(),
+                    n => mill.outputs.get(n - 1),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Remembers which half of a double chest `slot` is in.
+    fn note_change(&mut self, slot: usize) {
+        let Place::Container(items) = &self.place else {
+            return;
+        };
+        let pos = items.backing(self.host, slot).map_or(self.pos, |b| b.pos);
+        if !self.changed.contains(&pos) {
+            self.changed.push(pos);
+        }
+    }
+
+    fn finish(self) {
+        match self.place {
+            // Committing a transaction saves the container but leaves comparators asleep.
+            Place::Container(_) => {
+                for pos in self.changed {
+                    if let Some(block_entity) = self.host.block_entity(self.level, pos) {
+                        let _ = block_entity.set_changed(self.host);
+                    }
+                }
+            }
+            Place::Depot => {
+                if self.storage.depots.get(&self.pos).is_some_and(|h| h.count == 0) {
+                    self.storage.depots.remove(&self.pos);
+                }
+            }
+            Place::Basin => {
+                if let Some(basin) = self.storage.basins.get_mut(&self.pos) {
+                    basin.items.retain(|h| h.count > 0);
+                }
+            }
+            Place::Millstone => {
+                if let Some(mill) = self.storage.millstones.get_mut(&self.pos) {
+                    mill.outputs.retain(|h| h.count > 0);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Slots<ItemStack> for Target<'_> {
+    fn slots(&mut self) -> usize {
+        match &self.place {
+            Place::Container(items) => items.size(self.host),
+            Place::Depot | Place::Belt => 1,
+            Place::Basin => self
+                .storage
+                .basins
+                .get(&self.pos)
+                .map_or(0, |b| b.items.len())
+                .max(BASIN_SLOTS),
+            Place::Millstone => 10,
+        }
+    }
+
+    fn stack(&mut self, slot: usize) -> Option<Stack<ItemStack>> {
+        match &self.place {
+            Place::Container(items) => {
+                let resource = items.resource(self.host, slot)?;
+                let count = items.amount(self.host, slot);
+                Some(Stack {
+                    maximum: self.host.max_stack_size(resource.item()).unwrap_or(64),
+                    payload: resource.to_stack(1)?,
+                    count,
+                })
+            }
+            Place::Belt => self.belts.as_ref()?.stack_at(self.pos),
+            _ => {
+                let held = self.held(slot).filter(|h| h.count > 0)?;
+                let count = held.count;
+                let stack = to_stack(self.host, &make_stack(self.host, &held.item_id, 1)?)?;
+                Some(Stack { count, ..stack })
+            }
+        }
+    }
+
+    fn take(&mut self, slot: usize, amount: u32, simulate: bool) -> u32 {
+        match &self.place {
+            Place::Container(items) => {
+                let Some(resource) = items.resource(self.host, slot) else {
+                    return 0;
+                };
+                let n = move_items(self.host, simulate, |host, tx| {
+                    items.extract(host, tx, slot, &resource, amount)
+                });
+                if !simulate && n > 0 {
+                    self.note_change(slot);
+                }
+                n
+            }
+            Place::Belt => self
+                .belts
+                .as_mut()
+                .map_or(0, |b| b.extract(self.pos, amount, simulate)),
+            // `MillstoneInventoryHandler`: nothing comes out of the input.
+            Place::Millstone if slot == 0 => 0,
+            _ => {
+                let n = self.held(slot).map_or(0, |h| h.count).min(amount);
+                if !simulate && n > 0 {
+                    let held = match self.place {
+                        Place::Depot => self.storage.depots.get_mut(&self.pos),
+                        Place::Basin => self
+                            .storage
+                            .basins
+                            .get_mut(&self.pos)
+                            .and_then(|b| b.items.get_mut(slot)),
+                        _ => self
+                            .storage
+                            .millstones
+                            .get_mut(&self.pos)
+                            .and_then(|m| m.outputs.get_mut(slot - 1)),
+                    };
+                    if let Some(held) = held {
+                        held.count -= n;
+                    }
+                }
+                n
+            }
+        }
+    }
+
+    fn put(&mut self, slot: usize, stack: &Stack<ItemStack>, simulate: bool) -> u32 {
+        match &self.place {
+            Place::Container(items) => {
+                let resource = ItemResource::of(&stack.payload);
+                let n = move_items(self.host, simulate, |host, tx| {
+                    items.insert(host, tx, slot, &resource, stack.count)
+                });
+                if !simulate && n > 0 {
+                    self.note_change(slot);
+                }
+                n
+            }
+            Place::Belt => self.belts.as_mut().map_or(0, |b| {
+                stack.count - b.insert_item(self.pos, stack.clone(), self.angle, simulate).count
+            }),
+            Place::Depot => {
+                let free = self.held(0).is_none_or(|h| h.count == 0);
+                let Some(id) = self.plain_id(&stack.payload).filter(|_| free) else {
+                    return 0;
+                };
+                let n = stack.count.min(stack.maximum);
+                if !simulate {
+                    self.storage.depots.insert(
+                        self.pos,
+                        HeldItem {
+                            item_id: id,
+                            count: n,
+                        },
+                    );
+                }
+                n
+            }
+            Place::Basin => {
+                let Some(id) = self.plain_id(&stack.payload) else {
+                    return 0;
+                };
+                let items = &mut self.storage.basins.entry(self.pos).or_default().items;
+                let known = items.iter().position(|h| h.count > 0 && h.item_id == id);
+                let empty = items
+                    .iter()
+                    .position(|h| h.count == 0)
+                    .unwrap_or(items.len());
+                if slot >= BASIN_SLOTS || known.unwrap_or(empty) != slot {
+                    return 0;
+                }
+                let have = known.map_or(0, |k| items[k].count);
+                let n = stack.count.min(stack.maximum.saturating_sub(have));
+                if !simulate && n > 0 {
+                    let held = HeldItem {
+                        item_id: id,
+                        count: have + n,
+                    };
+                    match items.get_mut(slot) {
+                        Some(old) => *old = held,
+                        None => items.push(held),
+                    }
+                }
+                n
+            }
+            Place::Millstone => {
+                let Some(id) = self
+                    .plain_id(&stack.payload)
+                    .filter(|id| slot == 0 && recipes::milling_result(id).is_some())
+                else {
+                    return 0;
+                };
+                let mill = self.storage.millstones.entry(self.pos).or_default();
+                let have = mill
+                    .input
+                    .as_ref()
+                    .filter(|h| h.count > 0)
+                    .map(|h| (h.item_id == id, h.count));
+                let n = match have {
+                    Some((false, _)) => 0,
+                    Some((true, c)) => stack.count.min(stack.maximum.saturating_sub(c)),
+                    None => stack.count.min(stack.maximum),
+                };
+                if !simulate && n > 0 {
+                    if have.is_none() {
+                        mill.timer = 100;
+                    }
+                    mill.input = Some(HeldItem {
+                        item_id: id,
+                        count: have.map_or(0, |(_, c)| c) + n,
+                    });
+                }
+                n
+            }
+        }
+    }
+}
+
+/// Runs one container move, undone again when only simulating.
+fn move_items(
+    host: &mut dyn ServerHost,
+    simulate: bool,
+    go: impl FnOnce(&mut dyn ServerHost, &mod_api::Transaction) -> u32,
+) -> u32 {
+    let result = run_transaction(host, |host, tx| {
+        let n = go(host, tx);
+        if simulate { Err(n) } else { Ok(n) }
+    });
+    match result {
+        Ok(n) | Err(n) => n,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Belts and depots feeding funnels
+// ---------------------------------------------------------------------------------------------
+
+/// The inside of `BeltFunnelInteractionHandler.checkForFunnels` for one funnel.
+pub fn feed_from_belt(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    storage: &mut MachineStorage,
+    names: &HashMap<ItemKey, String>,
+    funnels: &mut Funnels,
+    sounds: &mut Vec<Pos>,
+    pos: Pos,
+    stack: &Stack<ItemStack>,
+) -> Option<Stack<ItemStack>> {
+    let funnel = funnels.0.get_mut(&pos)?;
+    if !funnel.passes(stack.payload.item()) {
+        return None;
+    }
+    let (amount, exact) = funnel.state.amount(true, funnel.count, funnel.up_to);
+    let facing = funnel.state.facing;
+    let mut target = Target::find(host, level, storage, None, names, 0, pos, facing)?;
+    let left = take_from_belt(&mut target, stack, amount, exact);
+    target.finish();
+    if left.is_some() {
+        funnel.flap.swing(true);
+        sounds.push(pos);
+    }
+    left
+}
+
+/// `FunnelBlockEntity.handleDirectBeltInput`: only an upward funnel takes what a belt's end
+/// pushes into it.
+pub fn feed_from_belt_end(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    storage: &mut MachineStorage,
+    names: &HashMap<ItemKey, String>,
+    funnels: &Funnels,
+    pos: Pos,
+    stack: &Stack<ItemStack>,
+    simulate: bool,
+) -> Stack<ItemStack> {
+    let open = funnels.get(pos).filter(|f| {
+        f.state.accepts_items() && f.state.facing == Dir::Up && f.passes(stack.payload.item())
+    });
+    if open.is_none() {
+        return stack.clone();
+    }
+    match Target::find(host, level, storage, None, names, 0, pos, Dir::Up) {
+        Some(mut target) => {
+            let left = insert_stacked(&mut target, stack, simulate);
+            target.finish();
+            left
+        }
+        None => stack.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Server tick
+// ---------------------------------------------------------------------------------------------
+
+/// Funnel work of one server tick, applied once the state lock is released.
+#[derive(Default)]
+pub struct FunnelWrites {
+    pub sounds: Vec<Pos>,
+    dropped: Vec<(Pos, ItemStack, [f64; 3], [f64; 3])>,
+    entities: Vec<(EntityRef, Option<ItemStack>)>,
+    filter_sounds: Vec<Pos>,
+    amount_sounds: Vec<Pos>,
+}
+
+/// `FunnelBlockEntity.tick`, `FunnelBlock.entityInside` and `DepotBehaviour.handleBeltFunnelOutput`.
+pub(crate) fn tick_funnels(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    st: &mut CreateState,
+    world_items: &[(EntityRef, ItemStack, [f64; 3])],
+    taken: &mut HashSet<usize>,
+    writes: &mut FunnelWrites,
+) {
+    apply_filter_clicks(host, st, writes);
+    if st.funnels.0.is_empty() {
+        return;
+    }
+    crate::ensure_item_cache(host, st);
+    let CreateState {
+        belts,
+        storage,
+        item_names,
+        belt_random,
+        funnels,
+        ..
+    } = st;
+
+    for (i, (entity, stack, at)) in world_items.iter().enumerate() {
+        if taken.contains(&i) {
+            continue;
+        }
+        let Some(pos) = touched_funnel(funnels, *at) else {
+            continue;
+        };
+        let Some(stack) = to_stack(host, stack) else {
+            continue;
+        };
+        let left = try_insert(host, level, storage, belts, item_names, belt_random, funnels, pos, &stack, writes);
+        if left.count != stack.count {
+            taken.insert(i);
+            writes
+                .entities
+                .push((*entity, to_item(&left).filter(|_| left.count > 0)));
+        }
+    }
+
+    let mut positions: Vec<Pos> = funnels.0.keys().copied().collect();
+    positions.sort_unstable();
+    for pos in positions {
+        let Some(funnel) = funnels.0.get(&pos) else {
+            continue;
+        };
+        let movement = belts.movement(below(pos));
+        let mode = funnel.state.mode(movement);
+        if mode == Mode::TakingFromBelt && movement.is_none() {
+            empty_depot(host, level, storage, belts, item_names, belt_random, funnels, pos, writes);
+        }
+        let Some(funnel) = funnels.0.get_mut(&pos) else {
+            continue;
+        };
+        if mode == Mode::Paused {
+            funnel.cooldown = 0;
+        }
+        if mode == Mode::TakingFromBelt {
+            continue;
+        }
+        if funnel.cooldown > 0 {
+            funnel.cooldown -= 1;
+            continue;
+        }
+        let angle = belt_random.next(360) as i32;
+        let done = match mode {
+            Mode::PushingToBelt => {
+                push_to_belt(host, level, storage, belts, item_names, angle, pos, funnel)
+            }
+            Mode::Extract => {
+                drop_item(host, level, storage, belts, item_names, angle, pos, funnel, writes)
+            }
+            _ => false,
+        };
+        if done {
+            funnel.flap.swing(false);
+            writes.sounds.push(pos);
+            funnel.cooldown = EXTRACTION_TIMER;
+        }
+    }
+}
+
+/// The accepting funnel an item entity is in the mouth of (`FunnelBlock.entityInside`).
+fn touched_funnel(funnels: &Funnels, at: [f64; 3]) -> Option<Pos> {
+    // `Entity.checkInsideBlocks` shrinks the box by 1e-5.
+    let low = [at[0] - 0.125, at[1], at[2] - 0.125].map(|v| (v + 1e-5).floor() as i32);
+    let high = [at[0] + 0.125, at[1] + 0.25, at[2] + 0.125].map(|v| (v - 1e-5).floor() as i32);
+    for x in low[0]..=high[0] {
+        for y in low[1]..=high[1] {
+            for z in low[2]..=high[2] {
+                let pos = [x, y, z];
+                let Some(funnel) = funnels.get(pos).filter(|f| f.state.accepts_items()) else {
+                    continue;
+                };
+                let out = funnel.state.facing.vector();
+                // Past the plane a quarter block behind the centre, on the open side.
+                let depth: f64 = (0..3)
+                    .map(|i| (at[i] - f64::from(pos[i]) - 0.5) * f64::from(out[i]))
+                    .sum();
+                if depth + 0.25 > 0.0 {
+                    return Some(pos);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `AbstractFunnelBlock.tryInsert`.
+#[allow(clippy::too_many_arguments)]
+fn try_insert(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    storage: &mut MachineStorage,
+    belts: &mut BeltWorld<ItemStack>,
+    names: &HashMap<ItemKey, String>,
+    random: &mut BeltRandom,
+    funnels: &mut Funnels,
+    pos: Pos,
+    stack: &Stack<ItemStack>,
+    writes: &mut FunnelWrites,
+) -> Stack<ItemStack> {
+    let Some(funnel) = funnels
+        .0
+        .get_mut(&pos)
+        .filter(|f| f.passes(stack.payload.item()))
+    else {
+        return stack.clone();
+    };
+    let angle = random.next(360) as i32;
+    let facing = funnel.state.facing;
+    let Some(mut target) =
+        Target::find(host, level, storage, Some(belts), names, angle, pos, facing)
+    else {
+        return stack.clone();
+    };
+    let left = insert_stacked(&mut target, stack, false);
+    target.finish();
+    if left.count != stack.count && funnel.state.has_flap() {
+        funnel.flap.swing(true);
+        writes.sounds.push(pos);
+    }
+    left
+}
+
+/// `DepotBehaviour.handleBeltFunnelOutput` for the depot below a pulling funnel.
+#[allow(clippy::too_many_arguments)]
+fn empty_depot(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    storage: &mut MachineStorage,
+    belts: &mut BeltWorld<ItemStack>,
+    names: &HashMap<ItemKey, String>,
+    random: &mut BeltRandom,
+    funnels: &mut Funnels,
+    pos: Pos,
+    writes: &mut FunnelWrites,
+) {
+    let depot = below(pos);
+    let Some(held) = storage.depots.get(&depot).filter(|h| h.count > 0).cloned() else {
+        return;
+    };
+    let Some(stack) = make_stack(host, &held.item_id, held.count).and_then(|s| to_stack(host, &s))
+    else {
+        return;
+    };
+    let left = try_insert(host, level, storage, belts, names, random, funnels, pos, &stack, writes);
+    if left.count == 0 {
+        storage.depots.remove(&depot);
+    } else if let Some(held) = storage.depots.get_mut(&depot) {
+        held.count = left.count;
+    }
+}
+
+/// `FunnelBlockEntity.activateExtractingBeltFunnel`.
+#[allow(clippy::too_many_arguments)]
+fn push_to_belt(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    storage: &mut MachineStorage,
+    belts: &mut BeltWorld<ItemStack>,
+    names: &HashMap<ItemKey, String>,
+    angle: i32,
+    pos: Pos,
+    funnel: &Funnel,
+) -> bool {
+    let facing = funnel.state.facing;
+    let under = below(pos);
+    let on_belt = belts.segment(under).is_some();
+    let probe = |stack: &Stack<ItemStack>| Transported::new(stack.clone(), angle);
+    if !on_belt {
+        let depot = block_string(host, level, under).is_some_and(|s| s.starts_with("create:depot"));
+        if !depot || storage.depots.get(&under).is_some_and(|h| h.count > 0) {
+            return false;
+        }
+    }
+    let (amount, exact) = funnel.state.amount(on_belt, funnel.count, funnel.up_to);
+    // Whether a belt has room doesn't depend on the stack.
+    if on_belt {
+        let Some(any) = funnel_probe(host, names) else {
+            return false;
+        };
+        if !belts.insert_direct(under, &probe(&any), facing, true) {
+            return false;
+        }
+    }
+    let Some(mut target) =
+        Target::find(host, level, storage, Some(belts), names, angle, pos, facing)
+    else {
+        return false;
+    };
+    // Depots only hold plain items here.
+    let plain: Option<&HashMap<ItemKey, String>> = (!on_belt).then_some(names);
+    let mut allowed = Vec::new();
+    if plain.is_some() {
+        for slot in 0..target.slots() {
+            if let Some(s) = target.stack(slot) {
+                if target.plain_id(&s.payload).is_some() {
+                    allowed.push(s.payload);
+                }
+            }
+        }
+    }
+    let stack = extract(
+        &mut target,
+        |s| funnel.passes(s.payload.item()) && (on_belt || allowed.contains(&s.payload)),
+        exact,
+        amount,
+        false,
+    );
+    target.finish();
+    let Some(stack) = stack else { return false };
+    if on_belt {
+        belts.insert_direct(under, &probe(&stack), facing, false);
+    } else if let Some(id) = names.get(&stack.payload.item()) {
+        storage.depots.insert(
+            under,
+            HeldItem {
+                item_id: id.clone(),
+                count: stack.count,
+            },
+        );
+    }
+    true
+}
+
+fn funnel_probe(host: &dyn Host, names: &HashMap<ItemKey, String>) -> Option<Stack<ItemStack>> {
+    let id = names.values().next()?;
+    to_stack(host, &make_stack(host, id, 1)?)
+}
+
+/// `FunnelBlockEntity.activateExtractor`.
+#[allow(clippy::too_many_arguments)]
+fn drop_item(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    storage: &mut MachineStorage,
+    belts: &mut BeltWorld<ItemStack>,
+    names: &HashMap<ItemKey, String>,
+    angle: i32,
+    pos: Pos,
+    funnel: &mut Funnel,
+    writes: &mut FunnelWrites,
+) -> bool {
+    let facing = funnel.state.facing;
+    // `getEntityOverflowScanningArea`
+    let mut low = pos.map(f64::from);
+    let high = low.map(|v| v + 1.0);
+    if facing != Dir::Up {
+        low[1] -= 1.0;
+    }
+    if let Some(last) = funnel.last_observed {
+        let blocking = last.is_alive(host) == Some(true)
+            && last.bounding_box(host).is_some_and(|[a, b]| {
+                (0..3).all(|i| a[i] < high[i] && b[i] > low[i])
+            });
+        if blocking {
+            return false;
+        }
+        funnel.last_observed = None;
+    }
+    let (amount, exact) = funnel.state.amount(false, funnel.count, funnel.up_to);
+    let mut run = |host: &mut dyn ServerHost, simulate: bool| {
+        let mut target =
+            Target::find(host, level, storage, Some(belts), names, angle, pos, facing)?;
+        let stack = extract(
+            &mut target,
+            |s| funnel.passes(s.payload.item()),
+            exact,
+            amount,
+            simulate,
+        );
+        target.finish();
+        stack
+    };
+    if run(host, true).is_none() {
+        return false;
+    }
+    let blocker = level
+        .entities_in(host, low, high)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|e| host.item_entity(*e).is_some());
+    if let Some(blocker) = blocker {
+        funnel.last_observed = Some(blocker);
+        return false;
+    }
+    let Some(stack) = run(host, false).and_then(|s| to_item(&s)) else {
+        return false;
+    };
+    let vertical = facing.axis() == Axis::Y;
+    let up = facing == Dir::Up;
+    let reach = match (vertical, up) {
+        (true, true) => 0.15,
+        (true, false) => 0.5,
+        _ => 0.25,
+    };
+    let out = facing.vector();
+    let mut at: [f64; 3] =
+        std::array::from_fn(|i| f64::from(pos[i]) + 0.5 + f64::from(out[i]) * reach);
+    if !vertical {
+        at[1] -= 0.45;
+    }
+    let motion = [0.0, if up { 4.0 / 16.0 } else { 0.0 }, 0.0];
+    writes.dropped.push((pos, stack, at, motion));
+    true
+}
+
+pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: FunnelWrites) {
+    let centre = |pos: Pos| pos.map(|v| f64::from(v) + 0.5);
+    for (entity, left) in writes.entities {
+        match left {
+            None => {
+                let _ = entity.discard(host);
+            }
+            Some(stack) => {
+                if let Some(item) = host.item_entity(entity) {
+                    let _ = item.set_stack(host, stack);
+                }
+            }
+        }
+    }
+    for (pos, stack, at, motion) in writes.dropped {
+        let spawned = level.spawn_item_with_motion(host, at[0], at[1], at[2], stack, motion, 10);
+        if let (Ok(Some(entity)), Ok(mut st)) = (spawned, state().lock()) {
+            if let Some(funnel) = st.funnels.0.get_mut(&pos) {
+                funnel.last_observed = Some(entity);
+            }
+        }
+    }
+    for pos in writes.sounds {
+        play_flap(host, level, pos);
+    }
+    let item_frame = "minecraft:entity.item_frame.add_item";
+    let xylophone = "minecraft:block.note_block.iron_xylophone";
+    for pos in writes.filter_sounds {
+        let _ = level.play_sound(host, item_frame, centre(pos), SoundSource::Blocks, 0.25, 0.1);
+    }
+    for pos in writes.amount_sounds {
+        let _ = level.play_sound(host, item_frame, centre(pos), SoundSource::Blocks, 0.25, 2.0);
+        let _ = level.play_sound(host, xylophone, centre(pos), SoundSource::Blocks, 0.03, 1.125);
+    }
+}
+
+/// `AllSoundEvents.FUNNEL_FLAP`.
+fn play_flap(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) {
+    let at = pos.map(|v| f64::from(v) + 0.5);
+    for (sound, volume, pitch) in [
+        ("minecraft:entity.item_frame.rotate_item", 0.125, 1.5),
+        ("minecraft:block.wool.break", 0.0425, 0.75),
+    ] {
+        let _ = level.play_sound(host, sound, at, SoundSource::Blocks, volume, pitch);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Clicks
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FunnelClick {
+    /// On the filter slot: a short click sets the filter, holding opens the amount board.
+    Filter,
+    Wrench,
+    Dismantle,
+    Insert,
+}
+
+/// Decided the same way on both sides.
+pub fn classify(
+    state: &str,
+    pos: Pos,
+    held: Option<&str>,
+    sneaking: bool,
+    face: Dir,
+    hit: [f64; 3],
+) -> Option<FunnelClick> {
+    let funnel = FunnelState::from_state(state)?;
+    let local = std::array::from_fn(|i| hit[i] - f64::from(pos[i]));
+    if !sneaking && funnel.hits_slot(face, local) {
+        return Some(FunnelClick::Filter);
+    }
+    match held {
+        // `FunnelItem.funnelItemAlwaysPlacesWhenUsed`
+        Some("create:andesite_funnel" | "create:brass_funnel") => None,
+        Some("create:wrench") if sneaking => Some(FunnelClick::Dismantle),
+        Some("create:wrench") => Some(FunnelClick::Wrench),
+        Some("create:mechanical_arm") | None => None,
+        Some(_) if !sneaking && face == funnel.facing && funnel.accepts_items() => {
+            Some(FunnelClick::Insert)
+        }
+        _ => None,
+    }
+}
+
+/// `IWrenchable.onSneakWrenched`: the block goes into the player's inventory.
+pub fn dismantle(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, player: u128) {
+    let creative = host
+        .player(player)
+        .and_then(|p| p.is_creative(host))
+        .unwrap_or(false);
+    let drops = level.destroy_block(host, pos, true, None, true);
+    if let (Ok(Some(drops)), false, Some(p)) = (drops, creative, host.player(player)) {
+        for stack in drops {
+            let _ = p.give_stack(host, stack);
+        }
+    }
+    for sound in ["minecraft:entity.item.pickup", "minecraft:block.netherite_block.hit"] {
+        let at = pos.map(|v| f64::from(v) + 0.5);
+        let _ = level.play_sound(host, sound, at, SoundSource::Blocks, 0.25, 0.75);
+    }
+}
+
+pub fn click_server(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Pos,
+    block: &str,
+    player: u128,
+    held: Option<&ItemStack>,
+    click: FunnelClick,
+) {
+    let Some(old) = FunnelState::from_state(block) else {
+        return;
+    };
+    match click {
+        // With an amount to set, the client tells a short click from holding.
+        FunnelClick::Filter => crate::with_state(host, |host, st| {
+            let above_belt = st.belts.segment(below(pos)).is_some();
+            if st.funnels.get(pos).is_some_and(|f| !f.count_visible(host, above_belt)) {
+                st.pending_filters.push((pos, FilterChange::Item { player }));
+            }
+        }),
+        FunnelClick::Wrench => {
+            let support = block_string(host, level, below(pos))
+                .map_or(Support::None, |s| Support::from_state(&s));
+            let new = old.wrenched(support);
+            if new != old {
+                set_state(host, level, pos, &new.state_string());
+            }
+        }
+        FunnelClick::Dismantle => dismantle(host, level, pos, player),
+        FunnelClick::Insert => {
+            let Some(stack) = held.and_then(|s| to_stack(host, s)) else {
+                return;
+            };
+            let mut writes = FunnelWrites::default();
+            let mut left = stack.clone();
+            crate::with_state(host, |host, st| {
+                crate::ensure_item_cache(host, st);
+                let CreateState {
+                    belts,
+                    storage,
+                    item_names,
+                    belt_random,
+                    funnels,
+                    ..
+                } = st;
+                funnels.set_state(pos, Some(old));
+                left = try_insert(
+                    host, level, storage, belts, item_names, belt_random, funnels, pos, &stack,
+                    &mut writes,
+                );
+            });
+            if left.count != stack.count {
+                if let Some(p) = host.player(player) {
+                    if let Some(slot) = p.selected_slot(host) {
+                        let rest = to_item(&left).filter(|_| left.count > 0);
+                        let _ = p.set_inventory_slot(host, slot as u32, rest);
+                    }
+                }
+            }
+            apply_writes(host, level, writes);
+        }
+    }
+}
+
+/// What the client's value settings handler asks of a filter slot.
+#[derive(Clone, Copy, Debug)]
+pub enum FilterChange {
+    /// `onShortInteract`
+    Item { player: u128 },
+    /// `setValueSettings`
+    Amount { count: u32, up_to: bool },
+    /// A short click on one side of a brass tunnel.
+    TunnelItem { player: u128, side: Dir },
+    TunnelMode(tunnels::Mode),
+}
+
+fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut FunnelWrites) {
+    for (pos, change) in std::mem::take(&mut st.pending_filters) {
+        match change {
+            FilterChange::Item { player } | FilterChange::TunnelItem { player, .. } => {
+                let held = host.player(player).and_then(|p| {
+                    let slot = p.selected_slot(host)? as u32;
+                    let slots = p.inventory_slots(host)?;
+                    Some(slots.into_iter().find(|(i, _)| *i == slot).map(|(_, s)| s))
+                });
+                let Some(held) = held else { continue };
+                let id = held
+                    .as_ref()
+                    .and_then(|s| crate::resolve_item_with_state(host, st, s.item()));
+                // Filter items carry lists that aren't ported, so they must not pass as items.
+                if matches!(
+                    id.as_deref(),
+                    Some(
+                        "create:wrench"
+                            | "create:mechanical_arm"
+                            | "create:filter"
+                            | "create:attribute_filter"
+                            | "create:package_filter"
+                    )
+                ) {
+                    continue;
+                }
+                if let FilterChange::TunnelItem { side, .. } = change {
+                    if let Some(tunnel) = st.tunnels.get_mut(pos).filter(|t| t.has_side(side)) {
+                        tunnel.filters.retain(|(d, _)| *d != side);
+                        tunnel.filters.extend(held.map(|f| (side, f)));
+                        writes.filter_sounds.push(pos);
+                    }
+                    continue;
+                }
+                let Some(funnel) = st.funnels.0.get_mut(&pos) else {
+                    continue;
+                };
+                funnel.filter = held;
+                if !funnel.up_to && funnel.filter.is_some() {
+                    funnel.count = funnel.count.min(funnel.max_count(host));
+                }
+                writes.filter_sounds.push(pos);
+            }
+            FilterChange::TunnelMode(mode) => {
+                if st.tunnels.get(pos).is_some_and(|t| t.mode != mode) {
+                    st.tunnels.set_mode(pos, mode);
+                    writes.amount_sounds.push(pos);
+                }
+            }
+            FilterChange::Amount { count, up_to } => {
+                if let Some(funnel) = st
+                    .funnels
+                    .0
+                    .get_mut(&pos)
+                    .filter(|f| (f.count, f.up_to) != (count, up_to))
+                {
+                    writes.amount_sounds.push(pos);
+                    funnel.count = count.clamp(1, funnel.max_count(host));
+                    funnel.up_to = up_to;
+                }
+            }
+        }
+    }
+}

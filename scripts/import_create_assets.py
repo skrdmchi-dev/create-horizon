@@ -17,6 +17,7 @@ import glob
 import io
 import json
 import os
+import re
 import shutil
 import struct
 import sys
@@ -262,9 +263,281 @@ def find_vanilla_item_dirs():
     return dirs
 
 
+# Create scrolls belts by sliding the UVs through `belt_scroll.png` (AllSpriteShifts.BELT*,
+# BeltVisual). Horizon model instances have no UV offset, so each step is its own model.
+# Keep in sync with `BELT_SCROLL_FRAMES` in src/render.rs.
+BELT_SCROLL_FRAMES = 128
+BELT_FLAT_PARTS = ["start", "middle", "end", "start_bottom", "middle_bottom", "end_bottom"]
+BELT_DIAGONAL_PARTS = ["diagonal_start", "diagonal_middle", "diagonal_end"]
+
+
+def scroll_belt_model(model, texture, shift_px):
+    """Retarget a belt model onto a 16x32 scroll strip, `shift_px` pixels along it."""
+    out = {
+        "parent": model.get("parent", "block/block"),
+        "textures": {"belt": texture, "particle": texture},
+        "elements": [],
+    }
+    for element in model["elements"]:
+        element = dict(element)
+        faces = {}
+        for side, face in element["faces"].items():
+            face = dict(face)
+            u0, v0, u1, v1 = face["uv"]
+            # The strip is twice as tall as the 16x16 original, so v units cover two pixels.
+            face["uv"] = [u0, (v0 + shift_px) / 2, u1, (v1 + shift_px) / 2]
+            face["texture"] = "#belt"
+            faces[side] = face
+        element["faces"] = faces
+        out["elements"].append(element)
+    return out
+
+
+def generate_belt_frames(create_assets: str) -> int:
+    src_dir = os.path.join(create_assets, "models", "block", "belt")
+    out_dir = os.path.join(create_assets, "models", "block", "belt_scroll")
+    written = 0
+    for parts, texture, loop_px in [
+        # BeltVisual.SCROLL_FACTOR_OTHERWISE (1/2) and SCROLL_FACTOR_DIAGONAL (3/8) of 32px
+        (BELT_FLAT_PARTS, "create:block/belt_scroll", 16.0),
+        (BELT_DIAGONAL_PARTS, "create:block/belt_diagonal_scroll", 12.0),
+    ]:
+        for part in parts:
+            src = os.path.join(src_dir, f"{part}.json")
+            with open(src, "r", encoding="utf-8") as f:
+                model = json.load(f)
+            part_dir = os.path.join(out_dir, part)
+            os.makedirs(part_dir, exist_ok=True)
+            for frame in range(BELT_SCROLL_FRAMES):
+                body = scroll_belt_model(model, texture, loop_px * frame / BELT_SCROLL_FRAMES)
+                with open(os.path.join(part_dir, f"{frame}.json"), "w", encoding="utf-8") as f:
+                    json.dump(body, f, separators=(",", ":"))
+                written += 1
+    return written
+
+
+def import_funnels(jar_path: str, create_assets: str) -> int:
+    """Copies the funnel files that are missing here; existing files stay as they are."""
+    wanted = re.compile(
+        r"assets/create/(blockstates/\w+_belt_funnel\.json"
+        r"|models/block/(\w+_belt_funnel_\w+|belt_funnel/\w+|funnel/flap)\.json"
+        r"|textures/block/(funnel/\w+|funnel_open|funnel_closed)\.png(\.mcmeta)?)"
+    )
+    count = 0
+    with zipfile.ZipFile(jar_path) as jar:
+        for name in jar.namelist():
+            if not wanted.fullmatch(name):
+                continue
+            target = os.path.join(create_assets, *name.split("/")[2:])
+            if os.path.exists(target):
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as f:
+                f.write(jar.read(name))
+            count += 1
+    return count
+
+
+def decode_png(data: bytes):
+    """Decodes an 8-bit RGBA or palette PNG into rows of (r, g, b, a)."""
+    i, idat, palette, alpha = 8, bytearray(), b"", b""
+    width = height = kind = 0
+    while i < len(data):
+        size, tag = struct.unpack(">I4s", data[i : i + 8])
+        chunk = data[i + 8 : i + 8 + size]
+        i += 12 + size
+        if tag == b"IHDR":
+            width, height, bits, kind = struct.unpack(">IIBB", chunk[:10])
+            if bits != 8 or kind not in (3, 6):
+                raise ValueError("Only 8-bit RGBA and palette PNGs are supported")
+        elif tag == b"PLTE":
+            palette = chunk
+        elif tag == b"tRNS":
+            alpha = chunk
+        elif tag == b"IDAT":
+            idat += chunk
+    raw = zlib.decompress(bytes(idat))
+    step = 4 if kind == 6 else 1
+    stride = width * step
+    previous, rows = bytearray(stride), []
+    for y in range(height):
+        start = y * (stride + 1)
+        method, line = raw[start], bytearray(raw[start + 1 : start + 1 + stride])
+        for x in range(stride):
+            a = line[x - step] if x >= step else 0
+            b = previous[x]
+            c = previous[x - step] if x >= step else 0
+            nearest = min((a, b, c), key=lambda v: abs(a + b - c - v))
+            line[x] = (line[x] + (0, a, b, (a + b) // 2, nearest)[method]) & 255
+        previous = line
+        if kind == 6:
+            rows.append([tuple(line[x : x + 4]) for x in range(0, stride, 4)])
+        else:
+            rows.append(
+                [(*palette[v * 3 : v * 3 + 3], alpha[v] if v < len(alpha) else 255) for v in line]
+            )
+    return rows
+
+
+def encode_png(rows) -> bytes:
+    def chunk(tag, body):
+        return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body))
+
+    raw = b"".join(b"\0" + bytes(v for pixel in row for v in pixel) for row in rows)
+    header = struct.pack(">IIBBBBB", len(rows[0]), len(rows), 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+# `AllIcons.I_TUNNEL_*`: columns 4 to 10 of the fourth row.
+TUNNEL_MODES = [
+    "split",
+    "forced_split",
+    "round_robin",
+    "forced_round_robin",
+    "prefer_nearest",
+    "randomize",
+    "synchronize",
+]
+
+
+def import_tunnels(jar_path: str, create_assets: str) -> int:
+    """Copies the tunnel and belt casing files, and makes the models Create builds in code:
+    cased belts, connected tunnel tops and distribution mode icons."""
+    copied = re.compile(
+        r"assets/create/(models/block/(belt_tunnel|belt_casing|belt_cover)/\w+\.json"
+        r"|models/block/tunnel/\w+/\w+\.json|blockstates/\w+_tunnel\.json"
+        r"|textures/block/(tunnel/\w+|belt/\w+_belt_casing|\w+_belt_cover)\.png(\.mcmeta)?)"
+    )
+    count = 0
+
+    def write(path, body):
+        nonlocal count
+        target = os.path.join(create_assets, *path.split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "wb") as f:
+            f.write(body if isinstance(body, bytes) else json.dumps(body).encode())
+        count += 1
+
+    with zipfile.ZipFile(jar_path) as jar:
+        for name in jar.namelist():
+            if copied.fullmatch(name):
+                write(name.removeprefix("assets/create/"), jar.read(name))
+            # `BeltModel` swaps the brass casing sprite for the andesite one.
+            casing = re.fullmatch(r"assets/create/models/block/belt_casing/(\w+)\.json", name)
+            if casing:
+                model = json.loads(jar.read(name))
+                model["textures"] = {
+                    key: value.replace("belt/brass_belt_casing", "belt/andesite_belt_casing").replace(
+                        "block/brass_casing", "block/andesite_casing"
+                    )
+                    for key, value in model["textures"].items()
+                }
+                write(f"models/block/belt_casing/andesite/{casing[1]}.json", model)
+        icons = decode_png(jar.read("assets/create/textures/gui/icons.png"))
+
+    # `BeltGenerator`, plus the covers `BeltModel` adds.
+    angle = {"south": 0, "west": 90, "north": 180, "east": 270}
+    parts = [
+        {"when": {"casing": "false"}, "apply": {"model": "create:block/belt/particle"}},
+    ]
+    for facing in angle:
+        negative = facing in ("north", "west")
+        for slope in ("horizontal", "upward", "downward", "vertical", "sideways"):
+            vertical, sideways = slope == "vertical", slope == "sideways"
+            flips = vertical and negative or slope == "downward" or sideways and negative
+            shape = {"upward": "diagonal", "downward": "diagonal", "vertical": "sideways"}
+            x = 90 if vertical else 180 if sideways and negative else 0
+            y = angle[facing] + (180 if slope == "upward" else 0) + (90 if vertical else 0)
+            for part in ("start", "middle", "end", "pulley"):
+                shown = {"start": "end", "end": "start"}.get(part, part) if flips else part
+                for casing, folder in (("brass", ""), ("andesite", "andesite/")):
+                    model = f"create:block/belt_casing/{folder}{shape.get(slope, slope)}_{shown}"
+                    apply = {"model": model}
+                    if x:
+                        apply["x"] = x
+                    if y % 360:
+                        apply["y"] = y % 360
+                    when = {
+                        "casing": "true",
+                        "casing_type": casing,
+                        "facing": facing,
+                        "slope": slope,
+                        "part": part,
+                    }
+                    parts.append({"when": when, "apply": apply})
+    for casing in ("andesite", "brass"):
+        for axis, facings in (("x", "east|west"), ("z", "north|south")):
+            when = {
+                "casing": "true",
+                "casing_type": casing,
+                "covered": "true",
+                "slope": "horizontal",
+                "facing": facings,
+            }
+            model = f"create:block/belt_cover/{casing}_belt_cover_{axis}"
+            parts.append({"when": when, "apply": {"model": model}})
+    write("blockstates/belt.json", {"multipart": parts})
+
+    # `BrassTunnelCTBehaviour`: one quarter of the sheet per set of joined sides.
+    for index in range(4):
+        u, v = index % 2 * 8, index // 2 * 8
+        top = {"uv": [u, v, u + 8, v + 8], "texture": "#top"}
+        model = {
+            "ambientocclusion": False,
+            "textures": {
+                "top": "create:block/tunnel/brass_tunnel_top_connected",
+                "particle": "create:block/brass_block",
+            },
+            "elements": [{"from": [0, 16.02, 0], "to": [16, 16.02, 16], "faces": {"up": top}}],
+        }
+        write(f"models/block/tunnel/brass_tunnel/top_{index}.json", model)
+
+    # The world icon is tinted 0x592424, the screen's cursor icon (0.265625, 0.125, 0).
+    for index, name in enumerate(TUNNEL_MODES):
+        x = (4 + index) * 16
+        icon = [row[x : x + 16] for row in icons[3 * 16 : 4 * 16]]
+
+        def tinted(tint):
+            return encode_png(
+                [[(*(c * t // 255 for c, t in zip(p, tint)), p[3]) for p in row] for row in icon]
+            )
+
+        write(f"textures/block/tunnel_mode/{name}.png", tinted((0x59, 0x24, 0x24)))
+        write(f"textures/gui/sprites/tunnel_mode/{name}.png", tinted((68, 32, 0)))
+        face = {"uv": [0, 0, 16, 16], "texture": "#icon"}
+        texture = f"create:block/tunnel_mode/{name}"
+        model = {
+            "ambientocclusion": False,
+            "textures": {"icon": texture, "particle": texture},
+            "elements": [
+                {"from": [0, 0, 0], "to": [16, 16, 0], "shade": False, "faces": {"north": face}}
+            ],
+        }
+        write(f"models/block/tunnel_mode/{name}.json", model)
+    return count
+
+
 def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if "--belt-frames" in sys.argv[1:]:
+        # Only needs an `assets/` folder that was already imported, not the JAR.
+        n = generate_belt_frames(os.path.join(repo_root, "assets", "create"))
+        print(f"Generated {n} belt scroll models in assets/create/models/block/belt_scroll/")
+        return
     jar_path = find_create_jar(repo_root)
+    if "--funnels" in sys.argv[1:]:
+        n = import_funnels(jar_path, os.path.join(repo_root, "assets", "create"))
+        print(f"Imported {n} missing funnel files")
+        return
+    if "--tunnels" in sys.argv[1:]:
+        n = import_tunnels(jar_path, os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote {n} tunnel and belt casing files")
+        return
     assets_root = os.path.join(repo_root, "assets")
     create_assets = os.path.join(assets_root, "create")
 
@@ -468,6 +741,8 @@ def main():
         with open(os.path.join(out_items, f"{name}.json"), "w", encoding="utf-8") as f:
             json.dump(model, f, separators=(",", ":"))
     print(f"  Generated {len(items)} 3D extruded item/ore models + 4 fluid surface models")
+    print(f"  Generated {generate_belt_frames(create_assets)} belt scroll models")
+    print(f"  Wrote {import_tunnels(jar_path, create_assets)} tunnel and belt casing files")
     print("Done! You can now build with `horizon-launcher native-build . ...`")
 
 

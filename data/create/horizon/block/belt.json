@@ -42,6 +42,16 @@
     },
     "waterlogged": {
       "type": "boolean"
+    },
+    "casing_type": {
+      "type": "enum",
+      "values": [
+        "andesite",
+        "brass"
+      ]
+    },
+    "covered": {
+      "type": "boolean"
     }
   },
   "default_state": {
@@ -49,7 +59,9 @@
     "slope": "horizontal",
     "part": "start",
     "casing": "false",
-    "waterlogged": "false"
+    "waterlogged": "false",
+    "casing_type": "brass",
+    "covered": "false"
   },
   "shapes": {
     "properties": [

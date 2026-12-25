@@ -2,6 +2,7 @@ use mod_api::{DrawContext, ScreenView, WorldDepth, WorldDrawContext, WorldQuad};
 
 use crate::engine::kinetics::{Axis, Pos};
 use crate::engine::placement::Direction as Dir;
+use crate::tunnels::Mode;
 
 const SPRITE_A: &str = "create:gui/value_settings";
 const SPRITE_B: &str = "create:value_settings";
@@ -38,9 +39,97 @@ impl Setting {
         if self.row == 0 { -mag } else { mag }
     }
 
-    pub fn formatted(self) -> String {
+    pub fn formatted(self, board: Board) -> String {
+        if board == Board::Tunnel {
+            return Mode::from_index(self.value).label().to_owned();
+        }
+        if let Board::Filter { max } = board {
+            // `FilteringBehaviour.formatValue`
+            return match self.row {
+                0 if self.value == max => "Any".to_owned(),
+                0 => format!("≤{}", self.value.max(1)),
+                _ => format!("={}", self.value.max(1)),
+            };
+        }
         let arrow = if self.row == 0 { "↺" } else { "↻" };
         format!("{}{}", self.value.clamp(1, 256), arrow)
+    }
+}
+
+/// `ValueSettingsBoard`: what the open screen edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Board {
+    Motor,
+    Controller,
+    /// `FilteringBehaviour.createBoard`, up to the filter's stack size.
+    Filter { max: i32 },
+    /// `ScrollOptionBehaviour.createBoard` of a brass tunnel: icons instead of rows.
+    Tunnel,
+}
+
+impl Board {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Motor => "Generated Speed in RPM",
+            Self::Controller => "Targeted Speed in RPM",
+            Self::Filter { .. } => "Extracted Amount",
+            Self::Tunnel => "Distribution Method",
+        }
+    }
+
+    fn rows(self) -> &'static [&'static str] {
+        match self {
+            Self::Filter { .. } => &["Up to", "Exactly"],
+            Self::Tunnel => &["Select"],
+            _ => &["↺", "↻"],
+        }
+    }
+
+    /// `ValueSettingsScreen.iconMode`
+    fn icons(self) -> bool {
+        self == Self::Tunnel
+    }
+
+    pub fn max(self) -> i32 {
+        match self {
+            Self::Filter { max } => max,
+            Self::Tunnel => Mode::ALL.len() as i32 - 1,
+            _ => 256,
+        }
+    }
+
+    pub fn milestone(self) -> i32 {
+        match self {
+            Self::Filter { .. } => 16,
+            Self::Tunnel => 1,
+            _ => 32,
+        }
+    }
+
+    fn scale(self) -> i32 {
+        if self.max() > 128 { 1 } else { 2 }
+    }
+
+    fn milestones(self) -> i32 {
+        self.max() / self.milestone() + 1
+    }
+
+    pub fn pitch(self, value: i32) -> f32 {
+        1.15 + (value as f32 / self.max() as f32) * (1.5 - 1.15)
+    }
+
+    /// The lowest value the board can be left on.
+    fn min(self) -> i32 {
+        i32::from(self != Self::Tunnel)
+    }
+
+    /// `ValueSettingsScreen.mouseScrolled` for the filter and tunnel boards.
+    pub fn scrolled(self, from: Setting, up: bool, fast: bool) -> Setting {
+        let step = if fast { self.milestone() } else { 1 };
+        Setting {
+            value: (from.value + if up { step } else { -step }).clamp(self.min(), self.max()),
+            ..from
+        }
     }
 }
 
@@ -54,7 +143,9 @@ pub struct Holding {
 #[derive(Clone, Copy, Debug)]
 pub struct Panel {
     pub pos: Pos,
-    pub is_controller: bool,
+    pub board: Board,
+    /// Width of the row labels, known once the screen has been drawn.
+    pub label_width: f32,
     pub ticks: u32,
     pub hovered: Setting,
     pub sound_cooldown: u8,
@@ -81,12 +172,15 @@ pub struct LastAimedMotor {
 #[derive(Default)]
 pub struct ValueUiState {
     pub holding: Option<Holding>,
+    /// A funnel filter slot being clicked, and for how many ticks.
+    pub filter_hold: Option<(Pos, u8)>,
     pub panel: Option<Panel>,
     pub close_requested: bool,
     pub last_motor: Option<LastAimedMotor>,
 }
 
 struct Layout {
+    board: Board,
     x: i32,
     y: i32,
     label: i32,
@@ -96,13 +190,14 @@ struct Layout {
 }
 
 impl Layout {
-    fn from_size(sw: f32, sh: f32, label_w: f32) -> Self {
-        let label = label_w.max(10.0) as i32;
-        // Exact motor_value_ui.rs layout for max=256, milestone=32, scale=1, milestone_size=4
-        let bar = 257 + 1 + 9 * 4; // 294px
+    fn from_size(sw: f32, sh: f32, label_w: f32, board: Board) -> Self {
+        let label = if board.icons() { -18 } else { label_w.max(10.0) as i32 };
+        // `ValueSettingsScreen.init`, with a milestone size of 4
+        let bar = (board.max() + 1) * board.scale() + 1 + board.milestones() * 4;
         let width = label + 14 + bar + 10;
-        let height = 2 * 11; // 22px
+        let height = board.rows().len() as i32 * 11;
         Self {
+            board,
             x: (sw as i32 - width) / 2,
             y: (sh as i32 - height) / 2,
             label,
@@ -112,51 +207,47 @@ impl Layout {
         }
     }
 
-    fn compute(draw: &dyn DrawContext) -> Self {
+    fn compute(draw: &dyn DrawContext, board: Board) -> Self {
         let [sw, sh] = draw.size();
-        let label = draw
-            .text_width("↺")
-            .max(draw.text_width("↻"))
-            .max(10.0);
-        Self::from_size(sw, sh, label)
+        let label = board.rows().iter().map(|r| draw.text_width(r)).fold(10.0, f32::max);
+        Self::from_size(sw, sh, label, board)
     }
 
     fn coordinate(&self, s: Setting) -> [f32; 2] {
-        let val = s.value.clamp(0, 256);
+        let val = s.value.clamp(0, self.board.max());
+        let y = (self.y + s.row * 11 + 5) as f32;
+        if matches!(self.board, Board::Filter { .. } | Board::Tunnel) {
+            // `getCoordinateOfValue`
+            let interval = self.board.milestone();
+            let mut x = (self.x + self.label + 18) as f32
+                + ((val.max(1) - 1) / interval * 4 + val * self.board.scale()) as f32
+                + 1.5;
+            if val % interval == 0 {
+                x += 2.0;
+            }
+            if val > 0 {
+                x += 4.0;
+            }
+            return [x, y];
+        }
         let milestones = val / 32;
         let x = self.x + self.label + 18 + val + milestones * 4 + 3;
-        let y = self.y + s.row * 11 + 5;
-        [x as f32, y as f32]
+        [x as f32, y]
     }
 
     fn closest(&self, mouse: [f32; 2], shift: bool) -> Setting {
-        let row = if mouse[1] < (self.y + 11) as f32 { 0 } else { 1 };
-        let mut best_dist = f32::MAX;
-        let mut best_val = 1;
-        if shift {
-            for m in 0..=8 {
-                let candidate = (m * 32).max(1);
-                let cx = self.coordinate(Setting { row, value: candidate })[0];
-                let d = (cx - mouse[0]).abs();
-                if d < best_dist {
-                    best_dist = d;
-                    best_val = candidate;
-                }
-            }
-        } else {
-            for v in 1..=256 {
-                let cx = self.coordinate(Setting { row, value: v })[0];
-                let d = (cx - mouse[0]).abs();
-                if d < best_dist {
-                    best_dist = d;
-                    best_val = v;
-                }
+        let one_row = self.board.rows().len() == 1;
+        let row = i32::from(!one_row && mouse[1] >= (self.y + 11) as f32);
+        let step = if shift { self.board.milestone() } else { 1 };
+        let mut best = (f32::MAX, self.board.min());
+        for i in 0..=self.board.max() / step {
+            let value = (i * step).max(self.board.min());
+            let d = (self.coordinate(Setting { row, value })[0] - mouse[0]).abs();
+            if d < best.0 {
+                best = (d, value);
             }
         }
-        Setting {
-            row,
-            value: best_val,
-        }
+        Setting { row, value: best.1 }
     }
 }
 
@@ -228,7 +319,7 @@ fn draw_frame_border(draw: &mut dyn DrawContext, x: i32, y: i32, w: i32, h: i32)
 /// Synchronize `panel.hovered` directly from `ScreenView` (e.g. on fast mouse release before
 /// the next render frame, so quick flicks and `horizon-ctl drag-at` always confirm exact RPM!).
 pub fn sync_hovered_from_screen(panel: &mut Panel, screen: &ScreenView<'_>, shift: bool) {
-    let l = Layout::from_size(screen.rect[2], screen.rect[3], 10.0);
+    let l = Layout::from_size(screen.rect[2], screen.rect[3], panel.label_width, panel.board);
     let init = *panel.initial_mouse.get_or_insert(screen.mouse);
     if !panel.cursor_moved {
         let dx = screen.mouse[0] - init[0];
@@ -242,21 +333,22 @@ pub fn sync_hovered_from_screen(panel: &mut Panel, screen: &ScreenView<'_>, shif
     }
 }
 
-/// Exact 1:1 Create hover prompt (`00:03-00:13` of the reference video:
-/// `y = sh - 75 - 24` from `motor_value_ui.rs` line 1148, cleanly above the hotbar!).
-pub fn draw_hover_prompt(draw: &mut dyn DrawContext, is_controller: bool) {
+/// `ValueSettingsClient.render`: a title and tips centred above the hotbar.
+pub fn draw_hover_tip(draw: &mut dyn DrawContext, lines: &[&str]) {
     let [sw, sh] = draw.size();
-    let title = if is_controller {
-        "Targeted Speed in RPM"
-    } else {
-        "Generated Speed in RPM"
-    };
-    let sub = "Click and hold to edit";
-    let tw = draw.text_width(title);
-    let sw_sub = draw.text_width(sub);
-    let cy = (sh - 99.0).max(sh * 0.5 + 24.0);
-    draw.text(title, [(sw - tw) * 0.5, cy], LABEL, true);
-    draw.text(sub, [(sw - sw_sub) * 0.5, cy + 12.0], 0xFFFF_FFFF, true);
+    let mut y = sh - 75.0 - 12.0 * lines.len() as f32;
+    y = y.max(sh * 0.5 + 24.0);
+    for (i, line) in lines.iter().enumerate() {
+        let color = if i == 0 { LABEL } else { 0xFFFF_FFFF };
+        let width = draw.text_width(line);
+        draw.text(line, [(sw - width) * 0.5, y], color, true);
+        y += 12.0;
+    }
+}
+
+pub fn draw_hover_prompt(draw: &mut dyn DrawContext, is_controller: bool) {
+    let board = if is_controller { Board::Controller } else { Board::Motor };
+    draw_hover_tip(draw, &[board.title(), "Click and hold to edit"]);
 }
 
 /// Exact 1:1 Create 6.0.10 `ValueSettingsScreen` (`00:13-00:28` of the reference video!).
@@ -268,22 +360,25 @@ pub fn draw_screen(
     shift: bool,
 ) -> Option<f32> {
     let [sw, sh] = draw.size();
-    let l = Layout::compute(draw);
+    let board = panel.board;
+    let l = Layout::compute(draw, board);
+    panel.label_width = l.label as f32;
     let partial = screen.partial_tick;
-    let extra_height = 33;
+    let extra_height = if board.icons() { 46 } else { 33 };
 
     // Subtle full-screen darken fade over 20 ticks
     let shade = (80.0 * ((panel.ticks as f32 + partial) / 20.0).min(1.0)) as u32;
     let dim_col = (shade << 24) | 0x0010_1010;
     draw.fill([0.0, 0.0, sw, sh], dim_col);
 
-    let title = if panel.is_controller {
-        "Targeted Speed in RPM"
-    } else {
-        "Generated Speed in RPM"
-    };
+    let title = board.title();
     let tip = "Release Right Button to Confirm";
-    let fattest = draw.text_width(title).max(draw.text_width(tip)) as i32;
+    let mut fattest = draw.text_width(title).max(draw.text_width(tip)) as i32;
+    if board.icons() {
+        for mode in Mode::ALL {
+            fattest = fattest.max(draw.text_width(mode.label()) as i32);
+        }
+    }
     let fat_offset = (fattest + 10 - (l.width + 13)).max(0) / 2;
     let bg_width = (l.width + 13).max(fattest + 10);
     let fade = ((panel.ticks as f32 + partial) / 4.0).clamp(0.0, 1.0);
@@ -342,12 +437,16 @@ pub fn draw_screen(
     );
 
     // 2 rows (CCW = 0, CW = 1) + milestone ticks every 32 RPM
-    for row in 0..2 {
+    for (row, name) in board.rows().iter().enumerate() {
+        let row = row as i32;
         let y = l.y + row * 11;
         let bar_x = l.x + l.label + 18;
-        draw_crop(draw, [0, 31], [l.x - 4, y], [l.label + 8, 11], LABEL);
         let mut w_off = 0;
-        while w_off < l.bar {
+        if !board.icons() {
+            draw_crop(draw, [0, 31], [l.x - 4, y], [l.label + 8, 11], LABEL);
+            draw.text(name, [l.x as f32, (y + 1) as f32], TEXT_DARK, false);
+        }
+        while !board.icons() && w_off < l.bar {
             draw_crop(
                 draw,
                 [7, 0],
@@ -357,16 +456,17 @@ pub fn draw_screen(
             );
             w_off += 248;
         }
-        let arrow = if row == 0 { "↺" } else { "↻" };
-        draw.text(arrow, [l.x as f32, (y + 1) as f32], TEXT_DARK, false);
-        let spacing = 4 + 32; // milestone_size + milestone * scale
-        for m in 0..=8 {
-            draw_crop(draw, [0, 0], [bar_x + m * spacing, y + 1], [7, 8], MILESTONE);
+        let spacing = 4 + board.milestone() * board.scale();
+        for m in 0..board.milestones() {
+            let (source, size) = if board.icons() { ([75, 14], [13, 8]) } else { ([0, 0], [7, 8]) };
+            draw_crop(draw, source, [bar_x + m * spacing, y + 1], size, MILESTONE);
         }
     }
 
     // Left direction buttons border
-    draw_frame_border(draw, l.x - 7, l.y - 3, l.label + 14, l.height + 5);
+    if !board.icons() {
+        draw_frame_border(draw, l.x - 7, l.y - 3, l.label + 14, l.height + 5);
+    }
 
     // Live interactive cursor pill: stay on the motor's current RPM until the user
     // actually moves the mouse >= 3px (prevents instant snap on open in `vid_current.mp4` 00:14!).
@@ -382,7 +482,7 @@ pub fn draw_screen(
     let hovered = if panel.ticks >= 1 && panel.cursor_moved {
         let h = l.closest(screen.mouse, shift);
         if panel.hovered != h && panel.sound_cooldown == 0 {
-            sound_pitch = Some(1.15 + (h.value as f32 / 256.0) * (1.5 - 1.15));
+            sound_pitch = Some(board.pitch(h.value));
             panel.sound_cooldown = 1;
         }
         panel.hovered = h;
@@ -392,7 +492,21 @@ pub fn draw_screen(
     };
 
     let coord = l.coordinate(hovered);
-    let label = hovered.formatted();
+    let label = hovered.formatted(board);
+    if board.icons() {
+        // `VALUE_SETTINGS_CURSOR_ICON` with the option's icon, and its name below the bar.
+        let (x, y) = (coord[0] as i32 - 19 / 2, coord[1] as i32 - 7);
+        draw_crop(draw, [0, 44], [x - 2, y - 3], [22, 20], CURSOR);
+        let icon = format!("create:tunnel_mode/{}", Mode::from_index(hovered.value).icon());
+        let at = [(x + 1) as f32, (y - 1) as f32, 16.0, 16.0];
+        draw.sprite(&icon, [0.0, 0.0, 16.0, 16.0], at, None);
+        if fade_width > fattest {
+            let x = l.x - 11 - fat_offset + (bg_width - draw.text_width(&label) as i32) / 2;
+            let y = l.y + l.height + extra_height - 40;
+            draw.text(&label, [x as f32, y as f32], 0xFFFB_DC7D, false);
+        }
+        return sound_pitch;
+    }
     let cursor_width = ((draw.text_width(&label) as i32) / 2) * 2 + 5;
     let cx = coord[0] as i32 - cursor_width / 2;
     let cy = coord[1] as i32 - 7;
@@ -473,7 +587,7 @@ pub fn hit_value_box(pos: Pos, target: ValueBoxTarget, side: Dir, hit_point: [f6
 }
 
 /// Crisp 5x7 Minecraft-style bitmap glyph rows (bit 4 = leftmost pixel, bit 0 = rightmost pixel).
-fn glyph_5x7(ch: char) -> [u8; 7] {
+pub fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch {
         '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
         '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
@@ -485,6 +599,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
         '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
         '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        '*' => [0b10100, 0b01000, 0b10100, 0b00000, 0b00000, 0b00000, 0b00000],
         '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
         _ => [0; 7],
     }

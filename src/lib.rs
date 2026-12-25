@@ -1,4 +1,11 @@
+mod belt_hooks;
+mod belts;
 mod engine;
+mod frame_clock;
+mod funnel_hooks;
+mod funnels;
+mod tunnel_hooks;
+mod tunnels;
 mod goggles_hud;
 mod placement_helpers;
 mod recipes;
@@ -19,12 +26,13 @@ use mod_api::{
     BlockChangedEvent, BlockMetadata, BlockPart, BlockState, BlockUpdateFlags, ClientHost,
     ClientResourcesReloadedEvent, ClientSetupEvent, ClientTickPostEvent, CrosshairTarget,
     Direction, Flow, Hand, Hooks, Host, HostSide, Identifier, InteractionResult, ItemKey,
-    ItemStack, KeyMappingPreEvent, LevelHost, LivingEquipmentChangeEvent, LogicalSide,
+    ItemStack, KeyMappingPreEvent, LevelDimension, LevelHost, LivingEquipmentChangeEvent,
+    LogicalSide,
     MouseButtonPreEvent, ParticleKey, ParticleOptions, PlacementSource, Registrar,
     RegistrationContext, RenderGuiPostEvent, RightClickBlockEvent, RightClickItemEvent,
     ScreenClosingEvent, ScreenMouseButtonReleasedPreEvent, ScreenMouseScrolledPreEvent,
     ScreenRenderPostEvent, ServerHost, ServerTickEvent, SoundPlay, SoundSource,
-    StandaloneModelsEvent, StateForPlacementEvent, SubmitCustomGeometryEvent,
+    StandaloneModelsEvent, StateForPlacementEvent, SubmitCustomGeometryEvent, WorldRenderView,
 };
 
 use goggles_hud::GogglesHudState;
@@ -77,11 +85,110 @@ struct CreateState {
     pending_item_particles: Vec<([f64; 3], String, u32, bool)>,
     /// Queued directional fan / spout particles `(pos, vel, kind)` (`0`=cloud, `1`=splash, `2`=flame, `3`=smoke, `4`=soul_flame)
     pending_env_particles: Vec<([f64; 3], [f64; 3], u8)>,
+    belts: belts::BeltWorld<ItemStack>,
+    belt_random: belt_hooks::BeltRandom,
+    /// First shaft picked with a Belt Connector, per player.
+    belt_first: HashMap<u128, [i32; 3]>,
+    dust_particle_key: Option<ParticleKey>,
+    funnels: funnel_hooks::Funnels,
+    tunnels: tunnels::Tunnels<ItemStack>,
+    /// Blocks changed since the last server tick, for tunnels and belt covers beside them.
+    changed_blocks: Vec<[i32; 3]>,
+    /// Stacks that broken brass tunnels were distributing.
+    dropped_stacks: Vec<([i32; 3], engine::transport::Stack<ItemStack>)>,
+    /// Filter slot changes made on the client, applied by the next server tick.
+    pending_filters: Vec<([i32; 3], funnel_hooks::FilterChange)>,
+    server_clock: frame_clock::ServerClock,
+    smooth_time: frame_clock::SmoothTime,
 }
 
 fn state() -> &'static Mutex<CreateState> {
     static STATE: OnceLock<Mutex<CreateState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(CreateState::default()))
+}
+
+impl CreateState {
+    /// `ValueSettingsClient.startInteractionWith`, for a filter slot with an amount to set.
+    fn start_filter_hold(&mut self, host: &dyn mod_api::Host, pos: [i32; 3]) {
+        let above_belt = self.belts.segment([pos[0], pos[1] - 1, pos[2]]).is_some();
+        let has_amount = self
+            .funnels
+            .get(pos)
+            .is_some_and(|f| f.count_visible(host, above_belt));
+        if has_amount && self.value_ui.filter_hold.is_none() {
+            self.value_ui.filter_hold = Some((pos, 0));
+        }
+    }
+
+    /// Applies what the value settings screen was left on.
+    fn confirm_panel(&mut self, panel: Panel) {
+        if let value_settings::Board::Filter { .. } = panel.board {
+            let change = funnel_hooks::FilterChange::Amount {
+                count: panel.hovered.value.max(1) as u32,
+                up_to: panel.hovered.row == 0,
+            };
+            self.pending_filters.push((panel.pos, change));
+        } else if panel.board == value_settings::Board::Tunnel {
+            let mode = tunnels::Mode::from_index(panel.hovered.value);
+            self.pending_filters.push((panel.pos, funnel_hooks::FilterChange::TunnelMode(mode)));
+        } else {
+            self.kinetics.set_motor_rpm(panel.pos, panel.hovered.to_rpm());
+            self.kinetics.recompute();
+        }
+    }
+}
+
+/// The funnel whose filter slot is under the crosshair.
+fn aimed_filter_slot(host: &dyn ClientHost) -> Option<([i32; 3], funnels::FunnelState)> {
+    let CrosshairTarget::Block {
+        pos, hit, state, ..
+    } = host.crosshair_target()?
+    else {
+        return None;
+    };
+    let funnel = funnels::FunnelState::from_state(&host.block_state_string(state)?)?;
+    let pos = [pos.x, pos.y, pos.z];
+    let local = std::array::from_fn(|i| hit.point[i] - f64::from(pos[i]));
+    funnel
+        .hits_slot(Dir::from_vector(hit.face)?, local)
+        .then_some((pos, funnel))
+}
+
+/// The tunnel slot under the crosshair.
+fn aimed_tunnel_slot(host: &dyn ClientHost) -> Option<([i32; 3], tunnel_hooks::TunnelClick)> {
+    let CrosshairTarget::Block {
+        pos, hit, state: block, ..
+    } = host.crosshair_target()?
+    else {
+        return None;
+    };
+    let tunnel = tunnels::TunnelState::from_state(&host.block_state_string(block)?)?;
+    let pos = [pos.x, pos.y, pos.z];
+    let distributes =
+        state().lock().ok()?.tunnels.get(pos).is_some_and(|t| t.has_distribution());
+    let local = std::array::from_fn(|i| hit.point[i] - f64::from(pos[i]));
+    let slot =
+        tunnel_hooks::aimed_slot(tunnel, distributes, Dir::from_vector(hit.face)?, local)?;
+    Some((pos, slot))
+}
+
+/// Runs `f` with the state locked and the host writable, then handles the block changes `f` caused.
+fn with_state(
+    host: &mut dyn ServerHost,
+    f: impl FnOnce(&mut dyn ServerHost, &mut CreateState),
+) {
+    funnel_hooks::begin_deferring();
+    if let Ok(mut st) = state().lock() {
+        f(host, &mut st);
+    }
+    finish_deferring(host);
+}
+
+fn finish_deferring(host: &dyn ServerHost) {
+    use mod_api::HostBlockStates;
+    for (dimension, pos, old, new) in funnel_hooks::end_deferring() {
+        apply_block_change(&host.block_states(), dimension, pos, old, new);
+    }
 }
 
 fn dir_from_api(d: Direction) -> Dir {
@@ -642,6 +749,123 @@ fn play_ui_click(host: &dyn ClientHost, pitch: f32) {
     }
 }
 
+/// Follows a block change into every machine record.
+fn apply_block_change(
+    meta: &mod_api::BlockStates<'_>,
+    dimension: LevelDimension,
+    at: mod_api::BlockPos,
+    old: BlockState,
+    new: BlockState,
+) {
+    let pos = [at.x, at.y, at.z];
+    let Ok(id) = meta.name(new.block()) else {
+        return;
+    };
+    let axis = new.property(meta, "axis").ok().flatten();
+    let facing = new.property(meta, "facing").ok().flatten();
+    let powered = new.property(meta, "powered").ok().flatten();
+    let top_shaft = new.property(meta, "top_shaft").ok().flatten();
+    let bottom_shaft = new.property(meta, "bottom_shaft").ok().flatten();
+    let extension = new.property(meta, "extension").ok().flatten();
+    let blaze = new.property(meta, "blaze").ok().flatten();
+    let axis_along_first = new.property(meta, "axis_along_first").ok().flatten();
+    let old_id = meta.name(old.block()).ok();
+    // The rest of the mod only simulates the first level, so belts do too.
+    let belt = if id == "create:belt" {
+        belts::BeltSegment::from_props(|key| new.property(meta, key).ok().flatten())
+    } else {
+        None
+    };
+    let funnel = funnels::FunnelState::from_props(id, |key| new.property(meta, key).ok().flatten());
+    let tunnel =
+        tunnels::TunnelState::from_props(id, |key| new.property(meta, key).ok().flatten());
+    if let Ok(mut st) = state().lock() {
+        if dimension == LevelDimension::Overworld {
+            st.belts.set_state(pos, belt);
+            st.funnels.set_state(pos, funnel);
+            if let Some(held) = st.tunnels.set_state(pos, tunnel) {
+                st.dropped_stacks.push((pos, held));
+            }
+            if !st.belts.is_empty() {
+                st.changed_blocks.push(pos);
+            }
+        }
+        st.kinetics.set_block_full(
+            pos,
+            id,
+            axis,
+            facing,
+            powered,
+            top_shaft,
+            bottom_shaft,
+            extension,
+            axis_along_first,
+        );
+        if id == "create:fluid_tank" || old_id == Some("create:fluid_tank") {
+            st.pending_tank_sync.insert(pos);
+            st.pending_tank_sync.insert([pos[0], pos[1] - 1, pos[2]]);
+            st.pending_tank_sync.insert([pos[0], pos[1] + 1, pos[2]]);
+        }
+        if id != "create:depot" {
+            st.storage.depots.remove(&pos);
+        }
+        if id == "create:millstone" {
+            st.known_millstones.insert(pos);
+        } else {
+            st.known_millstones.remove(&pos);
+            st.storage.millstones.remove(&pos);
+        }
+        if id != "create:mechanical_drill" {
+            st.drills.remove(&pos);
+        }
+        if id != "create:item_drain" {
+            st.storage.drains.remove(&pos);
+        }
+        if id == "create:fluid_tank" {
+            st.storage
+                .fluid_tanks
+                .entry(pos)
+                .or_insert_with(|| FluidContainerState::new(8000));
+        } else if id == "create:creative_fluid_tank" {
+            st.storage.fluid_tanks.entry(pos).or_insert_with(|| {
+                let mut c = FluidContainerState::new(8000);
+                c.creative = true;
+                c
+            });
+        } else {
+            st.storage.fluid_tanks.remove(&pos);
+        }
+        if id == "create:spout" {
+            st.storage.spouts.entry(pos).or_default();
+        } else {
+            st.storage.spouts.remove(&pos);
+        }
+        if id == "create:deployer" {
+            st.storage.deployers.entry(pos).or_default();
+        } else {
+            st.storage.deployers.remove(&pos);
+        }
+        if id == "create:basin" {
+            st.known_basins.insert(pos);
+            if let Some(below) = st.burners.get_mut(&[pos[0], pos[1] - 1, pos[2]]) {
+                below.above_basin = true;
+            }
+        } else {
+            st.known_basins.remove(&pos);
+            st.storage.basins.remove(&pos);
+            if let Some(below) = st.burners.get_mut(&[pos[0], pos[1] - 1, pos[2]]) {
+                below.above_basin = false;
+            }
+        }
+        if id == "create:blaze_burner" {
+            let above_basin = st.known_basins.contains(&[pos[0], pos[1] + 1, pos[2]]);
+            sync_burner_record(&mut st, pos, blaze, facing, above_basin);
+        } else {
+            st.burners.remove(&pos);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct CreateMod;
 
@@ -653,17 +877,29 @@ impl Hooks for CreateMod {
             let key = registrar.block_key(id);
             registrar.attach_block_part(key, "create_placement", Arc::clone(&part));
         }
+        let funnel: Arc<dyn BlockPart> = Arc::new(funnel_hooks::FunnelPart);
+        for id in funnel_hooks::FUNNEL_BLOCKS {
+            let key = registrar.block_key(id);
+            registrar.attach_block_part(key, "create_funnel", Arc::clone(&funnel));
+        }
+        let tunnel: Arc<dyn BlockPart> = Arc::new(tunnel_hooks::TunnelPart);
+        for id in tunnel_hooks::TUNNEL_BLOCKS {
+            let key = registrar.block_key(id);
+            registrar.attach_block_part(key, "create_tunnel", Arc::clone(&tunnel));
+        }
         let flame_key = registrar.particle_key("minecraft:flame");
         let soul_key = registrar.particle_key("minecraft:soul_fire_flame");
         let splash_key = registrar.particle_key("minecraft:splash");
         let cloud_key = registrar.particle_key("minecraft:cloud");
         let smoke_key = registrar.particle_key("minecraft:smoke");
+        let dust_key = registrar.particle_key("minecraft:dust");
         if let Ok(mut st) = state().lock() {
             st.flame_particle_key = Some(flame_key);
             st.soul_flame_particle_key = Some(soul_key);
             st.splash_particle_key = Some(splash_key);
             st.cloud_particle_key = Some(cloud_key);
             st.smoke_particle_key = Some(smoke_key);
+            st.dust_particle_key = Some(dust_key);
         }
     }
 
@@ -675,6 +911,7 @@ impl Hooks for CreateMod {
         for &id in STANDALONE_MODEL_IDS {
             event.models.push(id.to_owned());
         }
+        event.models.extend(render::belt_model_ids());
     }
 
     fn client_setup(&self, host: &mut dyn ClientHost, _event: &mut ClientSetupEvent) {
@@ -710,18 +947,67 @@ impl Hooks for CreateMod {
             event.view.camera[2].floor() as i32,
         ]);
 
+        let view = event.view;
+        let time = st
+            .smooth_time
+            .frame(view.game_time as f64 + f64::from(view.partial_tick));
+        let view = &WorldRenderView::new(view.camera, time.fract() as f32, time.floor() as i64);
+        let partial = st.server_clock.partial();
+
         // 1. Render all spinning Create kinetic machines & shafts with REAL world lighting!
         render::draw_kinetics(
             host,
             &st.models,
             &st.kinetics,
             &st.storage,
-            event.view,
+            view,
+            partial,
             event.draw,
         );
 
+        // 1b. Mechanical Belts and the items riding on them.
+        render::draw_belts(host, &st.models, &st.kinetics, &st.belts, view, event.draw);
+        {
+            let CreateState {
+                models,
+                item_names,
+                belts,
+                ..
+            } = &mut *st;
+            render::draw_belt_items(host, models, item_names, belts, view, partial, event.draw);
+        }
+        {
+            let CreateState {
+                models,
+                item_names,
+                funnels,
+                belts,
+                ..
+            } = &mut *st;
+            render::draw_funnels(
+                host,
+                models,
+                item_names,
+                funnels,
+                |pos| belts.segment(pos).is_some(),
+                view,
+                partial,
+                event.draw,
+            );
+        }
+
+        {
+            let CreateState {
+                models,
+                item_names,
+                tunnels,
+                ..
+            } = &mut *st;
+            render::draw_tunnels(host, models, item_names, tunnels, view, partial, event.draw);
+        }
+
         // 2. Render animated Blazes, orbiting rods, and flames inside Blaze Burners!
-        render::draw_burners(&st.models, &st.burners, event.view, event.draw);
+        render::draw_burners(&st.models, &st.burners, view, event.draw);
 
         // 3. Render Water/Lava surfaces and REAL 3D item models inside Basins & on Depots!
         render::draw_storage_contents(
@@ -729,12 +1015,13 @@ impl Hooks for CreateMod {
             &st.models,
             &st.storage,
             &st.kinetics,
-            event.view,
+            view,
+            partial,
             event.draw,
         );
 
         // 3b. Render smoothly-sliding Mechanical Piston contraptions (head + poles + pushed blocks!)
-        render::draw_moving_pistons(host, &st.models, &st.moving_pistons, event.view, event.draw);
+        render::draw_moving_pistons(host, &st.models, &st.moving_pistons, partial, event.draw);
 
         st.active_helper_arrow = None;
         let mut aimed_motor_now = false;
@@ -902,8 +1189,7 @@ impl Hooks for CreateMod {
             if let Ok(mut st) = state().lock() {
                 st.value_ui.holding = None;
                 if let Some(panel) = st.value_ui.panel.take() {
-                    st.kinetics.set_motor_rpm(panel.pos, panel.hovered.to_rpm());
-                    st.kinetics.recompute();
+                    st.confirm_panel(panel);
                     st.value_ui.close_requested = true;
                 }
             }
@@ -920,8 +1206,7 @@ impl Hooks for CreateMod {
             if let Ok(mut st) = state().lock() {
                 st.value_ui.holding = None;
                 if let Some(panel) = st.value_ui.panel.take() {
-                    st.kinetics.set_motor_rpm(panel.pos, panel.hovered.to_rpm());
-                    st.kinetics.recompute();
+                    st.confirm_panel(panel);
                     st.value_ui.close_requested = true;
                 }
             }
@@ -930,6 +1215,8 @@ impl Hooks for CreateMod {
     }
 
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
+        belt_hooks::carry_local_player(host);
+        belt_hooks::connector_preview(host);
         let use_down = host
             .mapping("key.use")
             .ok()
@@ -978,6 +1265,20 @@ impl Hooks for CreateMod {
                 }
                 _ => None,
             })
+        } else {
+            None
+        };
+
+        // The funnel whose filter slot is aimed at, for a click in progress.
+        let aimed_filter = if in_world && !host.is_key_down("key.keyboard.left.shift") {
+            aimed_filter_slot(host)
+                .filter(|(_, funnel)| funnel.brass)
+                .map(|(pos, _)| pos)
+                .or_else(|| {
+                    aimed_tunnel_slot(host)
+                        .filter(|(_, slot)| *slot == tunnel_hooks::TunnelClick::Mode)
+                        .map(|(pos, _)| pos)
+                })
         } else {
             None
         };
@@ -1080,14 +1381,63 @@ impl Hooks for CreateMod {
                 if use_down {
                     panel.saw_use_down = true;
                 } else if panel.saw_use_down {
-                    let chosen_pos = panel.pos;
-                    let chosen_rpm = panel.hovered.to_rpm();
+                    let chosen = *panel;
                     st.value_ui.panel = None;
-                    st.kinetics.set_motor_rpm(chosen_pos, chosen_rpm);
-                    st.kinetics.recompute();
+                    st.confirm_panel(chosen);
                     close_screen = true;
                 } else if host.mod_screen() != Some("create") && panel.ticks > 2 {
                     st.value_ui.panel = None;
+                }
+            } else if let Some((pos, held_ticks)) = st.value_ui.filter_hold {
+                // `ValueSettingsClient.tick`
+                st.value_ui.filter_hold = None;
+                if aimed_filter == Some(pos) {
+                    let tunnel_mode = st.tunnels.get(pos).map(|t| t.mode);
+                    if !use_down {
+                        if tunnel_mode.is_some() {
+                            // `ScrollValueBehaviour` has no short interaction.
+                        } else if let Some(player) = host.local_player() {
+                            let change = funnel_hooks::FilterChange::Item {
+                                player: player.uuid(),
+                            };
+                            st.pending_filters.push((pos, change));
+                        }
+                    } else if held_ticks < 5 {
+                        st.value_ui.filter_hold = Some((pos, held_ticks + 1));
+                    } else if let Some(mode) = tunnel_mode {
+                        st.value_ui.panel = Some(Panel {
+                            pos,
+                            board: value_settings::Board::Tunnel,
+                            label_width: 10.0,
+                            ticks: 0,
+                            hovered: Setting {
+                                row: 0,
+                                value: mode as i32,
+                            },
+                            sound_cooldown: 0,
+                            saw_use_down: false,
+                            initial_mouse: None,
+                            cursor_moved: false,
+                        });
+                        open_screen = true;
+                    } else if let Some(funnel) = st.funnels.get(pos) {
+                        let max = funnel.max_count(host) as i32;
+                        st.value_ui.panel = Some(Panel {
+                            pos,
+                            board: value_settings::Board::Filter { max },
+                            label_width: 10.0,
+                            ticks: 0,
+                            hovered: Setting {
+                                row: i32::from(!funnel.up_to),
+                                value: (funnel.count as i32).min(max),
+                            },
+                            sound_cooldown: 0,
+                            saw_use_down: false,
+                            initial_mouse: None,
+                            cursor_moved: false,
+                        });
+                        open_screen = true;
+                    }
                 }
             } else if use_down {
                 if let Some((bpos, is_controller, id, axis, facing, powered, top_s, bot_s)) =
@@ -1129,7 +1479,12 @@ impl Hooks for CreateMod {
                         st.value_ui.holding = None;
                         st.value_ui.panel = Some(Panel {
                             pos: bpos,
-                            is_controller,
+                            board: if is_controller {
+                                value_settings::Board::Controller
+                            } else {
+                                value_settings::Board::Motor
+                            },
+                            label_width: 10.0,
                             ticks: 0,
                             hovered: Setting::from_rpm(cur_rpm),
                             sound_cooldown: 0,
@@ -1226,8 +1581,7 @@ impl Hooks for CreateMod {
                 // Always sync hovered from the exact release mouse coordinate so fast flicks and
                 // automated `drag-at` gestures never miss the final selected RPM!
                 value_settings::sync_hovered_from_screen(&mut panel, event.screen, shift);
-                st.kinetics.set_motor_rpm(panel.pos, panel.hovered.to_rpm());
-                st.kinetics.recompute();
+                st.confirm_panel(panel);
                 st.value_ui.close_requested = true;
                 confirmed = true;
             }
@@ -1257,6 +1611,15 @@ impl Hooks for CreateMod {
         let step = if shift { 16 } else { 1 };
         let pitch_opt = state().lock().ok().and_then(|mut st| {
             let panel = st.value_ui.panel.as_mut()?;
+            if matches!(
+                panel.board,
+                value_settings::Board::Filter { .. } | value_settings::Board::Tunnel
+            ) {
+                panel.hovered = panel.board.scrolled(panel.hovered, dy > 0.0, shift);
+                panel.cursor_moved = false;
+                panel.initial_mouse = Some(event.screen.mouse);
+                return Some(panel.board.pitch(panel.hovered.value));
+            }
             let cur = panel.hovered.to_rpm().round() as i32;
             let next = (cur + if dy > 0.0 { step } else { -step }).clamp(-256, 256);
             let next = if next == 0 {
@@ -1348,6 +1711,69 @@ impl Hooks for CreateMod {
                 }
                 return;
             }
+        }
+
+        // `FilteringRenderer.tick`: the filter slot's tips.
+        if !host.is_key_down("key.keyboard.left.shift") {
+            if let Some((pos, _)) = aimed_filter_slot(host) {
+                if let Ok(st) = state().lock() {
+                    if let Some(funnel) = st.funnels.get(pos) {
+                        let above_belt = st.belts.segment([pos[0], pos[1] - 1, pos[2]]).is_some();
+                        let mut tips = vec![
+                            "Filter",
+                            if funnel.filter.is_none() {
+                                "Click with item to set"
+                            } else {
+                                "Click with item to replace"
+                            },
+                        ];
+                        if funnel.count_visible(host, above_belt) {
+                            tips.push("Click and hold for amount");
+                        }
+                        value_settings::draw_hover_tip(event.draw, &tips);
+                    }
+                }
+                return;
+            }
+        }
+
+        // The tunnel slots' tips, then what a brass tunnel is distributing.
+        if let Some(tunnel) = tunnels::TunnelState::from_state(&s) {
+            let slot = (!host.is_key_down("key.keyboard.left.shift"))
+                .then(|| aimed_tunnel_slot(host))
+                .flatten();
+            if let Ok(mut st) = state().lock() {
+                let held = st.tunnels.held_by_row(bpos);
+                let lines: Vec<(String, u32)> = held
+                    .iter()
+                    .map(|s| (st.item_names.get(&s.payload.item()).cloned().unwrap_or_default(), s.count))
+                    .collect();
+                let filled = |side| st.tunnels.get(bpos).is_some_and(|t| t.filter(side).is_some());
+                match slot {
+                    Some((_, tunnel_hooks::TunnelClick::Filter(side))) => {
+                        let tip = if filled(side) {
+                            "Click with item to replace"
+                        } else {
+                            "Click with item to set"
+                        };
+                        value_settings::draw_hover_tip(event.draw, &["Filter", tip]);
+                    }
+                    Some(_) => value_settings::draw_hover_tip(
+                        event.draw,
+                        &["Distribution Method", "Click and hold to edit"],
+                    ),
+                    None => {}
+                }
+                let wear = st.wearing_goggles && tunnel.brass;
+                goggles_hud::draw_tunnel_goggles_overlay(
+                    &mut st.goggles_hud,
+                    event.draw,
+                    goggles_key,
+                    &lines,
+                    wear,
+                );
+            }
+            return;
         }
 
         // 2. Basin Contents Goggles Tooltip (`vid_actual` 02:29-02:51!)
@@ -1589,94 +2015,9 @@ impl Hooks for CreateMod {
     }
 
     fn block_changed(&self, level: &dyn LevelHost, event: &mut BlockChangedEvent) {
-        let pos = [event.pos.x, event.pos.y, event.pos.z];
-        let meta = level.block_states();
-        let Ok(id) = meta.name(event.new.block()) else {
-            return;
-        };
-        let axis = event.new.property(&meta, "axis").ok().flatten();
-        let facing = event.new.property(&meta, "facing").ok().flatten();
-        let powered = event.new.property(&meta, "powered").ok().flatten();
-        let top_shaft = event.new.property(&meta, "top_shaft").ok().flatten();
-        let bottom_shaft = event.new.property(&meta, "bottom_shaft").ok().flatten();
-        let extension = event.new.property(&meta, "extension").ok().flatten();
-        let blaze = event.new.property(&meta, "blaze").ok().flatten();
-        let axis_along_first = event.new.property(&meta, "axis_along_first").ok().flatten();
-        let old_id = meta.name(event.old.block()).ok();
-        if let Ok(mut st) = state().lock() {
-            st.kinetics.set_block_full(
-                pos,
-                id,
-                axis,
-                facing,
-                powered,
-                top_shaft,
-                bottom_shaft,
-                extension,
-                axis_along_first,
-            );
-            if id == "create:fluid_tank" || old_id == Some("create:fluid_tank") {
-                st.pending_tank_sync.insert(pos);
-                st.pending_tank_sync.insert([pos[0], pos[1] - 1, pos[2]]);
-                st.pending_tank_sync.insert([pos[0], pos[1] + 1, pos[2]]);
-            }
-            if id != "create:depot" {
-                st.storage.depots.remove(&pos);
-            }
-            if id == "create:millstone" {
-                st.known_millstones.insert(pos);
-            } else {
-                st.known_millstones.remove(&pos);
-                st.storage.millstones.remove(&pos);
-            }
-            if id != "create:mechanical_drill" {
-                st.drills.remove(&pos);
-            }
-            if id != "create:item_drain" {
-                st.storage.drains.remove(&pos);
-            }
-            if id == "create:fluid_tank" {
-                st.storage
-                    .fluid_tanks
-                    .entry(pos)
-                    .or_insert_with(|| FluidContainerState::new(8000));
-            } else if id == "create:creative_fluid_tank" {
-                st.storage.fluid_tanks.entry(pos).or_insert_with(|| {
-                    let mut c = FluidContainerState::new(8000);
-                    c.creative = true;
-                    c
-                });
-            } else {
-                st.storage.fluid_tanks.remove(&pos);
-            }
-            if id == "create:spout" {
-                st.storage.spouts.entry(pos).or_default();
-            } else {
-                st.storage.spouts.remove(&pos);
-            }
-            if id == "create:deployer" {
-                st.storage.deployers.entry(pos).or_default();
-            } else {
-                st.storage.deployers.remove(&pos);
-            }
-            if id == "create:basin" {
-                st.known_basins.insert(pos);
-                if let Some(below) = st.burners.get_mut(&[pos[0], pos[1] - 1, pos[2]]) {
-                    below.above_basin = true;
-                }
-            } else {
-                st.known_basins.remove(&pos);
-                st.storage.basins.remove(&pos);
-                if let Some(below) = st.burners.get_mut(&[pos[0], pos[1] - 1, pos[2]]) {
-                    below.above_basin = false;
-                }
-            }
-            if id == "create:blaze_burner" {
-                let above_basin = st.known_basins.contains(&[pos[0], pos[1] + 1, pos[2]]);
-                sync_burner_record(&mut st, pos, blaze, facing, above_basin);
-            } else {
-                st.burners.remove(&pos);
-            }
+        let (dimension, pos, old, new) = (event.dimension, event.pos, event.old, event.new);
+        if !funnel_hooks::defer((dimension, pos, old, new)) {
+            apply_block_change(&level.block_states(), dimension, pos, old, new);
         }
     }
 
@@ -1688,6 +2029,8 @@ impl Hooks for CreateMod {
         if event.click.hand != Hand::Main {
             return Flow::Continue;
         }
+        let click_face = Dir::from_vector(event.click.hit.face).unwrap_or(Dir::Up);
+        let click_point = event.click.hit.point;
 
         // CRITICAL 1:1 FIX: Also cancel on `LogicalSide::Client` for Basin buckets, Blaze Burner
         // fuel, Hand Crank, Depot, and Placement Helpers so vanilla `BucketItem.use()` NEVER
@@ -1711,6 +2054,58 @@ impl Hooks for CreateMod {
                 .click
                 .stack
                 .and_then(|s| resolve_item_id(client, s.item()));
+
+            if event.click.dimension == LevelDimension::Overworld {
+                if let Some(click) = funnel_hooks::classify(
+                    &state_str,
+                    event.click.pos,
+                    held_id.as_deref(),
+                    sneaking,
+                    click_face,
+                    click_point,
+                ) {
+                    if click == funnel_hooks::FunnelClick::Filter {
+                        if let Ok(mut st) = state().lock() {
+                            st.start_filter_hold(client, event.click.pos);
+                        }
+                    }
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
+                if let Some(click) = tunnel_hooks::classify(
+                    &state_str,
+                    event.click.pos,
+                    held_id.as_deref(),
+                    sneaking,
+                    click_face,
+                    click_point,
+                ) {
+                    if click == tunnel_hooks::TunnelClick::Mode {
+                        if let Ok(mut st) = state().lock() {
+                            st.value_ui.filter_hold.get_or_insert((event.click.pos, 0));
+                        }
+                    }
+                    *event.cancellation_result = if click == tunnel_hooks::TunnelClick::Refuse {
+                        InteractionResult::Fail
+                    } else {
+                        InteractionResult::Success
+                    };
+                    return Flow::Cancel;
+                }
+                if matches!(held_id.as_deref(), Some("create:andesite_funnel" | "create:brass_funnel")) {
+                    // `FunnelItem.funnelItemAlwaysPlacesWhenUsed`
+                    *event.use_block = mod_api::TriState::False;
+                    return Flow::Continue;
+                }
+                if let Some(click) = belt_hooks::classify(&state_str, held_id.as_deref(), sneaking) {
+                    *event.cancellation_result = if click == belt_hooks::BeltClick::Refuse {
+                        InteractionResult::Fail
+                    } else {
+                        InteractionResult::Success
+                    };
+                    return Flow::Cancel;
+                }
+            }
 
             if !sneaking
                 && matches!(
@@ -1847,6 +2242,66 @@ impl Hooks for CreateMod {
             .as_ref()
             .and_then(|p| p.is_secondary_use_active(server))
             .unwrap_or(false);
+
+        if event.click.dimension == LevelDimension::Overworld {
+            if let Some(click) = funnel_hooks::classify(
+                &state_str,
+                pos,
+                held_id.as_deref(),
+                sneaking,
+                click_face,
+                click_point,
+            ) {
+                funnel_hooks::click_server(
+                    server,
+                    level,
+                    pos,
+                    &state_str,
+                    event.click.player,
+                    event.click.stack,
+                    click,
+                );
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if let Some(click) = tunnel_hooks::classify(
+                &state_str,
+                pos,
+                held_id.as_deref(),
+                sneaking,
+                click_face,
+                click_point,
+            ) {
+                tunnel_hooks::click_server(
+                    server,
+                    level,
+                    pos,
+                    &state_str,
+                    event.click.player,
+                    click,
+                );
+                *event.cancellation_result = if click == tunnel_hooks::TunnelClick::Refuse {
+                    InteractionResult::Fail
+                } else {
+                    InteractionResult::Success
+                };
+                return Flow::Cancel;
+            }
+            if matches!(held_id.as_deref(), Some("create:andesite_funnel" | "create:brass_funnel")) {
+                *event.use_block = mod_api::TriState::False;
+                return Flow::Continue;
+            }
+            if let Some(click) = belt_hooks::classify(&state_str, held_id.as_deref(), sneaking) {
+                let used =
+                    belt_hooks::click_server(server, level, pos, &state_str, event.click.player, click);
+                *event.cancellation_result = if used {
+                    InteractionResult::Success
+                } else {
+                    InteractionResult::Fail
+                };
+                return Flow::Cancel;
+            }
+        }
 
         // 0. Exact 1:1 Create Placement Helpers (`Cogwheel` / `Large Cogwheel` / `Shaft`)
         if !sneaking {
@@ -2739,6 +3194,9 @@ impl Hooks for CreateMod {
         let mut sounds: Vec<(&'static str, [f64; 3], f32, f32)> = Vec::new();
         let mut discards: Vec<mod_api::EntityRef> = Vec::new();
         let mut stack_updates: Vec<(mod_api::EntityRef, ItemStack)> = Vec::new();
+        let mut belt_writes = belt_hooks::BeltWrites::default();
+        let mut funnel_writes = funnel_hooks::FunnelWrites::default();
+        let mut tunnel_writes = tunnel_hooks::TunnelWrites::default();
 
         // Snapshot all live dropped item entities ONCE for Basin pickup + Mechanical Press ground pressing!
         let world_items: Vec<(mod_api::EntityRef, ItemStack, [f64; 3])> = overworld
@@ -2792,6 +3250,13 @@ impl Hooks for CreateMod {
                                                 p.axis_along_first,
                                             );
                                         }
+                                        if let Some(belt) = belts::BeltSegment::from_state(&s) {
+                                            st.belts.set_state(pos, Some(belt));
+                                        }
+                                        st.funnels
+                                            .set_state(pos, funnels::FunnelState::from_state(&s));
+                                        st.tunnels
+                                            .set_state(pos, tunnels::TunnelState::from_state(&s));
                                         if p.id == "create:basin" {
                                             st.known_basins.insert(pos);
                                         } else if p.id == "create:millstone" {
@@ -2832,6 +3297,8 @@ impl Hooks for CreateMod {
                                         }
                                         st.known_basins.remove(&pos);
                                         st.burners.remove(&pos);
+                                        st.funnels.set_state(pos, None);
+                                        st.tunnels.set_state(pos, None);
                                     }
                                 }
                             }
@@ -2882,6 +3349,10 @@ impl Hooks for CreateMod {
                     st.kinetics.set_water_wheel_flow(wpos, score);
                 }
             }
+
+            // 2b. Break and rebuild Mechanical Belt chains before the kinetic solve.
+            belt_hooks::update_chains(host, overworld, &mut st, &mut belt_writes);
+            tunnel_hooks::update_blocks(host, overworld, &mut st, &mut tunnel_writes);
 
             // 3. Tick Hand Cranks, CrankMotion, FlywheelMotion, and solve dirty kinetic networks
             //    + collect any over-speed (> 256 RPM) / conflicting blocks to break!
@@ -2980,7 +3451,9 @@ impl Hooks for CreateMod {
 
                 // Look for pressable dropped item entities directly beneath this press!
                 let mut ground_match: Option<(usize, &str, u32)> = None;
-                if !has_depot_recipe {
+                // A belt two blocks down feeds the press itself (`belt_hooks::tick_belts`).
+                let over_belt = st.belts.segment(depot_pos).is_some();
+                if !has_depot_recipe && !over_belt {
                     for (idx, (_ent, stack, epos)) in world_items.iter().enumerate() {
                         if absorbed_indices.contains(&idx) {
                             continue;
@@ -3087,6 +3560,28 @@ impl Hooks for CreateMod {
                 }
             }
 
+            // 6b. Move belt items, after the presses so the belt sees them at the bottom stroke.
+            st.funnels.tick_flaps();
+            funnel_hooks::begin_deferring();
+            belt_hooks::tick_belts(
+                host,
+                overworld,
+                &mut st,
+                &world_items,
+                &mut absorbed_indices,
+                &mut belt_writes,
+                &mut funnel_writes.sounds,
+            );
+            funnel_hooks::tick_funnels(
+                host,
+                overworld,
+                &mut st,
+                &world_items,
+                &mut absorbed_indices,
+                &mut funnel_writes,
+            );
+            // Kept for after the lock: `finish_deferring`.
+
             // 7. Mechanical Mixers: Exact Heated Check + Keep Output Inside Basin (`vid_actual` 02:47-02:53!)
             let mixers: Vec<([i32; 3], f32)> = st
                 .kinetics
@@ -3128,7 +3623,7 @@ impl Hooks for CreateMod {
                     if has_recipe {
                         node.mixing = true;
                         if node.mixer_progress < 1.0 {
-                            node.mixer_progress = (node.mixer_progress + 0.16).min(1.0);
+                            node.mixer_progress = (node.mixer_progress + 0.05).min(1.0);
                         } else {
                             submerged_mixing = true;
                             node.mixer_hold_ticks += 1;
@@ -3142,7 +3637,7 @@ impl Hooks for CreateMod {
                         node.mixer_hold_ticks = 0;
                         node.mixing = false;
                         if node.mixer_progress > 0.0 {
-                            node.mixer_progress = (node.mixer_progress - 0.14).max(0.0);
+                            node.mixer_progress = (node.mixer_progress - 0.05).max(0.0);
                         }
                     }
                 }
@@ -3472,6 +3967,9 @@ impl Hooks for CreateMod {
                 .filter(|(_, n)| n.block_id == "create:deployer" && n.rpm.abs() > 0.1)
                 .map(|(&p, n)| (p, n.rpm.abs()))
                 .collect();
+            for dep in st.storage.deployers.values_mut() {
+                dep.prev_extension = dep.extension;
+            }
             for (dpos, rpm) in active_deployers {
                 let step = ((rpm * 2.0) as i32).clamp(8, 512);
                 let dep = st.storage.deployers.entry(dpos).or_default();
@@ -4301,9 +4799,17 @@ impl Hooks for CreateMod {
                     }
                 }
             }
+
+            // Under the same lock as the new state, so no frame sees one without the other.
+            st.server_clock.tick();
         }
 
         // Execute world writes cleanly outside the mutex lock!
+        finish_deferring(host);
+        belt_hooks::apply_writes(host, overworld, belt_writes);
+        funnel_hooks::apply_writes(host, overworld, funnel_writes);
+        tunnel_hooks::apply_writes(host, overworld, tunnel_writes);
+
         for (bid, bpos, stage) in break_progress_writes {
             let _ = overworld.set_break_progress(host, bid, bpos, stage);
         }

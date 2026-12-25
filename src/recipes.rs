@@ -176,6 +176,7 @@ pub struct DeployerState {
     pub phase: u8,
     pub timer: i32,
     pub extension: f32,
+    pub prev_extension: f32,
 }
 
 #[derive(Default)]

@@ -6,10 +6,12 @@ use crate::engine::placement::Direction as Dir;
 use crate::engine::pressing::head_offset;
 use crate::engine::visual::{angle as create_angle, rotation_offset};
 use mod_api::{
-    ClientHost, Identifier, LevelRef, LightCoords, LightLayer, ModelInstance, ModelRef, Overlay,
+    ClientHost, Identifier, ItemStack, LevelRef, LightCoords, LightLayer, ModelInstance, ModelRef, Overlay,
     WorldDepth, WorldDrawContext, WorldQuad, WorldRenderView,
 };
 
+use crate::belts::{BeltWorld, visual_rotation, visual_scroll};
+use crate::engine::transport::{Part, Slope};
 use crate::recipes::MachineStorage;
 use crate::world_kinetics::KineticWorld;
 
@@ -82,6 +84,62 @@ pub struct CreateModels {
     pub fluid_chocolate: Option<ModelRef>,
     pub fluid_honey: Option<ModelRef>,
     pub item_models: HashMap<String, ModelRef>,
+    pub funnel_flap: Option<ModelRef>,
+    pub belt_funnel_flap: Option<ModelRef>,
+    pub tunnel_flap: Option<ModelRef>,
+    /// Connected tops, by whether the tunnel joins on its left (1) and right (2).
+    pub tunnel_tops: [Option<ModelRef>; 4],
+    /// In `tunnels::Mode::ALL` order.
+    pub tunnel_modes: Vec<Option<ModelRef>>,
+    pub belt_pulley: Option<ModelRef>,
+    /// `belt_frames[part][frame]`, parts in `BELT_PARTS` order.
+    pub belt_frames: Vec<Vec<Option<ModelRef>>>,
+    /// Block items carried on belts, resolved the first time one is seen. Only registered
+    /// models resolve: `STANDALONE_MODEL_IDS` and `BELT_BLOCK_ITEMS`.
+    pub block_items: HashMap<String, Option<ModelRef>>,
+}
+
+/// Belt scroll steps per texture loop; `scripts/import_create_assets.py` generates one model each.
+pub const BELT_SCROLL_FRAMES: usize = 128;
+const BELT_PARTS: [&str; 9] = [
+    "start",
+    "middle",
+    "end",
+    "start_bottom",
+    "middle_bottom",
+    "end_bottom",
+    "diagonal_start",
+    "diagonal_middle",
+    "diagonal_end",
+];
+
+/// Blocks likely to ride a belt, whose `block/<name>` model is a plain cube.
+const BELT_BLOCK_ITEMS: &[&str] = &[
+    "gravel", "red_sand", "clay", "netherrack", "obsidian", "crying_obsidian", "granite",
+    "diorite", "andesite", "tuff", "calcite", "dripstone_block", "blackstone", "basalt",
+    "end_stone", "soul_sand", "soul_soil", "coarse_dirt", "rooted_dirt", "mud", "packed_mud",
+    "moss_block", "snow_block", "ice", "packed_ice", "smooth_stone", "mossy_cobblestone",
+    "cobbled_deepslate", "coal_ore", "iron_ore", "copper_ore", "gold_ore", "redstone_ore",
+    "lapis_ore", "diamond_ore", "emerald_ore", "deepslate_iron_ore", "deepslate_copper_ore",
+    "deepslate_gold_ore", "nether_gold_ore", "nether_quartz_ore", "ancient_debris",
+    "coal_block", "lapis_block", "raw_iron_block", "raw_copper_block", "raw_gold_block",
+    "netherite_block", "amethyst_block", "birch_planks", "jungle_planks", "acacia_planks",
+    "dark_oak_planks", "mangrove_planks", "cherry_planks", "crimson_planks", "warped_planks",
+    "birch_log", "spruce_log", "jungle_log", "acacia_log", "dark_oak_log", "stripped_oak_log",
+    "stripped_spruce_log", "stripped_birch_log", "bookshelf", "hay_block", "pumpkin", "melon",
+    "bone_block", "dried_kelp_block", "sandstone", "nether_bricks", "quartz_block", "glowstone",
+    "sea_lantern", "white_wool", "white_concrete", "tnt",
+];
+
+/// Every belt model to register: the still originals, then the generated scroll steps.
+pub fn belt_model_ids() -> Vec<String> {
+    let mut ids = vec!["create:block/belt_pulley".to_owned()];
+    for part in BELT_PARTS {
+        ids.push(format!("create:block/belt/{part}"));
+        ids.extend((0..BELT_SCROLL_FRAMES).map(|f| format!("create:block/belt_scroll/{part}/{f}")));
+    }
+    ids.extend(BELT_BLOCK_ITEMS.iter().map(|b| format!("minecraft:block/{b}")));
+    ids
 }
 
 const PRELOADED_ITEM_MODELS: &[(&str, &str)] = &[
@@ -114,6 +172,20 @@ const PRELOADED_ITEM_MODELS: &[(&str, &str)] = &[
 ];
 
 pub const STANDALONE_MODEL_IDS: &[&str] = &[
+    "create:block/funnel/flap",
+    "create:block/belt_funnel/flap",
+    "create:block/belt_tunnel/flap",
+    "create:block/tunnel/brass_tunnel/top_0",
+    "create:block/tunnel/brass_tunnel/top_1",
+    "create:block/tunnel/brass_tunnel/top_2",
+    "create:block/tunnel/brass_tunnel/top_3",
+    "create:block/tunnel_mode/split",
+    "create:block/tunnel_mode/forced_split",
+    "create:block/tunnel_mode/round_robin",
+    "create:block/tunnel_mode/forced_round_robin",
+    "create:block/tunnel_mode/prefer_nearest",
+    "create:block/tunnel_mode/randomize",
+    "create:block/tunnel_mode/synchronize",
     "create:block/cogwheel",
     "create:block/cogwheel_shaftless",
     "create:block/large_cogwheel",
@@ -216,6 +288,21 @@ pub const STANDALONE_MODEL_IDS: &[&str] = &[
 ];
 
 impl CreateModels {
+    /// The model an item is drawn with and whether it is a flat `item_3d` one.
+    fn item_model(&mut self, host: &dyn ClientHost, id: &str) -> (bool, Option<ModelRef>) {
+        if let Some(model) = self.item_models.get(id) {
+            return (true, Some(*model));
+        }
+        if !self.block_items.contains_key(id) {
+            let model = id
+                .split_once(':')
+                .and_then(|(ns, name)| Identifier::parse(&format!("{ns}:block/{name}")).ok())
+                .and_then(|model| host.render_assets().model(&model).ok());
+            self.block_items.insert(id.to_owned(), model);
+        }
+        (false, self.block_items.get(id).copied().flatten())
+    }
+
     pub fn resolve(&mut self, host: &dyn ClientHost) {
         let assets = host.render_assets();
         let get = |id: &str| -> Option<ModelRef> {
@@ -278,6 +365,27 @@ impl CreateModels {
                 self.item_models.insert(item_id.to_owned(), m);
             }
         }
+        self.block_items.clear();
+        self.funnel_flap = get("create:block/funnel/flap");
+        self.belt_funnel_flap = get("create:block/belt_funnel/flap");
+        self.tunnel_flap = get("create:block/belt_tunnel/flap");
+        self.tunnel_tops =
+            std::array::from_fn(|i| get(&format!("create:block/tunnel/brass_tunnel/top_{i}")));
+        self.tunnel_modes = crate::tunnels::Mode::ALL
+            .iter()
+            .map(|m| get(&format!("create:block/tunnel_mode/{}", m.icon())))
+            .collect();
+        self.belt_pulley = get("create:block/belt_pulley");
+        self.belt_frames = BELT_PARTS
+            .iter()
+            .map(|part| {
+                // Without the generated steps the belt still draws, it just doesn't scroll.
+                let still = get(&format!("create:block/belt/{part}"));
+                (0..BELT_SCROLL_FRAMES)
+                    .map(|f| get(&format!("create:block/belt_scroll/{part}/{f}")).or(still))
+                    .collect()
+            })
+            .collect();
     }
 }
 
@@ -424,10 +532,11 @@ pub fn draw_kinetics(
     world: &KineticWorld,
     storage: &MachineStorage,
     view: &WorldRenderView,
+    // Machines are stepped by the server, so they interpolate with its clock.
+    partial: f32,
     draw: &mut dyn WorldDrawContext,
 ) {
     let time_ticks = view.game_time as f64 + view.partial_tick as f64;
-    let partial = view.partial_tick;
     let client_level = host.client_session().client_level();
 
     let mut cogs = Vec::new();
@@ -627,7 +736,10 @@ pub fn draw_kinetics(
                 ));
                 // Exact 1:1 `MechanicalMixerBlockEntity.java:80` + `MechanicalMixerRenderer.java:48,55`:
                 // `renderedHeadOffset = offset + 7/16` (`-0.4375` at rest, `-1.4375` when mixing!)
-                let drop = -(rec.mixer_progress + 7.0 / 16.0);
+                // Eased like `getRenderedHeadOffset`: `(1 - cos(pi * t)) / 2` over 20 ticks.
+                let t = rec.prev_mixer_progress
+                    + (rec.mixer_progress - rec.prev_mixer_progress) * partial;
+                let drop = -((1.0 - (t * std::f32::consts::PI).cos()) / 2.0 + 7.0 / 16.0);
                 let below_light = sample_light(host, client_level, [pos[0], pos[1] - 1, pos[2]]);
                 mixer_poles.push(make_instance(
                     pos,
@@ -636,7 +748,7 @@ pub fn draw_kinetics(
                 ));
                 // Exact `getRenderedHeadRotationSpeed`: `speed / 2` idle, `speed * 2` when mixing!
                 let head_spin_mult = if rec.mixing { 2.0 } else { 0.5 };
-                let head_deg = (time_ticks as f32 * rec.rpm * head_spin_mult * 6.0 / 10.0) % 360.0;
+                let head_deg = create_angle(time_ticks, rec.rpm * head_spin_mult * 2.0, 0.0);
                 mixer_heads.push(make_instance(
                     pos,
                     world_spin_y(Dir::Up, head_deg, [0.0, drop, 0.0]),
@@ -696,7 +808,9 @@ pub fn draw_kinetics(
                     fl,
                 ));
                 let dep = storage.deployers.get(&pos);
-                let ext = dep.map_or(0.0, |d| d.extension);
+                let ext = dep.map_or(0.0, |d| {
+                    d.prev_extension + (d.extension - d.prev_extension) * partial
+                });
                 let fv = rec.facing.vector();
                 let off = [
                     fv[0] as f32 * ext,
@@ -765,17 +879,7 @@ pub fn draw_kinetics(
                     light,
                 ));
                 // Exact 1:1 `GaugeRenderer.java`: color-coded gauge head + pivoting needle on horizontal sides!
-                let frac = if rec.block_id == "create:stressometer" {
-                    if rec.status == crate::engine::kinetics::Status::Overstressed {
-                        1.0
-                    } else if rec.stress_capacity > 0.01 {
-                        (rec.stress_used / rec.stress_capacity).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    }
-                } else {
-                    (rec.rpm.abs() / 256.0).clamp(0.0, 1.0)
-                };
+                let frac = rec.prev_dial + (rec.dial - rec.prev_dial) * partial;
                 let needle_rad = -(std::f32::consts::FRAC_PI_2) * frac;
                 let pivot = 5.75 / 16.0_f32;
                 let rx = rot_world_axis(Axis::X, needle_rad);
@@ -878,6 +982,9 @@ fn draw_speed_arcs(world: &KineticWorld, view: &WorldRenderView, draw: &mut dyn 
         if rec.speed_burst_ticks == 0 || rec.rpm.abs() < 0.5 {
             continue;
         }
+        if rec.belt.is_some_and(|link| !link.pulley) {
+            continue;
+        }
         let dx = pos[0] as f64 + 0.5 - view.camera[0];
         let dy = pos[1] as f64 + 0.5 - view.camera[1];
         let dz = pos[2] as f64 + 0.5 - view.camera[2];
@@ -968,7 +1075,9 @@ pub fn draw_burners(
     view: &WorldRenderView,
     draw: &mut dyn WorldDrawContext,
 ) {
-    let time = (view.game_time as f64 + view.partial_tick as f64) as f32;
+    // Wrapped each hour so f32 keeps sub-tick steps.
+    let time =
+        (view.game_time.rem_euclid(72_000) as f64 + f64::from(view.partial_tick)) as f32;
     let mut idle = Vec::new();
     let mut active = Vec::new();
     let mut super_h = Vec::new();
@@ -1153,6 +1262,7 @@ pub fn draw_storage_contents(
     storage: &MachineStorage,
     kinetics: &KineticWorld,
     view: &WorldRenderView,
+    partial: f32,
     draw: &mut dyn WorldDrawContext,
 ) {
     let mut quads = Vec::new();
@@ -1487,11 +1597,16 @@ pub fn draw_storage_contents(
             }
         }
         // Exact 1:1 `SpoutRenderer.java:74-88`: telescope nozzle rings UPWARD when squeezing (zero gap!)
-        let squeeze = if spout.processing_ticks >= 0 {
-            let t = spout.processing_ticks as f32;
-            (1.0 - ((t - 10.0).abs() / 10.0)).clamp(0.0, 1.0)
-        } else {
+        let left = spout.processing_ticks as f32 - partial;
+        let squeeze = if left < 0.0 {
             0.0
+        } else if left < 2.0 {
+            left / 2.0
+        } else if left < 10.0 {
+            1.0
+        } else {
+            let progress = (1.0 - (left - 5.0) / 10.0).clamp(0.0, 1.0);
+            1.0 - (2.0 * progress - 1.0).powi(2)
         };
         spout_tops.push(make_instance(
             pos,
@@ -1576,13 +1691,12 @@ pub fn draw_moving_pistons(
     host: &dyn ClientHost,
     models: &CreateModels,
     moving: &HashMap<[i32; 3], MovingPiston>,
-    view: &WorldRenderView,
+    partial: f32,
     draw: &mut dyn WorldDrawContext,
 ) {
     if moving.is_empty() {
         return;
     }
-    let partial = view.partial_tick;
     let client_level = host.client_session().client_level();
     let assets = host.render_assets();
 
@@ -1690,6 +1804,601 @@ pub fn draw_moving_pistons(
     if let Some(m) = models.piston_pole {
         if !poles.is_empty() {
             let _ = draw.draw_model_instances(m, &poles);
+        }
+    }
+}
+
+/// `PoseStack`: each call applies in local space, like Create's renderers.
+#[derive(Clone, Copy)]
+struct Pose {
+    m: [[f32; 3]; 3],
+    t: [f32; 3],
+}
+
+impl Pose {
+    const IDENTITY: Self = Self {
+        m: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        t: [0.0; 3],
+    };
+
+    fn translate(mut self, by: [f32; 3]) -> Self {
+        for r in 0..3 {
+            self.t[r] += self.m[r][0] * by[0] + self.m[r][1] * by[1] + self.m[r][2] * by[2];
+        }
+        self
+    }
+
+    fn rotate(mut self, axis: Axis, degrees: f32) -> Self {
+        self.m = mat3_mul(self.m, rot_world_axis(axis, degrees.to_radians()));
+        self
+    }
+
+    fn scale(mut self, by: f32) -> Self {
+        for row in &mut self.m {
+            for v in row {
+                *v *= by;
+            }
+        }
+        self
+    }
+
+    fn transform(self) -> [f32; 12] {
+        let (m, t) = (self.m, self.t);
+        [
+            m[0][0], m[0][1], m[0][2], t[0],
+            m[1][0], m[1][1], m[1][2], t[1],
+            m[2][0], m[2][1], m[2][2], t[2],
+        ]
+    }
+}
+
+/// `java.util.Random.nextFloat`, which jitters stacked block items on belts.
+struct JavaRandom(u64);
+
+impl JavaRandom {
+    fn new(seed: i64) -> Self {
+        Self((seed as u64 ^ 0x5DEE_CE66D) & ((1 << 48) - 1))
+    }
+
+    fn next_float(&mut self) -> f32 {
+        self.0 = (self.0.wrapping_mul(0x5DEE_CE66D).wrapping_add(0xB)) & ((1 << 48) - 1);
+        (self.0 >> 24) as f32 / (1u32 << 24) as f32
+    }
+}
+
+fn belt_transform(segment: crate::belts::BeltSegment) -> [f32; 12] {
+    let [x, y, z] = visual_rotation(segment);
+    let turned = mat3_mul(
+        mat3_mul(
+            rot_world_axis(Axis::X, x.to_radians()),
+            rot_world_axis(Axis::Y, y.to_radians()),
+        ),
+        rot_world_axis(Axis::Z, z.to_radians()),
+    );
+    affine_centered(turned, [0.0; 3])
+}
+
+/// `BeltVisual`: scrolling belt surfaces and spinning pulleys.
+pub fn draw_belts(
+    host: &dyn ClientHost,
+    models: &CreateModels,
+    kinetics: &KineticWorld,
+    belts: &BeltWorld<ItemStack>,
+    view: &WorldRenderView,
+    draw: &mut dyn WorldDrawContext,
+) {
+    if models.belt_frames.is_empty() {
+        return;
+    }
+    let time = view.game_time as f64 + view.partial_tick as f64;
+    let level = host.client_session().client_level();
+    let mut surfaces: HashMap<(usize, usize), Vec<ModelInstance>> = HashMap::new();
+    let mut pulleys = Vec::new();
+
+    for (pos, segment) in belts.segments() {
+        let d: [f64; 3] = std::array::from_fn(|i| f64::from(pos[i]) + 0.5 - view.camera[i]);
+        if d.iter().map(|v| v * v).sum::<f64>() > 96.0 * 96.0 {
+            continue;
+        }
+        let light = sample_light(host, level, pos);
+        let rpm = kinetics.nodes.get(&pos).map_or(0.0, |n| n.rpm);
+        let xf = belt_transform(segment);
+        let part = match segment.part {
+            Part::Start => 0,
+            Part::End => 2,
+            Part::Middle | Part::Pulley => 1,
+        };
+        for bottom in [true, false] {
+            let model = if segment.diagonal() {
+                6 + part
+            } else if bottom {
+                3 + part
+            } else {
+                part
+            };
+            let scroll = visual_scroll(segment, rpm, bottom, time);
+            let frame = (scroll * BELT_SCROLL_FRAMES as f32) as usize % BELT_SCROLL_FRAMES;
+            surfaces
+                .entry((model, frame))
+                .or_default()
+                .push(make_instance(pos, xf, light));
+            // Diagonal belts have no separate bottom model.
+            if segment.diagonal() {
+                break;
+            }
+        }
+        if segment.has_pulley() {
+            let axis = segment.rotation_axis();
+            let mut upright = rot_world_axis(Axis::X, std::f32::consts::FRAC_PI_2);
+            match axis {
+                Axis::X => {
+                    let turn = rot_world_axis(Axis::Y, std::f32::consts::FRAC_PI_2);
+                    upright = mat3_mul(turn, upright);
+                }
+                Axis::Y => upright = mat3_mul(upright, upright),
+                Axis::Z => {}
+            }
+            let deg = create_angle(time, rpm, rotation_offset(pos, axis, false));
+            let spun = mat3_mul(rot_world_axis(axis, deg.to_radians()), upright);
+            pulleys.push(make_instance(pos, affine_centered(spun, [0.0; 3]), light));
+        }
+    }
+
+    for ((model, frame), instances) in surfaces {
+        if let Some(m) = models.belt_frames[model][frame] {
+            let _ = draw.draw_model_instances(m, &instances);
+        }
+    }
+    if let Some(m) = models.belt_pulley {
+        if !pulleys.is_empty() {
+            let _ = draw.draw_model_instances(m, &pulleys);
+        }
+    }
+}
+
+/// `BeltRenderer.renderItems`.
+pub fn draw_belt_items(
+    host: &dyn ClientHost,
+    models: &mut CreateModels,
+    names: &HashMap<mod_api::ItemKey, String>,
+    belts: &BeltWorld<ItemStack>,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    let level = host.client_session().client_level();
+    let mut batches: HashMap<String, Vec<ModelInstance>> = HashMap::new();
+    let mut quads = Vec::new();
+
+    for (controller, chain) in belts.chains() {
+        let belt = chain.belt();
+        let facing = chain.facing.vector();
+        let verticality = match chain.slope {
+            Slope::Downward => -1.0,
+            Slope::Upward => 1.0,
+            _ => 0.0f32,
+        };
+        let along_x = chain.facing.axis() == Axis::X;
+        for item in chain.inventory.items.iter().filter(|i| i.stack.count > 0) {
+            let Some(id) = names.get(&item.stack.payload.item()) else {
+                continue;
+            };
+            let (offset, mut side) = if chain.rpm == 0.0 {
+                (item.position, item.side_offset)
+            } else {
+                let p = partial;
+                (
+                    item.previous_position + (item.position - item.previous_position) * p,
+                    item.previous_side_offset
+                        + (item.side_offset - item.previous_side_offset) * p,
+                )
+            };
+            let last = belt.length as f32 - 0.5;
+            let rise = if offset < 0.5 {
+                0.0
+            } else {
+                verticality * (offset.min(last) - 0.5)
+            };
+            let at = [
+                0.5 + facing[0] as f32 * (offset - 0.5),
+                15.0 / 16.0 + rise,
+                0.5 + facing[2] as f32 * (offset - 0.5),
+            ];
+            let d: [f64; 3] =
+                std::array::from_fn(|i| f64::from(controller[i]) + f64::from(at[i]) - view.camera[i]);
+            let distance = d.iter().map(|v| v * v).sum::<f64>();
+            if distance > 64.0 * 64.0 {
+                continue;
+            }
+            let on_slope = chain.slope != Slope::Horizontal && (0.5..=last).contains(&offset);
+            let forward = (chain.slope == Slope::Downward) ^ facing.iter().any(|v| *v > 0);
+            let tilt = match (on_slope, forward == !along_x) {
+                (false, _) => 0.0,
+                (true, true) => -45.0,
+                (true, false) => 45.0,
+            };
+            // Side offset runs along X for belts facing north or south.
+            if along_x {
+                side = -side;
+            }
+            let mut pose = Pose::IDENTITY.translate(at).translate(if along_x {
+                [0.0, 0.0, side]
+            } else {
+                [side, 0.0, 0.0]
+            });
+            pose = pose.rotate(if along_x { Axis::Z } else { Axis::X }, tilt);
+            if on_slope {
+                pose = pose.translate([0.0, 1.0 / 8.0, 0.0]);
+            }
+
+            let segment = (offset.floor() as usize).min(chain.segments.len() - 1);
+            let light = sample_light(host, level, chain.segments[segment]);
+            let (flat, model) = models.item_model(host, id);
+            if model.is_none() {
+                push_mini_box(
+                    &mut quads,
+                    std::array::from_fn(|i| f64::from(controller[i]) + f64::from(pose.t[i]) - if i == 1 { 0.09 } else { 0.0 }),
+                    [0.14, 0.035, 0.10],
+                    item_color(id),
+                );
+                continue;
+            }
+            let copies = if distance < 16.0 * 16.0 {
+                item.stack.count.max(1).ilog2() / 2
+            } else {
+                0
+            };
+            let mut random = JavaRandom::new(i64::from(item.angle));
+            for i in 0..=copies {
+                let mut one = pose.rotate(Axis::Y, item.angle as f32);
+                // `item_3d` models already lie flat, so only the source's drop is needed.
+                one = if flat {
+                    one.translate([0.0, -0.09375, 0.0]).scale(0.5)
+                } else {
+                    let x = random.next_float() * 0.0625 * i as f32;
+                    let z = random.next_float() * 0.0625 * i as f32;
+                    // 0.5 from the belt renderer, 0.5 from `block/block`'s FIXED display.
+                    one.translate([x, 0.0, z]).scale(0.25)
+                };
+                let one = one.translate([-0.5; 3]);
+                batches
+                    .entry(id.clone())
+                    .or_default()
+                    .push(make_instance(controller, one.transform(), light));
+                pose = if flat {
+                    pose.rotate(Axis::Y, 10.0).translate([0.0, 1.0 / 16.0, 0.0])
+                } else {
+                    pose.translate([0.0, 1.0 / 64.0, 0.0])
+                };
+            }
+        }
+    }
+
+    for (id, instances) in batches {
+        if let Some(m) = models.item_model(host, &id).1 {
+            let _ = draw.draw_model_instances(m, &instances);
+        }
+    }
+    if !quads.is_empty() {
+        let _ = draw.quads(&quads);
+    }
+}
+
+/// `FunnelRenderer` with `FlapStuffs`, and `FilteringRenderer` for the filter slots.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_funnels(
+    host: &dyn ClientHost,
+    models: &mut CreateModels,
+    names: &HashMap<mod_api::ItemKey, String>,
+    funnels: &crate::funnel_hooks::Funnels,
+    above_belt: impl Fn([i32; 3]) -> bool,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    let level = host.client_session().client_level();
+    let mut batches: Vec<(ModelRef, Vec<ModelInstance>)> = Vec::new();
+    let mut push = |model: ModelRef, instance: ModelInstance| {
+        match batches.iter_mut().find(|(m, _)| *m == model) {
+            Some((_, list)) => list.push(instance),
+            None => batches.push((model, vec![instance])),
+        }
+    };
+    let mut quads = Vec::new();
+    for (pos, funnel) in funnels.iter() {
+        let away: f64 = (0..3)
+            .map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2))
+            .sum();
+        if away > 64.0 * 64.0 {
+            continue;
+        }
+        let state = funnel.state;
+        let light = sample_light(host, level, pos);
+        let flap = if state.belt.is_some() {
+            models.belt_funnel_flap
+        } else {
+            models.funnel_flap
+        };
+        if let Some(model) = flap.filter(|_| state.has_flap()) {
+            let flapness = funnel.flap.at(partial);
+            for pose in flap_poses(state.facing, flapness, 9.5 / 16.0, -state.flap_offset()) {
+                push(model, make_instance(pos, pose.transform(), light));
+            }
+        }
+
+        // `filterItemRenderDistance` is 10 blocks by default.
+        let filter = funnel.filter.as_ref().filter(|_| state.brass && away <= 100.0);
+        let Some(id) = filter.and_then(|f| names.get(&f.item())) else {
+            continue;
+        };
+        let (flat, model) = models.item_model(host, id);
+        for side in Dir::ALL {
+            if !state.slot_side_active(side) {
+                continue;
+            }
+            let slot = slot_pose(state.slot(side));
+            match model {
+                Some(model) => {
+                    push(model, make_instance(pos, filter_pose(slot, flat).transform(), light));
+                }
+                None => push_filter_box(&mut quads, pos, slot, id),
+            }
+        }
+    }
+    for (model, instances) in batches {
+        let _ = draw.draw_model_instances(model, &instances);
+    }
+    draw_targeted_slot(host, funnels, above_belt, &mut quads);
+    if !quads.is_empty() {
+        let _ = draw.quads(&quads);
+    }
+}
+
+/// `FlapStuffs.renderFlaps`: the four strips of a flap on the `facing` side of a block.
+fn flap_poses(facing: Dir, flapness: f32, pivot_z: f32, offset: f32) -> [Pose; 4] {
+    let pivot = [0.0, 10.0 / 16.0, pivot_z];
+    let base = Pose::IDENTITY
+        .translate([0.5; 3])
+        .rotate(Axis::Y, crate::funnels::horizontal_angle(facing.opposite()))
+        .translate([-0.5; 3])
+        .translate([0.075 / 16.0, 0.0, offset]);
+    std::array::from_fn(|segment| {
+        base.translate([segment as f32 * -3.05 / 16.0, 0.0, 0.0])
+            .translate(pivot)
+            .rotate(Axis::X, crate::funnels::flap_angle(flapness, segment))
+            .translate(pivot.map(|v| -v))
+    })
+}
+
+/// `ValueBoxRenderer.renderItemIntoValueBox`, then the model's FIXED display.
+fn filter_pose(slot: Pose, flat: bool) -> Pose {
+    let pose = if flat {
+        slot.scale(0.5 + 1.0 / 64.0)
+            .translate([0.0, 0.0, -0.15])
+            .rotate(Axis::Y, 180.0)
+            .rotate(Axis::X, 90.0)
+    } else {
+        slot.scale(1.0 + 1.0 / 64.0).scale(0.5)
+    };
+    pose.translate([-0.5; 3])
+}
+
+/// Stands in for a filter item without a registered model.
+fn push_filter_box(quads: &mut Vec<WorldQuad>, pos: [i32; 3], slot: Pose, id: &str) {
+    let at = std::array::from_fn(|i| f64::from(pos[i]) + f64::from(slot.t[i]));
+    push_mini_box(quads, at, [0.08; 3], item_color(id));
+}
+
+/// `BeltTunnelRenderer`, the connected tops of `BrassTunnelCTBehaviour`, and the filter and mode
+/// slots.
+pub fn draw_tunnels(
+    host: &dyn ClientHost,
+    models: &mut CreateModels,
+    names: &HashMap<mod_api::ItemKey, String>,
+    tunnels: &crate::tunnels::Tunnels<ItemStack>,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    use crate::tunnels::{MODE_SLOT, Shape, filter_slot};
+    let level = host.client_session().client_level();
+    let mut batches: Vec<(ModelRef, Vec<ModelInstance>)> = Vec::new();
+    let mut push = |model: ModelRef, instance: ModelInstance| {
+        match batches.iter_mut().find(|(m, _)| *m == model) {
+            Some((_, list)) => list.push(instance),
+            None => batches.push((model, vec![instance])),
+        }
+    };
+    let mut quads = Vec::new();
+    let sneaking = host.is_key_down("key.keyboard.left.shift");
+    let target = match host.crosshair_target() {
+        Some(mod_api::CrosshairTarget::Block { pos, hit, .. }) if !sneaking => {
+            Dir::from_vector(hit.face).map(|side| ([pos.x, pos.y, pos.z], side, hit.point))
+        }
+        _ => None,
+    };
+    for (pos, tunnel) in tunnels.iter() {
+        let away: f64 = (0..3)
+            .map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2))
+            .sum();
+        if away > 64.0 * 64.0 {
+            continue;
+        }
+        let light = sample_light(host, level, pos);
+        if let Some(model) = models.tunnel_flap {
+            for (side, flap) in &tunnel.flaps {
+                for pose in flap_poses(*side, flap.at(partial), 1.0 / 16.0, 0.0) {
+                    push(model, make_instance(pos, pose.transform(), light));
+                }
+            }
+        }
+        let distributes = tunnel.has_distribution();
+        // The window's top has no connected variant.
+        if distributes && tunnel.state.shape != Shape::Window {
+            let [left, right] = tunnel.connected.map(usize::from);
+            if let Some(model) = models.tunnel_tops[left + 2 * right] {
+                let turn = if tunnel.state.axis == Axis::Z { -90.0 } else { 0.0 };
+                let pose = Pose::IDENTITY
+                    .translate([0.5; 3])
+                    .rotate(Axis::Y, turn)
+                    .translate([-0.5; 3]);
+                push(model, make_instance(pos, pose.transform(), light));
+            }
+        }
+        if away <= 100.0 {
+            for (side, filter) in &tunnel.filters {
+                let Some(id) = names.get(&filter.item()) else {
+                    continue;
+                };
+                let slot = slot_pose(filter_slot(*side));
+                match models.item_model(host, id) {
+                    (flat, Some(model)) => {
+                        let pose = filter_pose(slot, flat);
+                        push(model, make_instance(pos, pose.transform(), light));
+                    }
+                    _ => push_filter_box(&mut quads, pos, slot, id),
+                }
+            }
+        }
+
+        let Some((_, side, point)) = target.filter(|t| t.0 == pos) else {
+            continue;
+        };
+        let local = std::array::from_fn(|i| point[i] - f64::from(pos[i]));
+        if side == Dir::Up && distributes {
+            // `ValueBox.IconValueBox`
+            let slot = slot_pose(MODE_SLOT);
+            if let Some(model) = models.tunnel_modes.get(tunnel.mode as usize).copied().flatten() {
+                let pose = slot.translate([-0.25, -0.25, -5.0 / 64.0]).scale(0.5);
+                push(model, make_instance(pos, pose.transform(), LightCoords::FULL_BRIGHT));
+            }
+            if crate::tunnels::hits(MODE_SLOT, local) {
+                // Above the connected top, which is laid over the block here.
+                push_slot_corners(&mut quads, pos, slot.translate([0.0, 0.0, -0.01]), true);
+            }
+        } else if tunnel.state.brass
+            && tunnel.has_side(side)
+            && crate::tunnels::hits(filter_slot(side), local)
+        {
+            let wide = tunnel.filter(side).is_some();
+            push_slot_corners(&mut quads, pos, slot_pose(filter_slot(side)), wide);
+        }
+    }
+    for (model, instances) in batches {
+        let _ = draw.draw_model_instances(model, &instances);
+    }
+    if !quads.is_empty() {
+        let _ = draw.quads(&quads);
+    }
+}
+
+fn push_slot_rect(
+    quads: &mut Vec<WorldQuad>,
+    pos: [i32; 3],
+    slot: Pose,
+    [x0, y0, x1, y1]: [f32; 4],
+    z: f32,
+    color: u32,
+) {
+    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|[x, y]| {
+        let p = slot.translate([x, y, z]).t;
+        std::array::from_fn(|i| f64::from(pos[i]) + f64::from(p[i]))
+    });
+    push_double_sided_quad(quads, corners, color);
+}
+
+/// `VALUE_BOX_HOVER_6PX` when `wide`, else `VALUE_BOX_HOVER_4PX`.
+fn push_slot_corners(quads: &mut Vec<WorldQuad>, pos: [i32; 3], slot: Pose, wide: bool) {
+    let pixels: &[(i32, i32)] = if wide {
+        &[
+            (5, 5), (6, 5), (9, 5), (10, 5), (5, 6), (10, 6),
+            (5, 9), (10, 9), (5, 10), (6, 10), (9, 10), (10, 10),
+        ]
+    } else {
+        &[(6, 6), (9, 6), (6, 9), (9, 9)]
+    };
+    let edge = |v: i32| -2.01 * (v as f32 / 16.0 - 0.5);
+    for &(x, y) in pixels {
+        let rect = [edge(x), edge(y), edge(x + 1), edge(y + 1)];
+        push_slot_rect(quads, pos, slot, rect, -2.01 * 0.5 / 16.0, 0xFFFF_FFFF);
+    }
+}
+
+/// `ValueBoxTransform.transform`.
+fn slot_pose(slot: crate::funnels::Slot) -> Pose {
+    Pose::IDENTITY
+        .translate(slot.centre)
+        .rotate(Axis::Y, slot.y_rot)
+        .rotate(Axis::X, slot.x_rot)
+        .scale(0.5)
+}
+
+/// `FilteringRenderer.tick` and `ValueBox.ItemValueBox`: the amount on the funnel looked at, and
+/// the corners once its slot is aimed at.
+fn draw_targeted_slot(
+    host: &dyn ClientHost,
+    funnels: &crate::funnel_hooks::Funnels,
+    above_belt: impl Fn([i32; 3]) -> bool,
+    quads: &mut Vec<WorldQuad>,
+) {
+    if host.is_key_down("key.keyboard.left.shift") {
+        return;
+    }
+    let Some(mod_api::CrosshairTarget::Block { pos, hit, .. }) = host.crosshair_target() else {
+        return;
+    };
+    let pos = [pos.x, pos.y, pos.z];
+    let (Some(funnel), Some(side)) = (funnels.get(pos), Dir::from_vector(hit.face)) else {
+        return;
+    };
+    if !funnel.state.slot_side_active(side) {
+        return;
+    }
+    let pose = slot_pose(funnel.state.slot(side));
+    let local = std::array::from_fn(|i| hit.point[i] - f64::from(pos[i]));
+    if funnel.state.hits_slot(side, local) {
+        push_slot_corners(quads, pos, pose, funnel.filter.is_some());
+    }
+
+    let label = funnel.count_label(host, above_belt([pos[0], pos[1] - 1, pos[2]]));
+    if label.is_empty() {
+        return;
+    }
+    let star = label == "*";
+    let width = if star { 4.0 } else { 6.0 * label.len() as f32 };
+    let block_item = funnel.filter.as_ref().is_some_and(|f| host.item_block(f.item()).is_some());
+    let (mut x, mut y, z, scale) = match (&funnel.filter, block_item) {
+        (None, _) => (17.5 - width - 15.0, -6.0, 7.0 - 2.75, 1.65),
+        (Some(_), true) => (17.5 - width - 7.0, 5.0, 17.25, 1.5),
+        (Some(_), false) => (17.5 - width - 7.0, 5.0, 7.0, 1.5),
+    };
+    if star {
+        x -= 1.0;
+        y += 3.0;
+    }
+    let mut cells = std::collections::BTreeSet::new();
+    for (i, ch) in label.chars().enumerate() {
+        for (row, bits) in crate::value_settings::glyph_5x7(ch).into_iter().enumerate() {
+            for bit in 0..5 {
+                if bits >> (4 - bit) & 1 == 1 {
+                    cells.insert((i as i32 * 6 + bit, row as i32));
+                }
+            }
+        }
+    }
+    let mut outline = std::collections::BTreeSet::new();
+    for &(cx, cy) in &cells {
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                outline.insert((cx + dx, cy + dy));
+            }
+        }
+    }
+    let at = |origin: f32, v: i32| -(origin + v as f32 * scale) / 64.0;
+    for (set, lift, color) in [(&outline, 0.0, 0xFF33_3333), (&cells, 0.3, 0xFFED_EDED)] {
+        for &(cx, cy) in set {
+            let rect = [at(x, cx), at(y, cy), at(x, cx + 1), at(y, cy + 1)];
+            push_slot_rect(quads, pos, pose, rect, -(z + lift) / 64.0, color);
         }
     }
 }

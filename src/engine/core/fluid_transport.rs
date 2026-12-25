@@ -325,7 +325,7 @@ mod tests {
                 accepted
             });
             assert_eq!(filled, expected);
-            assert_eq!(sent, expected.into_iter().sum());
+            assert_eq!(sent, expected.into_iter().sum::<u32>());
         }
     }
 

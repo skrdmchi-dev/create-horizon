@@ -65,6 +65,8 @@
     "create:flywheel",
     "create:andesite_funnel",
     "create:brass_funnel",
+    "create:andesite_tunnel",
+    "create:brass_tunnel",
     "create:zinc_ore",
     "create:deepslate_zinc_ore",
     "create:raw_zinc_block",

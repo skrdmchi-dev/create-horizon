@@ -500,6 +500,14 @@ pub trait Hooks<T: Clone> {
     fn held_update(&mut self, item: &mut Transported<T>, segment: i32) -> ProcessingUpdate<T> {
         self.held(item, segment).into()
     }
+    /// BeltFunnelInteractionHandler.checkForFunnels: true keeps the item where it is.
+    fn funnels(&mut self, _item: &mut Transported<T>, _next: f32, _positive: bool) -> bool {
+        false
+    }
+    /// BeltTunnelInteractionHandler.flapTunnelsAndCheckIfStuck: true keeps the item where it is.
+    fn tunnels(&mut self, _item: &mut Transported<T>, _next: f32, _positive: bool) -> bool {
+        false
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct TickResult<T> {
@@ -774,7 +782,14 @@ impl<T: Clone + PartialEq> Inventory<T> {
                     continue;
                 }
             }
-            if no_movement {
+            // Runs even for items waiting in a queue, as in the source. An emptied stack stays
+            // until the next tick removes it.
+            let caught = hooks.funnels(item, next, self.positive);
+            if caught
+                || no_movement
+                || item.stack.count == 0
+                || hooks.tunnels(item, next, self.positive)
+            {
                 front = Some(item.position);
                 i += 1;
                 continue;

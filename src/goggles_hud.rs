@@ -225,6 +225,26 @@ pub fn draw_basin_goggles_overlay(
     render_goggle_box(hud, draw, goggles_item, &lines);
 }
 
+/// `BrassTunnelBlockEntity.addToGoggleTooltip`: `(item id, count)` of every stack in the row.
+pub fn draw_tunnel_goggles_overlay(
+    hud: &mut GogglesHudState,
+    draw: &mut dyn DrawContext,
+    goggles_item: Option<ItemKey>,
+    held: &[(String, u32)],
+    wearing_goggles: bool,
+) {
+    if !wearing_goggles || held.is_empty() {
+        hud.hover_frames = 0;
+        return;
+    }
+    let mut lines = vec![vec![("Currently distributing:".to_owned(), 0xFFFF_FFFF)]];
+    for (id, count) in held {
+        lines.push(vec![(format!("> {} x{count}", display_item_name(id)), 0xFFAA_AAAA)]);
+    }
+    lines.push(vec![("Right-Click to retrieve".to_owned(), 0xFF55_5555)]);
+    render_goggle_box(hud, draw, goggles_item, &lines);
+}
+
 /// Exact 1:1 Create `IHaveGoggleInformation.containedFluidTooltip` for Fluid Tanks, Item Drains, Spouts!
 pub fn draw_fluid_container_goggles_overlay(
     hud: &mut GogglesHudState,

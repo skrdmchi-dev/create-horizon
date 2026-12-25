@@ -534,6 +534,9 @@ pub fn solve_half(start: Node, half: u8, mut read: impl FnMut(Pos) -> Option<Nod
     // 4. Propagate exact target_rpm across SpeedController <-> Top Large Cog links!
     //    Matches `SpeedControllerBlockEntity.getConveyedSpeed`: any powered input side drives
     //    the output side at the exact signed `target_rpm` (independent of input RPM magnitude).
+    // The side a controller drives must not drive it back, or a target above the input speed
+    // would overwrite the input shaft and its motor.
+    let mut driven_by: Vec<Option<usize>> = vec![None; comp_count];
     for _ in 0..=comp_count {
         let mut changed = false;
         for &(from_key, to_key, target_rpm) in &sc_links {
@@ -541,7 +544,7 @@ pub fn solve_half(start: Node, half: u8, mut read: impl FnMut(Pos) -> Option<Nod
             else {
                 continue;
             };
-            if c_from == c_to {
+            if c_from == c_to || driven_by[c_from] == Some(c_to) {
                 continue;
             }
             if comp_base[c_from].is_some_and(|b| b.abs() > 1e-4) {
@@ -549,6 +552,7 @@ pub fn solve_half(start: Node, half: u8, mut read: impl FnMut(Pos) -> Option<Nod
                 match comp_base[c_to] {
                     None => {
                         comp_base[c_to] = Some(proposed);
+                        driven_by[c_to] = Some(c_from);
                         changed = true;
                     }
                     Some(old) => {
@@ -557,6 +561,7 @@ pub fn solve_half(start: Node, half: u8, mut read: impl FnMut(Pos) -> Option<Nod
                             failure = Some(Status::ConflictingSources);
                         } else if proposed.abs() > old.abs() + 1e-3 {
                             comp_base[c_to] = Some(proposed);
+                            driven_by[c_to] = Some(c_from);
                             changed = true;
                         }
                     }
