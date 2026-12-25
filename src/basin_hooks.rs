@@ -64,6 +64,8 @@ const FILLING: &[(&str, &str, u32, &str)] = &[
     ("minecraft:dirt", "minecraft:water", 500, "minecraft:grass_block"),
     ("minecraft:apple", "create:honey", 250, "create:honeyed_apple"),
     ("minecraft:bread", "minecraft:milk", 250, "create:sweet_roll"),
+    // `GenericItemFilling`: a water bottle.
+    ("minecraft:glass_bottle", "minecraft:water", 250, "minecraft:potion"),
 ];
 
 pub fn emptied(item: &str) -> Option<&'static (&'static str, &'static str, &'static str, u32)> {
@@ -418,7 +420,7 @@ fn can_output_to(host: &dyn Host, level: LevelRef, st: &CreateState, basin: Pos,
     if state.starts_with(crate::crusher::ID) {
         return crate::crusher::takes_from_side(&state, side);
     }
-    matches!(state.split('[').next(), Some("create:depot" | "create:basin" | "create:millstone"))
+    matches!(state.split('[').next(), Some("create:depot" | "create:basin" | "create:millstone" | "create:item_drain"))
 }
 
 /// `Target` for the block at `pos`, entered from its `side`, as `tryClearingSpoutputOverflow` finds

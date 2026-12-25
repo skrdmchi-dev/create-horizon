@@ -27,6 +27,21 @@ pub fn forget_world() {
     }
 }
 
+/// Notes what a comparator reads there. Returns whether that changed.
+pub fn set_signal(pos: Pos, signal: u8) -> bool {
+    let Ok(mut signals) = SIGNALS.lock() else { return false };
+    signals.get_or_insert_default().insert(pos, signal).unwrap_or(0) != signal
+}
+
+pub fn wake_comparators(host: &mut dyn ServerHost, level: LevelRef, at: &[Pos]) {
+    for &pos in at {
+        if let Some(state) = level.block_state(host, pos) {
+            let _ = level.update_neighbors(host, pos, state, NeighbourUpdate::OutputSignal);
+        }
+    }
+}
+
+/// The comparator signal of tanks, Spouts and Item Drains.
 pub struct TankPart;
 
 impl BlockPart for TankPart {
@@ -137,11 +152,7 @@ pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: TankWrit
             let _ = level.set_block(host, pos, state, flags);
         }
     }
-    for pos in writes.comparators {
-        if let Some(state) = level.block_state(host, pos) {
-            let _ = level.update_neighbors(host, pos, state, NeighbourUpdate::OutputSignal);
-        }
-    }
+    wake_comparators(host, level, &writes.comparators);
 }
 
 fn fill_layer(host: &mut dyn ServerHost, level: LevelRef, layer: &Layer) {
@@ -298,7 +309,7 @@ pub type Tiles = Vec<Vec<Option<ModelRef>>>;
 
 /// `FluidRenderer.renderFluidBox`: a box of fluid from `low` to `high`, a tile per block, its sides
 /// hanging down from the surface.
-fn tiles(low: [f32; 3], high: [f32; 3], mut out: impl FnMut(usize, [f32; 12])) {
+pub fn tiles(low: [f32; 3], high: [f32; 3], mut out: impl FnMut(usize, [f32; 12])) {
     let cells = |low: f32, high: f32| {
         (low.floor() as i32..high.ceil() as i32)
             .map(move |c| (low.max(c as f32), high.min(c as f32 + 1.0)))

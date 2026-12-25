@@ -403,6 +403,7 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
                 "create:depot"
                     | "create:basin"
                     | "create:millstone"
+                    | crate::spout_hooks::DRAIN
                     | "create:chute"
                     | "create:smart_chute"
                     | crate::saw::ID
@@ -493,6 +494,10 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
                 let mill = self.storage.millstones.entry(pos).or_default();
                 left.count -= mill.insert(&held, left.maximum, simulate);
             }
+            crate::spout_hooks::DRAIN => {
+                let drain = self.storage.drains.entry(pos).or_default();
+                left.count -= drain.insert(&held, side, item.side_offset, simulate);
+            }
             crate::saw::ID if block.contains("facing=up") => {
                 if self.storage.saws.get(&pos).is_none_or(|s| s.is_empty()) {
                     if !simulate {
@@ -543,7 +548,7 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
     }
 
     fn has_processor(&self, pos: Pos) -> bool {
-        self.kinetics
+        self.storage.spouts.contains_key(&pos) || self.kinetics
             .nodes
             .get(&pos)
             .is_some_and(|n| matches!(n.block_id.as_str(), "create:mechanical_press" | deployer_hooks::ID))
@@ -566,6 +571,9 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
         processor: Pos,
         item: &mut Transported<ItemStack>,
     ) -> ProcessingUpdate<ItemStack> {
+        if let Some(update) = crate::spout_hooks::on_belt(self.host, self.storage, self.random, processor, item, false) {
+            return update;
+        }
         if let Some(update) = self.deploy(processor, item, false) {
             return update;
         }
@@ -590,6 +598,9 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
         processor: Pos,
         item: &mut Transported<ItemStack>,
     ) -> ProcessingUpdate<ItemStack> {
+        if let Some(update) = crate::spout_hooks::on_belt(self.host, self.storage, self.random, processor, item, true) {
+            return update;
+        }
         if let Some(update) = self.deploy(processor, item, true) {
             return update;
         }
@@ -687,6 +698,7 @@ pub(crate) fn takes_from_machine(
                 "create:depot"
                     | "create:basin"
                     | "create:millstone"
+                    | crate::spout_hooks::DRAIN
                     | "create:chute"
                     | "create:smart_chute"
             ) || (parse_state_str(&s).id == crate::saw::ID && s.contains("facing=up"))

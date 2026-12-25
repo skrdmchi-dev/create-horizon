@@ -406,7 +406,7 @@ impl Access for Around<'_> {
         } else if let Some(basin) = s.basins.get(&at) {
             [2, 3, 0, 1].iter().filter_map(|&t| basin.core.fluid(t)).map(|f| (f.key.clone(), f.amount)).collect()
         } else {
-            let tank = s.drains.get(&at).or_else(|| s.spouts.get(&at).map(|s| &s.tank));
+            let tank = s.drains.get(&at).map(|d| &d.tank).or_else(|| s.spouts.get(&at).map(|s| &s.tank));
             tank.and_then(|t| t.fluid.clone()).into_iter().collect()
         }
     }
@@ -424,7 +424,7 @@ impl Access for Around<'_> {
             return basin.core.drain_fluid(request, simulate).returned.map(|f| (f.key, f.amount)).filter(|f| f.1 > 0);
         }
         let tank = match s.drains.get_mut(&at) {
-            Some(drain) => drain,
+            Some(drain) => &mut drain.tank,
             None => &mut s.spouts.get_mut(&at)?.tank,
         };
         let (id, there) = tank.fluid.as_mut().filter(|f| fluid.is_none_or(|w| w == f.0))?;
@@ -698,11 +698,23 @@ pub fn draw(host: &dyn ClientHost, models: &PipeModels, pipes: &Pipes, partial: 
     }
 }
 
+/// `FluidFX.getFluidParticle`: crumbs of the still fluid.
+fn fluid_particle(block: ParticleKey, fluid: &str) -> ParticleOptions {
+    let (texture, tint) = match fluid {
+        "minecraft:water" => ("minecraft:block/water_still".to_owned(), 0x3F_76E4),
+        "minecraft:lava" => ("minecraft:block/lava_still".to_owned(), 0xFF_FFFF),
+        other => (format!("create:fluid/{}_still", other.rsplit(':').next().unwrap_or_default()), 0xFF_FFFF),
+    };
+    ParticleOptions::block(block, texture, tint)
+}
+
 /// `PipeConnection.spawnParticles`: drops at the ends of pipes, on the client.
 pub fn show_drops(host: &mut dyn ClientHost, keys: [ParticleKey; 3]) {
     let mut out = Vec::new();
     if let Ok(mut st) = state().lock() {
         let st = &mut *st;
+        let drops = std::mem::take(&mut st.fluid_drops);
+        out.extend(drops.into_iter().map(|(fluid, at, motion)| (fluid_particle(keys[0], &fluid), at, motion)));
         let Some(eye) = st.camera_pos else { return };
         for (pos, pipe) in st.storage.pipes.iter() {
             // `MAX_PARTICLE_RENDER_DISTANCE`
@@ -741,14 +753,7 @@ pub fn show_drops(host: &mut dyn ClientHost, keys: [ParticleKey; 3]) {
                 let options = match (open, flow.fluid.as_str()) {
                     (false, "minecraft:water") => ParticleOptions::simple(keys[1]),
                     (false, "minecraft:lava") => ParticleOptions::simple(keys[2]),
-                    (_, fluid) => {
-                        let (texture, tint) = match fluid {
-                            "minecraft:water" => ("minecraft:block/water_still".to_owned(), 0x3F_76E4),
-                            "minecraft:lava" => ("minecraft:block/lava_still".to_owned(), 0xFF_FFFF),
-                            other => (format!("create:fluid/{}_still", other.rsplit(':').next().unwrap_or_default()), 0xFF_FFFF),
-                        };
-                        ParticleOptions::block(keys[0], texture, tint)
-                    }
+                    (_, fluid) => fluid_particle(keys[0], fluid),
                 };
                 out.push((options, spot, motion));
             }

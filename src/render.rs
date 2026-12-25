@@ -1387,104 +1387,17 @@ pub fn draw_storage_contents(
     partial: f32,
     draw: &mut dyn WorldDrawContext,
 ) {
-    let mut fluid_water_insts = Vec::new();
-    let mut fluid_lava_insts = Vec::new();
-    let mut fluid_choc_insts = Vec::new();
-    let mut fluid_honey_insts = Vec::new();
     let client_level = host.client_session().client_level();
-
-    // Helper to push an animated terrain-atlas fluid cuboid into the right batch
-    let mut push_fluid_box = |pos: [i32; 3],
-                              fluid_id: &str,
-                              xf: [f32; 12],
-                              fl: LightCoords| {
-        let make_fluid = |color: u32, l: LightCoords| {
-            let mut inst = ModelInstance::new(
-                [pos[0] as f64, pos[1] as f64, pos[2] as f64],
-                xf,
-                color,
-                l,
-                Overlay::NONE,
-            );
-            inst.color = color;
-            inst
-        };
-        match fluid_id {
-            "minecraft:water" => {
-                if models.fluid_water.is_some() {
-                    fluid_water_insts.push(make_fluid(0xD43F_76E4, fl));
-                }
-            }
-            "minecraft:lava" => {
-                if models.fluid_lava.is_some() {
-                    fluid_lava_insts.push(make_fluid(0xFFFF_FFFF, LightCoords::FULL_BRIGHT));
-                }
-            }
-            "create:chocolate" => {
-                if models.fluid_chocolate.is_some() {
-                    fluid_choc_insts.push(make_fluid(0xFFFF_FFFF, fl));
-                }
-            }
-            "create:honey" => {
-                if models.fluid_honey.is_some() {
-                    fluid_honey_insts.push(make_fluid(0xE8FF_FFFF, fl));
-                }
-            }
-            _ => {
-                if models.fluid_water.is_some() {
-                    fluid_water_insts.push(make_fluid(0xD43F_76E4, fl));
-                }
-            }
-        }
-    };
-
-    // Render animated fluid recessed inside Item Drains (BUG-06!)
-    for (&pos, drain) in &storage.drains {
-        if let Some((fluid_id, amt)) = &drain.fluid {
-            if *amt > 0 {
-                let frac = (*amt as f32 / drain.capacity.max(1) as f32).clamp(0.05, 1.0);
-                let h = 0.56 * frac;
-                let xf = [
-                    0.96, 0.0, 0.0, 0.02,
-                    0.0,  h,   0.0, 0.14,
-                    0.0,  0.0, 0.96, 0.02,
-                ];
-                let fl = sample_light(host, client_level, [pos[0], pos[1] + 1, pos[2]]);
-                push_fluid_box(pos, fluid_id, xf, fl);
-            }
-        }
-    }
-
     crate::pipe_hooks::draw(host, &models.pipes, &storage.pipes, partial, draw);
     crate::tank_hooks::draw(host, &models.fluid_tiles, &storage.tanks, partial, draw);
+    crate::spout_hooks::draw_fluids(host, &models.fluid_tiles, storage, partial, draw);
 
-    // Render Spout fluid window, animated extending nozzle & liquid pouring stream (BUG-11!)
+    // The nozzle: its lower parts slide up while it pours.
     let mut spout_tops = Vec::new();
     let mut spout_middles = Vec::new();
     let mut spout_bottoms = Vec::new();
     for (&pos, spout) in &storage.spouts {
         let fl = sample_light(host, client_level, pos);
-        if let Some((fluid_id, amt)) = &spout.tank.fluid {
-            if *amt > 0 {
-                let frac = (*amt as f32 / spout.tank.capacity.max(1) as f32).clamp(0.05, 1.0);
-                let h = 0.36 * frac;
-                let xf = [
-                    0.78, 0.0, 0.0, 0.11,
-                    0.0,  h,   0.0, 0.38,
-                    0.0,  0.0, 0.78, 0.11,
-                ];
-                push_fluid_box(pos, fluid_id, xf, fl);
-                // Pouring liquid stream while `processing_ticks >= 5`!
-                if spout.processing_ticks >= 5 {
-                    let sxf = [
-                        0.18, 0.0, 0.0, 0.41,
-                        0.0,  1.25, 0.0, -1.15,
-                        0.0,  0.0, 0.18, 0.41,
-                    ];
-                    push_fluid_box(pos, fluid_id, sxf, fl);
-                }
-            }
-        }
         // Exact 1:1 `SpoutRenderer.java:74-88`: telescope nozzle rings UPWARD when squeezing (zero gap!)
         let left = spout.processing_ticks as f32 - partial;
         let squeeze = if left < 0.0 {
@@ -1494,8 +1407,7 @@ pub fn draw_storage_contents(
         } else if left < 10.0 {
             1.0
         } else {
-            let progress = (1.0 - (left - 5.0) / 10.0).clamp(0.0, 1.0);
-            1.0 - (2.0 * progress - 1.0).powi(2)
+            crate::spout_hooks::stream_width(left)
         };
         spout_tops.push(make_instance(
             pos,
@@ -1514,7 +1426,6 @@ pub fn draw_storage_contents(
         ));
     }
 
-    // Submit real animated textured fluid surfaces first, then crisp 3D items!
     let submit = |draw: &mut dyn WorldDrawContext, model: Option<ModelRef>, list: &[ModelInstance]| {
         if let Some(m) = model {
             if !list.is_empty() {
@@ -1522,10 +1433,6 @@ pub fn draw_storage_contents(
             }
         }
     };
-    submit(draw, models.fluid_water, &fluid_water_insts);
-    submit(draw, models.fluid_lava, &fluid_lava_insts);
-    submit(draw, models.fluid_chocolate, &fluid_choc_insts);
-    submit(draw, models.fluid_honey, &fluid_honey_insts);
     submit(draw, models.spout_top, &spout_tops);
     submit(draw, models.spout_middle, &spout_middles);
     submit(draw, models.spout_bottom, &spout_bottoms);
@@ -2714,7 +2621,7 @@ pub fn draw_depot_items(
         let slide = storage.depot_slides.get(pos);
         let [x, z] = slide.map_or([0.0; 2], |s| s.offset(partial));
         let pose = Pose::IDENTITY.translate([0.5 + x, 15.0 / 16.0, 0.5 + z]);
-        items.push((*pos, held, pose, slide.map_or(180, |s| s.angle), JavaRandom::new(0)));
+        items.push((*pos, held, pose, Some(slide.map_or(180, |s| s.angle)), JavaRandom::new(0)));
     }
     for (pos, outputs) in &storage.depot_outputs {
         for (i, held) in outputs.iter().enumerate() {
@@ -2730,8 +2637,35 @@ pub fn draw_depot_items(
             } else {
                 (pose, angle)
             };
-            items.push((*pos, held, pose, angle, random));
+            items.push((*pos, held, pose, Some(angle), random));
         }
+    }
+    // `ItemDrainRenderer.renderItem`: it rolls across.
+    for (pos, drain) in &storage.drains {
+        let Some(held) = drain.held.as_ref().filter(|_| drain.way.axis() != Axis::Y) else { continue };
+        let upright = models.item_look(&held.item_id).is_some_and(|l| l.is(item_models::UPRIGHT));
+        let at = drain.before + (drain.at - drain.before) * partial;
+        let v = drain.way.vector().map(|c| c as f32);
+        let along_x = drain.way.axis() == Axis::Z;
+        let [x, z] = if along_x { [drain.side_offset, 0.0] } else { [0.0, -drain.side_offset] };
+        let slide = [x - v[0] * (0.5 - at), 0.0, z - v[2] * (0.5 - at)];
+        let lift = if upright { 3.0 / 32.0 } else { 0.0 };
+        let mut pose = Pose::IDENTITY.translate([0.5 + slide[0], 15.0 / 16.0 + lift, 0.5 + slide[2]]);
+        let roll = (v[0] + v[2]) * at * 360.0;
+        let (turn, degrees) = if along_x { (Axis::X, roll) } else { (Axis::Z, -roll) };
+        pose = pose.rotate(turn, degrees);
+        if upright {
+            let away: [f32; 3] =
+                std::array::from_fn(|i| (f64::from(pos[i]) + 0.5 + f64::from(slide[i]) - view.camera[i]) as f32);
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let (x, z) = if along_x {
+                (away[0], away[1] * sin + away[2] * cos)
+            } else {
+                (away[0] * cos - away[1] * sin, away[2])
+            };
+            pose = pose.rotate(Axis::Y, z.atan2(-x).to_degrees() - 90.0).translate([0.0, 0.0, -1.0 / 16.0]);
+        }
+        items.push((*pos, held, pose, None, JavaRandom::new(0)));
     }
     for (pos, held, mut pose, angle, mut random) in items {
         let away: f64 = (0..3).map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).sum();
@@ -2749,8 +2683,8 @@ pub fn draw_depot_items(
             continue;
         };
         let (flat, upright) = (look.flat(), look.is(item_models::UPRIGHT));
-        pose = pose.rotate(Axis::Y, angle as f32);
-        if upright {
+        pose = pose.rotate(Axis::Y, angle.unwrap_or(0) as f32);
+        if upright && angle.is_some() {
             pose = pose
                 .rotate(Axis::Y, facing_camera(pos.map(|v| f64::from(v) + 0.5), view))
                 .translate([0.0, 3.0 / 32.0, -1.0 / 16.0]);
@@ -2764,7 +2698,8 @@ pub fn draw_depot_items(
             }
             one = one.scale(0.5);
             if flat && !upright {
-                one = one.translate([0.0, -3.0 / 16.0, 0.0]).rotate(Axis::X, 90.0);
+                let down = if angle.is_some() { -3.0 / 16.0 } else { 0.0 };
+                one = one.translate([0.0, down, 0.0]).rotate(Axis::X, 90.0);
             }
             if !models.real(host, &held.item_id, held.data.as_deref(), pos, one, Display::Fixed, light) {
                 batches

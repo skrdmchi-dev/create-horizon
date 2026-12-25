@@ -37,6 +37,7 @@ mod saw_recipes;
 mod value_settings;
 mod pipe_hooks;
 mod pipes;
+mod spout_hooks;
 mod tank_hooks;
 mod tanks;
 mod vault_hooks;
@@ -117,6 +118,8 @@ struct CreateState {
     soul_flame_particle_key: Option<ParticleKey>,
     splash_particle_key: Option<ParticleKey>,
     pipe_particle_keys: Option<[ParticleKey; 3]>,
+    /// Fluid particles to show: the fluid, where, and how they move.
+    fluid_drops: Vec<(String, [f64; 3], [f64; 3])>,
     cloud_particle_key: Option<ParticleKey>,
     smoke_particle_key: Option<ParticleKey>,
     /// Queued 28-flame Blaze Burner fuel bursts `(pos, soul)` emitted on next client tick
@@ -193,6 +196,7 @@ impl CreateState {
         self.dropped_stacks.clear();
         self.dropped_items.clear();
         self.basin_crumbs.clear();
+        self.fluid_drops.clear();
         self.dropped_deployer_items.clear();
         self.chute_crumbs.clear();
         self.pending_filters.clear();
@@ -528,7 +532,16 @@ fn resolve_item_id(host: &dyn Host, key: ItemKey) -> Option<String> {
 fn make_stack(host: &dyn Host, id: &str, count: u32) -> Option<ItemStack> {
     let ident = Identifier::parse(id).ok()?;
     let key = host.item_key(&ident)?;
-    ItemStack::new(key, count)
+    let stack = ItemStack::new(key, count)?;
+    if id != "minecraft:potion" {
+        return Some(stack);
+    }
+    // Without anything said about it, a potion is a water bottle.
+    let mut water = mod_api::Compound::new();
+    water.insert("potion".into(), mod_api::Tag::String("minecraft:water".into()));
+    let contents = mod_api::ComponentId::new("minecraft:potion_contents")?;
+    let bottle = mod_api::ItemResource::of(&stack).with_component(host, &contents, mod_api::Tag::Compound(water)).ok()?;
+    bottle.to_stack(count)
 }
 
 fn goggles_item_key(host: &dyn Host) -> Option<ItemKey> {
@@ -1214,8 +1227,10 @@ fn apply_block_change(
         if id != saw::ID && let Some(mut saw) = st.storage.saws.remove(&pos) {
             st.dropped_items.extend(saw.take_all().into_iter().map(|h| (pos, h)));
         }
-        if id != "create:item_drain" {
-            st.storage.drains.remove(&pos);
+        if id == spout_hooks::DRAIN {
+            st.storage.drains.entry(pos).or_default();
+        } else if let Some(held) = st.storage.drains.remove(&pos).and_then(|d| d.held) {
+            st.dropped_items.push((pos, held));
         }
         if id == "create:spout" {
             st.storage.spouts.entry(pos).or_default();
@@ -1305,10 +1320,7 @@ fn adopt_block(
                 } else if p.id == "create:spout" {
                     st.storage.spouts.entry(pos).or_default();
                 } else if p.id == "create:item_drain" {
-                    st.storage
-                        .drains
-                        .entry(pos)
-                        .or_insert_with(|| FluidContainerState::new(1500));
+                    st.storage.drains.entry(pos).or_default();
                 } else if p.id == "create:deployer" {
                     st.storage.deployers.entry(pos).or_default();
                 } else if p.id == "create:blaze_burner" {
@@ -1377,7 +1389,7 @@ impl Hooks for CreateMod {
             let key = registrar.block_key(id);
             registrar.block_part(key, pipe_hooks::PipePart);
         }
-        for id in [tanks::ID, tanks::CREATIVE_ID] {
+        for id in [tanks::ID, tanks::CREATIVE_ID, spout_hooks::SPOUT, spout_hooks::DRAIN] {
             let key = registrar.block_key(id);
             registrar.block_part(key, tank_hooks::TankPart);
         }
@@ -2578,7 +2590,7 @@ impl Hooks for CreateMod {
                         .storage
                         .drains
                         .get(&bpos)
-                        .cloned()
+                        .map(|d| d.tank.clone())
                         .unwrap_or_else(|| FluidContainerState::new(1500)),
                     "create:spout" => st
                         .storage
@@ -2856,6 +2868,13 @@ impl Hooks for CreateMod {
                     };
                     return Flow::Cancel;
                 }
+                if spout_hooks::classify(client, &state_str, held_id.as_deref(), sneaking).is_some() {
+                    if let Ok(mut st) = state().lock() {
+                        st.last_basin_bucket_tick = st.tick_counter;
+                    }
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
                 if pipe_hooks::classify(&state_str, event.click.pos, held_id.as_deref(), sneaking, click_face, click_point).is_some() {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
@@ -2962,23 +2981,6 @@ impl Hooks for CreateMod {
                 }
             }
 
-            if !sneaking
-                && matches!(
-                    parsed.id,
-                    "create:item_drain" | "create:spout"
-                )
-            {
-                match held_id.as_deref() {
-                    Some("minecraft:water_bucket" | "minecraft:lava_bucket" | "minecraft:bucket") => {
-                        if let Ok(mut st) = state().lock() {
-                            st.last_basin_bucket_tick = st.tick_counter;
-                        }
-                        *event.cancellation_result = InteractionResult::Success;
-                        return Flow::Cancel;
-                    }
-                    _ => {}
-                }
-            }
             if parsed.id == saw::ID && parsed.facing == Some("up") && held_id.is_none() {
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
@@ -3113,6 +3115,15 @@ impl Hooks for CreateMod {
                 } else {
                     InteractionResult::Success
                 };
+                return Flow::Cancel;
+            }
+            if let Some(click) = spout_hooks::classify(server, &state_str, held_id.as_deref(), sneaking) {
+                if let Ok(mut st) = state().lock() {
+                    st.last_basin_bucket_tick = st.tick_counter;
+                    adopt_block(server, level, &mut st, pos);
+                }
+                spout_hooks::click_server(server, level, pos, event.click.player, click);
+                *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
             if let Some(click) = pipe_hooks::classify(&state_str, pos, held_id.as_deref(), sneaking, click_face, click_point) {
@@ -3452,129 +3463,6 @@ impl Hooks for CreateMod {
             return Flow::Cancel;
         }
 
-        // 4c. Item Drain (1,500mB, BUG-06!), Fluid Tank / Creative Fluid Tank (8,000mB, BUG-08!), Spout (1,000mB) bucket pouring
-        if matches!(
-            block_id.as_str(),
-            "create:item_drain" | "create:spout"
-        ) && !sneaking
-        {
-            if matches!(
-                held_id.as_deref(),
-                Some("minecraft:water_bucket" | "minecraft:lava_bucket" | "minecraft:bucket")
-            ) {
-                if let Ok(mut st) = state().lock() {
-                    st.last_basin_bucket_tick = st.tick_counter;
-                    let is_drain = block_id == "create:item_drain";
-                    let container = if is_drain {
-                        st.storage
-                            .drains
-                            .entry(pos)
-                            .or_insert_with(|| FluidContainerState::new(1500))
-                    } else {
-                        &mut st.storage.spouts.entry(pos).or_default().tank
-                    };
-                    match held_id.as_deref() {
-                        Some("minecraft:water_bucket") => {
-                            let added = container.add_fluid("minecraft:water", 1000);
-                            drop(st);
-                            if added {
-                                let _ = level.play_sound(
-                                    server,
-                                    "minecraft:item.bucket.empty",
-                                    [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5],
-                                    SoundSource::Blocks,
-                                    1.0,
-                                    1.0,
-                                );
-                                if let Some(p) = player.as_ref() {
-                                    if !p.is_creative(server).unwrap_or(false) {
-                                        consume_held_in_survival(
-                                            server,
-                                            event.click.player,
-                                            "minecraft:water_bucket",
-                                        );
-                                        if let Some(empty) =
-                                            make_stack(server, "minecraft:bucket", 1)
-                                        {
-                                            let _ = p.give_stack(server, empty);
-                                        }
-                                    }
-                                }
-                            }
-                            *event.cancellation_result = InteractionResult::Success;
-                            return Flow::Cancel;
-                        }
-                        Some("minecraft:lava_bucket") => {
-                            let added = container.add_fluid("minecraft:lava", 1000);
-                            drop(st);
-                            if added {
-                                let _ = level.play_sound(
-                                    server,
-                                    "minecraft:item.bucket.empty_lava",
-                                    [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5],
-                                    SoundSource::Blocks,
-                                    1.0,
-                                    1.0,
-                                );
-                                if let Some(p) = player.as_ref() {
-                                    if !p.is_creative(server).unwrap_or(false) {
-                                        consume_held_in_survival(
-                                            server,
-                                            event.click.player,
-                                            "minecraft:lava_bucket",
-                                        );
-                                        if let Some(empty) =
-                                            make_stack(server, "minecraft:bucket", 1)
-                                        {
-                                            let _ = p.give_stack(server, empty);
-                                        }
-                                    }
-                                }
-                            }
-                            *event.cancellation_result = InteractionResult::Success;
-                            return Flow::Cancel;
-                        }
-                        Some("minecraft:bucket") => {
-                            let taken = container.take_fluid(1000);
-                            drop(st);
-                            if let Some(fid) = taken {
-                                let (bucket_id, snd) = match fid.as_str() {
-                                    "minecraft:lava" => (
-                                        "minecraft:lava_bucket",
-                                        "minecraft:item.bucket.fill_lava",
-                                    ),
-                                    _ => ("minecraft:water_bucket", "minecraft:item.bucket.fill"),
-                                };
-                                let _ = level.play_sound(
-                                    server,
-                                    snd,
-                                    [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5],
-                                    SoundSource::Blocks,
-                                    1.0,
-                                    1.0,
-                                );
-                                if let Some(p) = player.as_ref() {
-                                    if !p.is_creative(server).unwrap_or(false) {
-                                        consume_held_in_survival(
-                                            server,
-                                            event.click.player,
-                                            "minecraft:bucket",
-                                        );
-                                    }
-                                    if let Some(filled) = make_stack(server, bucket_id, 1) {
-                                        let _ = p.give_stack(server, filled);
-                                    }
-                                }
-                            }
-                            *event.cancellation_result = InteractionResult::Success;
-                            return Flow::Cancel;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
         // 4d. Piston Extension Pole chain placement helper (`PistonExtensionPoleBlock.PlacementHelper`)
         if !sneaking
             && held_id.as_deref() == Some("create:piston_extension_pole")
@@ -3744,7 +3632,6 @@ impl Hooks for CreateMod {
                                     || s.starts_with("create:creative_fluid_tank")
                                     || s.starts_with("create:fluid_tank")
                                         && client.player(event.click.player).is_some_and(|p| p.is_creative(client).unwrap_or(false))
-                                    || s.starts_with("create:spout")
                             })
                 );
                 let id = resolve_item_id(client, event.click.stack.item());
@@ -3900,6 +3787,7 @@ impl CreateMod {
         let mut vault_writes = vault_hooks::VaultWrites::default();
         let mut tank_writes = tank_hooks::TankWrites::default();
         let mut pipe_writes = pipe_hooks::PipeWrites::default();
+        let mut spout_writes = spout_hooks::SpoutWrites::default();
         let mut windmill_writes = windmills::Writes::default();
         let mut fan_writes = fan_hooks::FanWrites::default();
         let mut crusher_writes = crusher::CrusherWrites::default();
@@ -4262,104 +4150,16 @@ impl CreateMod {
                 &mut fan_writes,
             );
 
-            // 12. Spouts: Auto-pull fluid from Tank/Drain above & pour onto Depot 2 blocks below (BUG-11!)
-            let spout_positions: Vec<[i32; 3]> = st.storage.spouts.keys().copied().collect();
-            for spos in spout_positions {
-                // Pull fluid from Tank/Creative Tank/Drain directly above (y+1) or through a pipe (y+2)
-                for dy in [1i32, 2i32] {
-                    let src_pos = [spos[0], spos[1] + dy, spos[2]];
-                    let avail = st.storage.tanks.fluid(src_pos).map(|(f, a)| (f.to_owned(), a, false)).or_else(|| {
-                        let drain = st.storage.drains.get(&src_pos)?;
-                        drain.fluid.as_ref().map(|(f, a)| (f.clone(), *a, false))
-                    });
-                    if let Some((fid, amt, creative)) = avail {
-                        if amt > 0 || creative {
-                            let need = st
-                                .storage
-                                .spouts
-                                .get(&spos)
-                                .map_or(0, |sp| sp.tank.capacity.saturating_sub(sp.tank.amount()));
-                            let xfer = need.min(if creative { 250 } else { amt.min(250) });
-                            if xfer > 0 {
-                                let ok = st
-                                    .storage
-                                    .spouts
-                                    .get_mut(&spos)
-                                    .is_some_and(|sp| sp.tank.add_fluid(&fid, xfer));
-                                if ok && !creative {
-                                    if st.storage.tanks.drain(src_pos, xfer, false).is_some() {
-                                    } else if let Some(d) = st.storage.drains.get_mut(&src_pos) {
-                                        let _ = d.take_fluid(xfer);
-                                    }
-                                }
-                            }
-                            break;
-                        }
-                    }
-                }
-                let depot_pos = [spos[0], spos[1] - 2, spos[2]];
-                let recipe_opt = st.storage.depots.get(&depot_pos).and_then(|held| {
-                    if !st.storage.depot_ready(depot_pos) {
-                        return None;
-                    }
-                    let sp = st.storage.spouts.get(&spos)?;
-                    let (fid, amt) = sp.tank.fluid.as_ref()?;
-                    let (out_id, cost) = recipes::spouting_result(&held.item_id, fid)?;
-                    (*amt >= cost).then_some((out_id, cost, fid.clone()))
-                });
-                if let Some((out_id, cost, fid)) = recipe_opt {
-                    let mut fire_now = false;
-                    let mut drip_now = false;
-                    if let Some(sp) = st.storage.spouts.get_mut(&spos) {
-                        if sp.processing_ticks < 0 {
-                            sp.processing_ticks = 20;
-                            sounds.push((
-                                "minecraft:item.bucket.empty",
-                                [spos[0] as f64 + 0.5, spos[1] as f64 - 0.5, spos[2] as f64 + 0.5],
-                                0.55,
-                                1.1,
-                            ));
-                        } else {
-                            sp.processing_ticks -= 1;
-                            if sp.processing_ticks >= 8 {
-                                drip_now = true;
-                            }
-                            if sp.processing_ticks == 5 {
-                                fire_now = true;
-                                let _ = sp.tank.take_fluid(cost);
-                            }
-                        }
-                    }
-                    if drip_now {
-                        let pk = if fid == "minecraft:lava" { 2 } else { 1 };
-                        st.pending_env_particles.push((
-                            [spos[0] as f64 + 0.5, spos[1] as f64 - 0.25, spos[2] as f64 + 0.5],
-                            [0.0, -0.14, 0.0],
-                            pk,
-                        ));
-                    }
-                    if fire_now {
-                        let over = convert_on_depot(host, &mut st, depot_pos, out_id, 1);
-                        if over > 0 {
-                            let [x, y, z] = depot_pos.map(f64::from);
-                            spawns.push(([x + 0.5, y + 1.0, z + 0.5], out_id, over, [0.0; 3]));
-                        }
-                        let pk = if fid == "minecraft:lava" { 2 } else { 1 };
-                        for i in 0..10 {
-                            let a = i as f64 * 0.628;
-                            st.pending_env_particles.push((
-                                [spos[0] as f64 + 0.5, spos[1] as f64 - 1.15, spos[2] as f64 + 0.5],
-                                [a.cos() * 0.08, 0.12, a.sin() * 0.08],
-                                pk,
-                            ));
-                        }
-                    }
-                } else if let Some(sp) = st.storage.spouts.get_mut(&spos) {
-                    if sp.processing_ticks >= 0 {
-                        sp.processing_ticks -= 1;
-                    }
-                }
-            }
+            // 12. Spouts and Item Drains.
+            spout_hooks::tick(
+                host,
+                overworld,
+                &mut st,
+                &world_items,
+                &mut absorbed_indices,
+                &mut spout_writes,
+                &mut funnel_writes,
+            );
 
             // 13. Crushing Wheels.
             crusher::tick(
@@ -4753,6 +4553,7 @@ impl CreateMod {
         vault_hooks::apply_writes(host, overworld, vault_writes);
         tank_hooks::apply_writes(host, overworld, tank_writes);
         pipe_hooks::apply_writes(host, overworld, pipe_writes);
+        spout_hooks::apply_writes(host, overworld, spout_writes);
         windmills::apply_writes(host, overworld, windmill_writes);
         fan_hooks::apply_writes(host, overworld, fan_writes);
         crusher::apply_writes(host, overworld, crusher_writes);

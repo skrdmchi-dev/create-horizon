@@ -1113,18 +1113,24 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
         blocks.insert(pos);
         add(pos, "FluidTank", write_tank(tank));
     }
-    for (&pos, tank) in &storage.drains {
+    for (&pos, drain) in &storage.drains {
         blocks.insert(pos);
-        if tank.amount() > 0 {
-            let mut c = Compound::new();
-            write_fluid(&mut c, &tank.fluid);
-            add(pos, "Tank", c);
+        let mut c = Compound::new();
+        write_fluid(&mut c, &drain.tank.fluid);
+        put_int(&mut c, "ProcessingTicks", drain.ticks);
+        if let Some(held) = &drain.held {
+            put(&mut c, "HeldItem", Tag::Compound(write_held(&host, held)));
+            put_float(&mut c, "Pos", drain.at);
+            put_float(&mut c, "Offset", drain.side_offset);
+            put_text(&mut c, "InSide", drain.way.name());
         }
+        add(pos, "Drain", c);
     }
     for (&pos, spout) in &storage.spouts {
         blocks.insert(pos);
         let mut c = Compound::new();
         put_int(&mut c, "ProcessingTicks", spout.processing_ticks);
+        put_bool(&mut c, "OnBlock", spout.on_block);
         write_fluid(&mut c, &spout.tank.fluid);
         add(pos, "Spout", c);
     }
@@ -1352,13 +1358,23 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
             }
         }
         "create:item_drain" => {
-            if let (Some(t), Some(tank)) = (child(c, "Tank"), st.storage.drains.get_mut(&pos)) {
-                fill(tank, read_fluid(t));
+            // Without an item before Drains took any.
+            let old = child(c, "Tank");
+            if let (Some(d), Some(drain)) = (child(c, "Drain").or(old), st.storage.drains.get_mut(&pos)) {
+                fill(&mut drain.tank, read_fluid(d));
+                drain.ticks = int(d, "ProcessingTicks").unwrap_or(0);
+                drain.held = child(d, "HeldItem").and_then(|h| read_held(&host, h));
+                drain.at = float(d, "Pos").unwrap_or(0.0);
+                drain.before = drain.at;
+                drain.side_offset = float(d, "Offset").unwrap_or(0.0);
+                let side = text(d, "InSide");
+                drain.way = Dir::ALL.into_iter().find(|w| Some(w.name()) == side.as_deref()).unwrap_or(Dir::North);
             }
         }
         "create:spout" => {
             if let (Some(s), Some(spout)) = (child(c, "Spout"), st.storage.spouts.get_mut(&pos)) {
                 spout.processing_ticks = int(s, "ProcessingTicks").unwrap_or(-1);
+                spout.on_block = flag(s, "OnBlock");
                 fill(&mut spout.tank, read_fluid(s));
             }
         }
@@ -1404,6 +1420,8 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
 
 fn fill(tank: &mut FluidContainerState, fluid: Option<(String, u32)>) {
     tank.fluid = fluid.map(|(id, amount)| (id, amount.min(tank.capacity)));
+    tank.level.value = tank.fraction();
+    tank.tick_level();
 }
 
 /// Gives a belt that has just been put together the items it was saved with.

@@ -483,7 +483,7 @@ impl Tanks {
     /// `ComparatorUtil.fractionToRedstoneLevel`
     pub fn signal(&self, pos: Pos) -> u8 {
         let fraction = self.tank(pos).map_or(0.0, |(_, t)| f64::from(t.fraction()));
-        (fraction * 14.0 + f64::from(u8::from(fraction > 0.0))).clamp(0.0, 15.0) as u8
+        signal_of(fraction)
     }
 
     pub fn look(&self, pos: Pos) -> Option<Look> {
@@ -505,6 +505,11 @@ impl Tanks {
             },
         })
     }
+}
+
+/// `ComparatorUtil.fractionToRedstoneLevel`
+pub fn signal_of(fraction: f64) -> u8 {
+    (fraction * 14.0 + f64::from(u8::from(fraction > 0.0))).clamp(0.0, 15.0) as u8
 }
 
 #[cfg(test)]

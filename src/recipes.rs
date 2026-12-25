@@ -78,6 +78,9 @@ pub struct FluidContainerState {
     pub fluid: Option<(String, u32)>,
     pub capacity: u32,
     pub creative: bool,
+    /// `SmartFluidTankBehaviour.TankSegment`: the fluid and level as drawn.
+    pub shown: Option<String>,
+    pub level: crate::engine::basin::FluidLevel,
 }
 
 impl FluidContainerState {
@@ -86,7 +89,25 @@ impl FluidContainerState {
             fluid: None,
             capacity,
             creative: false,
+            shown: None,
+            level: crate::engine::basin::FluidLevel { speed: 0.25, ..Default::default() },
         }
+    }
+
+    pub fn fraction(&self) -> f32 {
+        self.amount() as f32 / self.capacity.max(1) as f32
+    }
+
+    pub fn signal(&self) -> u8 {
+        crate::tanks::signal_of(f64::from(self.fraction()))
+    }
+
+    pub fn tick_level(&mut self) {
+        if let Some((id, _)) = self.fluid.as_ref().filter(|f| f.1 > 0) {
+            self.shown = Some(id.clone());
+        }
+        self.level.target = self.fraction();
+        self.level.tick();
     }
 
     pub fn amount(&self) -> u32 {
@@ -136,6 +157,12 @@ pub struct SpoutState {
     pub tank: FluidContainerState,
     /// `-1` = idle, `20..=0` = pouring cycle (fills at tick `5`, drips while `>= 8`)
     pub processing_ticks: i32,
+    /// `customProcess`: it fills the block below, not an item.
+    pub on_block: bool,
+    /// A Depot below has shown its item to this Spout.
+    pub holds_depot: bool,
+    /// `sendSplash`, with the fluid.
+    pub splash: Option<String>,
 }
 
 impl Default for SpoutState {
@@ -143,6 +170,9 @@ impl Default for SpoutState {
         Self {
             tank: FluidContainerState::new(1000),
             processing_ticks: -1,
+            on_block: false,
+            holds_depot: false,
+            splash: None,
         }
     }
 }
@@ -159,10 +189,12 @@ pub struct MachineStorage {
     pub depot_sounds: Vec<(BlockKey3, Option<crate::engine::placement::Direction>)>,
     pub basins: HashMap<BlockKey3, BasinState>,
     pub millstones: HashMap<BlockKey3, MillstoneState>,
-    pub drains: HashMap<BlockKey3, FluidContainerState>,
+    pub drains: HashMap<BlockKey3, crate::spout_hooks::DrainState>,
     pub tanks: crate::tanks::Tanks,
     pub pipes: crate::pipes::Pipes,
     pub spouts: HashMap<BlockKey3, SpoutState>,
+    /// Spouts that just started, and their pitch.
+    pub spout_sounds: Vec<(BlockKey3, f32)>,
     pub deployers: HashMap<BlockKey3, crate::deployer_hooks::DeployerState>,
     /// What Deployers just struck: the fake player's entity id and the Deployer.
     pub struck: HashMap<u32, (u32, BlockKey3)>,
@@ -175,23 +207,6 @@ pub struct MachineStorage {
     pub windmills: crate::windmills::Windmills,
     /// The controllers between Crushing Wheels.
     pub crushers: HashMap<BlockKey3, crate::crusher::Crusher>,
-}
-
-/// Spout filling recipes (`SpoutBlockEntity` + `FillingBySpout` — e.g. Lava + Blaze Cake Base -> Blaze Cake!)
-pub fn spouting_result(input_item: &str, fluid_id: &str) -> Option<(&'static str, u32)> {
-    match (input_item, fluid_id) {
-        ("create:blaze_cake_base", "minecraft:lava") => Some(("create:blaze_cake", 250)),
-        ("minecraft:bucket", "minecraft:water") => Some(("minecraft:water_bucket", 1000)),
-        ("minecraft:bucket", "minecraft:lava") => Some(("minecraft:lava_bucket", 1000)),
-        ("minecraft:glass_bottle", "minecraft:water") => Some(("minecraft:potion", 250)),
-        ("minecraft:glass_bottle", "create:honey") => Some(("minecraft:honey_bottle", 250)),
-        ("minecraft:apple", "create:honey") => Some(("create:honeyed_apple", 250)),
-        ("minecraft:sweet_berries", "create:chocolate") => Some(("create:chocolate_glazed_berries", 250)),
-        ("minecraft:bread", "minecraft:milk") => Some(("create:sweet_roll", 250)),
-        ("minecraft:dirt", "minecraft:water") => Some(("minecraft:mud", 250)),
-        ("minecraft:gunpowder", "minecraft:water") => None,
-        _ => None,
-    }
 }
 
 /// Human-readable display name for an item ID (e.g. `"minecraft:copper_ingot"` -> `"Copper Ingot"`).

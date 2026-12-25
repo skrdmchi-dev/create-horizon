@@ -191,7 +191,7 @@ fn valid_output(state: &str, side: Dir) -> bool {
 /// `DirectBeltInputBehaviour.canInsertFromSide` of the machines that have it here.
 pub fn takes_items(state: &str) -> bool {
     match state.split('[').next().unwrap_or(state) {
-        "create:depot" | "create:basin" | "create:millstone" => true,
+        "create:depot" | "create:basin" | "create:millstone" | "create:item_drain" => true,
         "create:mechanical_saw" => state.contains("facing=up"),
         // `FunnelBlockEntity.supportsDirectBeltInput`
         _ => FunnelState::from_state(state)

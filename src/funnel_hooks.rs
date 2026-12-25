@@ -338,6 +338,8 @@ enum Place {
     Saw,
     /// The same between two Crushing Wheels, for a whole stack.
     Crusher,
+    /// An Item Drain, and the way an item put in moves.
+    Drain(Dir),
     Belt,
     Chute,
     Deployer,
@@ -387,6 +389,7 @@ impl<'a> Target<'a> {
             }
             crate::saw::ID if state.contains("facing=up") && facing != Dir::Down => Place::Saw,
             crate::crusher::ID => Place::Crusher,
+            crate::spout_hooks::DRAIN if facing.axis() != Axis::Y => Place::Drain(facing.opposite()),
             "create:belt" => {
                 belts.as_ref()?;
                 Place::Belt
@@ -418,6 +421,7 @@ impl<'a> Target<'a> {
     fn held(&self, slot: usize) -> Option<&HeldItem> {
         match self.place {
             Place::Depot => self.storage.depots.get(&self.pos),
+            Place::Drain(_) => self.storage.drains.get(&self.pos)?.held.as_ref(),
             Place::Millstone => {
                 let mill = self.storage.millstones.get(&self.pos)?;
                 match slot {
@@ -455,6 +459,11 @@ impl<'a> Target<'a> {
                     self.storage.depots.remove(&self.pos);
                 }
             }
+            Place::Drain(_) => {
+                if let Some(drain) = self.storage.drains.get_mut(&self.pos) {
+                    drain.held.take_if(|h| h.count == 0);
+                }
+            }
             Place::Millstone => {
                 if let Some(mill) = self.storage.millstones.get_mut(&self.pos) {
                     mill.outputs.retain(|h| h.count > 0);
@@ -469,7 +478,7 @@ impl Slots<ItemStack> for Target<'_> {
     fn slots(&mut self) -> usize {
         match &self.place {
             Place::Container(items) => items.size(self.host),
-            Place::Depot | Place::Belt | Place::Chute | Place::Saw | Place::Crusher => 1,
+            Place::Depot | Place::Belt | Place::Chute | Place::Saw | Place::Crusher | Place::Drain(_) => 1,
             Place::Basin => crate::basin_hooks::SLOTS,
             Place::Deployer => self.storage.deployers.get(&self.pos).map_or(0, |d| d.slots()),
             Place::Millstone => 10,
@@ -554,6 +563,7 @@ impl Slots<ItemStack> for Target<'_> {
                 if !simulate && n > 0 {
                     let held = match self.place {
                         Place::Depot => self.storage.depots.get_mut(&self.pos),
+                        Place::Drain(_) => self.storage.drains.get_mut(&self.pos).and_then(|d| d.held.as_mut()),
                         _ => self
                             .storage
                             .millstones
@@ -615,6 +625,11 @@ impl Slots<ItemStack> for Target<'_> {
                     self.storage.put_on_depot(self.pos, held, None, self.angle);
                 }
                 n
+            }
+            Place::Drain(way) => {
+                let held = self.to_held(stack, stack.count.min(stack.maximum));
+                let offset = (self.angle - 180) as f32 / 1080.0;
+                self.storage.drains.entry(self.pos).or_default().insert(&held, *way, offset, simulate)
             }
             Place::Basin => {
                 let key = self.to_held(stack, 1).kind();
@@ -1007,7 +1022,11 @@ fn push_to_belt(
     if on_saw && storage.saws.get(&under).is_some_and(|s| !s.is_empty()) {
         return false;
     }
-    if !on_belt && !on_saw {
+    let on_drain = below.starts_with(crate::spout_hooks::DRAIN);
+    if on_drain && storage.drains.get(&under).is_some_and(|d| !d.is_free()) {
+        return false;
+    }
+    if !on_belt && !on_saw && !on_drain {
         let depot = below.starts_with("create:depot");
         if !depot || storage.depots.get(&under).is_some_and(|h| h.count > 0) {
             return false;
@@ -1023,6 +1042,9 @@ fn push_to_belt(
             return false;
         }
     }
+    let empties = |s: &ItemStack| {
+        names.get(&s.item()).is_some_and(|id| crate::spout_hooks::emptied_item(&HeldItem::new(id.as_str(), 1)).is_some())
+    };
     let Some(mut target) =
         Target::find(host, level, storage, Some(belts), names, angle, pos, facing)
     else {
@@ -1034,6 +1056,7 @@ fn push_to_belt(
             funnel.passes(s.payload.item())
                 // A saw holds one item, and a funnel only gives what fits whole.
                 && (!on_saw || s.count.min(amount) == 1)
+                && (!on_drain || s.count.min(amount) == 1 || !empties(&s.payload))
         },
         exact,
         amount,
@@ -1047,6 +1070,10 @@ fn push_to_belt(
         let held = HeldItem::of(host, &stack.payload).with_count(stack.count);
         if on_saw {
             return storage.saws.entry(under).or_default().insert(held);
+        }
+        if on_drain {
+            let offset = (angle - 180) as f32 / 1080.0;
+            return storage.drains.entry(under).or_default().insert(&held, facing, offset, false) > 0;
         }
         storage.put_on_depot(under, held, Some(facing), angle);
     }
