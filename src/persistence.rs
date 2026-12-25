@@ -20,6 +20,7 @@ use crate::recipes::{BasinState, DeployerState, FluidContainerState, HeldItem, M
 use crate::render::MovingPiston;
 use crate::chutes::Chute;
 use crate::engine::saw_processing::CuttingCycle;
+use crate::crusher::Crusher;
 use crate::saw::SawState;
 use crate::tunnels::{self, SameItem};
 use crate::CreateState;
@@ -528,6 +529,32 @@ fn read_saw(c: &Compound) -> SawState {
     saw
 }
 
+/// `CrushingWheelControllerBlockEntity.write`. A mob in it is found again.
+fn write_crusher(crusher: &Crusher) -> Option<Compound> {
+    if crusher.is_empty() {
+        return None;
+    }
+    let mut c = Compound::new();
+    if let Some(input) = &crusher.input {
+        put(&mut c, "Input", Tag::Compound(write_held(input)));
+    }
+    put(&mut c, "Outputs", list(crusher.outputs.iter().map(write_held)));
+    put_float(&mut c, "ProcessingTime", crusher.cycle.remaining);
+    put_bool(&mut c, "AppliedRecipe", crusher.cycle.applied);
+    Some(c)
+}
+
+fn read_crusher(c: &Compound) -> Crusher {
+    let mut crusher = Crusher {
+        input: child(c, "Input").and_then(read_held),
+        outputs: children(c, "Outputs").filter_map(read_held).collect(),
+        ..Crusher::default()
+    };
+    crusher.cycle.remaining = float(c, "ProcessingTime").unwrap_or(0.0);
+    crusher.cycle.applied = flag(c, "AppliedRecipe") && !crusher.is_empty();
+    crusher
+}
+
 /// `ChuteBlockEntity.write`, and the filter of a Smart Chute.
 fn write_chute<T: Clone + PartialEq + SameItem>(items: &impl Items<T>, chute: &Chute<T>) -> Compound {
     let mut c = Compound::new();
@@ -688,6 +715,12 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
             add(pos, "Saw", c);
         }
     }
+    for (&pos, crusher) in &storage.crushers {
+        if let Some(c) = write_crusher(crusher) {
+            blocks.insert(pos);
+            add(pos, "Crusher", c);
+        }
+    }
     for (pos, chute) in storage.chutes.iter() {
         blocks.insert(pos);
         add(pos, "Chute", write_chute(&host, chute));
@@ -765,6 +798,11 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
             }
             if let Some(saw) = child(c, "Saw") {
                 st.storage.saws.insert(pos, read_saw(saw));
+            }
+        }
+        crate::crusher::ID => {
+            if let Some(crusher) = child(c, "Crusher") {
+                st.storage.crushers.insert(pos, read_crusher(crusher));
             }
         }
         "create:mechanical_piston" | "create:sticky_mechanical_piston" => {

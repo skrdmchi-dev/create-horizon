@@ -258,13 +258,13 @@ struct Recipes<'a> {
     random: &'a mut BeltRandom,
 }
 
-fn unit(random: &mut BeltRandom) -> f32 {
+pub(crate) fn unit(random: &mut BeltRandom) -> f32 {
     random.next(1 << 20) as f32 / (1 << 20) as f32
 }
 
 /// `ProcessingRecipe.rollResults` for every item of a stack, merged as `RecipeApplier` does.
 /// `maximum` is the stack size of a result.
-fn roll(
+pub(crate) fn roll(
     outputs: &[(&'static str, u32, f32)],
     count: u32,
     maximum: impl Fn(&str) -> u32,

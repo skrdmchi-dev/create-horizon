@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::kinetics::Pos as BlockKey3;
 use crate::recipes_data::{
-    ITEM_APPLICATION_RECIPES, MILLING_RECIPES, MIXING_RECIPES, PRESSING_RECIPES,
+    ITEM_APPLICATION_RECIPES, MIXING_RECIPES, PRESSING_RECIPES,
 };
 
 #[derive(Clone, Debug)]
@@ -74,22 +74,6 @@ pub struct MillstoneState {
     pub input: Option<HeldItem>,
     pub outputs: Vec<HeldItem>,
     pub timer: i32,
-}
-
-impl MillstoneState {
-    pub fn add_output(&mut self, item_id: &str, count: u32) {
-        if count == 0 {
-            return;
-        }
-        if let Some(existing) = self.outputs.iter_mut().find(|h| h.item_id == item_id) {
-            existing.count = existing.count.saturating_add(count);
-        } else if self.outputs.len() < 9 {
-            self.outputs.push(HeldItem {
-                item_id: item_id.to_owned(),
-                count,
-            });
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -194,6 +178,8 @@ pub struct MachineStorage {
     pub deployers: HashMap<BlockKey3, DeployerState>,
     pub chutes: crate::chutes::Chutes<mod_api::ItemStack>,
     pub saws: HashMap<BlockKey3, crate::saw::SawState>,
+    /// The controllers between Crushing Wheels.
+    pub crushers: HashMap<BlockKey3, crate::crusher::Crusher>,
 }
 
 /// Spout filling recipes (`SpoutBlockEntity` + `FillingBySpout` — e.g. Lava + Blaze Cake Base -> Blaze Cake!)
@@ -253,21 +239,6 @@ pub fn pressing_result(input: &str) -> Option<(&'static str, u32)> {
         "minecraft:copper_ingot" => Some(("create:copper_sheet", 1)),
         "create:brass_ingot" => Some(("create:brass_sheet", 1)),
         "minecraft:sugar_cane" => Some(("minecraft:paper", 1)),
-        _ => None,
-    }
-}
-
-/// Millstone recipe lookup (auto-generated from create-1.21.1-6.0.10.jar).
-pub fn milling_result(input: &str) -> Option<(&'static str, u32)> {
-    for &(inp, out_id, out_count) in MILLING_RECIPES {
-        if inp == input {
-            return Some((out_id, out_count));
-        }
-    }
-    match input {
-        "minecraft:wheat" => Some(("create:wheat_flour", 1)),
-        "minecraft:cobblestone" => Some(("minecraft:gravel", 1)),
-        "minecraft:gravel" => Some(("minecraft:flint", 1)),
         _ => None,
     }
 }

@@ -2,9 +2,12 @@ mod belt_hooks;
 mod belts;
 mod chute_hooks;
 mod chutes;
+mod crusher;
+mod crushing_recipes;
 mod engine;
 mod fan_hooks;
 mod fan_recipes;
+mod millstone;
 mod frame_clock;
 mod funnel_hooks;
 mod funnels;
@@ -34,7 +37,7 @@ use mod_api::{
     BlockChangedEvent, BlockMetadata, BlockPart, BlockState, BlockUpdateFlags, ChunkLoadEvent, ClientHost,
     ClientResourcesReloadedEvent, ClientSetupEvent, ClientTickPostEvent, CrosshairTarget,
     Direction, Flow, Hand, Hooks, Host, HostSide, Identifier, InteractionResult, ItemKey,
-    ItemStack, KeyMappingPreEvent, LevelDimension, LevelHost, LevelTickPostEvent, LevelTickPreEvent, LivingEquipmentChangeEvent,
+    ItemStack, KeyMappingPreEvent, LevelDimension, LevelHost, LevelTickPostEvent, LevelTickPreEvent, LivingDropsEvent, LivingEquipmentChangeEvent,
     LogicalSide,
     MouseButtonPreEvent, ParticleKey, ParticleOptions, PlacementSource, Registrar,
     RegistrationContext, RenderGuiPostEvent, RightClickBlockEvent, RightClickItemEvent,
@@ -70,6 +73,7 @@ struct CreateState {
     fan_puffs: Vec<([f64; 3], engine::fan::ProcessingType)>,
     fan_random: belt_hooks::BeltRandom,
     fan_particles: Option<fan_hooks::Particles>,
+    crit_particle_key: Option<ParticleKey>,
     piston_cooldowns: HashMap<[i32; 3], u32>,
     moving_pistons: HashMap<[i32; 3], MovingPiston>,
     pending_tank_sync: HashSet<[i32; 3]>,
@@ -141,6 +145,7 @@ impl CreateState {
         self.fans.clear();
         self.fan_puffs.clear();
         fan_hooks::forget_world();
+        crusher::forget_world();
         self.piston_cooldowns.clear();
         self.moving_pistons.clear();
         self.pending_tank_sync.clear();
@@ -937,7 +942,9 @@ fn apply_block_change(
             st.known_millstones.insert(pos);
         } else {
             st.known_millstones.remove(&pos);
-            st.storage.millstones.remove(&pos);
+            if let Some(mut mill) = st.storage.millstones.remove(&pos) {
+                st.dropped_items.extend(mill.take_all().into_iter().map(|h| (pos, h)));
+            }
         }
         if id != "create:mechanical_drill" && id != saw::ID {
             st.drills.remove(&pos);
@@ -1106,6 +1113,9 @@ impl Hooks for CreateMod {
         }
         let air_key = registrar.particle_key("create:air");
         let fan_particles = fan_hooks::Particles::register(registrar);
+        let crit_key = registrar.particle_key("minecraft:crit");
+        let wheel = registrar.block_key(crusher::WHEEL);
+        registrar.block_part(wheel, crusher::WheelPart);
         let flame_key = registrar.particle_key("minecraft:flame");
         let soul_key = registrar.particle_key("minecraft:soul_fire_flame");
         let splash_key = registrar.particle_key("minecraft:splash");
@@ -1121,6 +1131,7 @@ impl Hooks for CreateMod {
             st.dust_particle_key = Some(dust_key);
             st.air_particle_key = Some(air_key);
             st.fan_particles = Some(fan_particles);
+            st.crit_particle_key = Some(crit_key);
         }
     }
 
@@ -1467,10 +1478,20 @@ impl Hooks for CreateMod {
         Flow::Continue
     }
 
+    fn living_drops(&self, _host: &mut dyn ServerHost, event: &mut LivingDropsEvent<'_>) -> Flow {
+        crusher::still_drops(event);
+        Flow::Continue
+    }
+
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
         belt_hooks::carry_local_player(host);
         fan_hooks::push_local_player(host);
         fan_hooks::emit_particles(host);
+        let crit = state().lock().ok().and_then(|st| st.crit_particle_key);
+        if let Some(crit) = crit {
+            crusher::client_tick(host, crit);
+        }
+        millstone::client_tick(host);
         belt_hooks::connector_preview(host);
         let use_down = host
             .mapping("key.use")
@@ -2239,17 +2260,6 @@ impl Hooks for CreateMod {
                                 wear,
                             );
                         }
-                        "create:millstone" => {
-                            let mill = st.storage.millstones.get(&bpos).cloned().unwrap_or_default();
-                            goggles_hud::draw_millstone_goggles_overlay(
-                                &mut st.goggles_hud,
-                                event.draw,
-                                goggles_key,
-                                &mill,
-                                &rec,
-                                wear,
-                            );
-                        }
                         "create:mechanical_piston" | "create:sticky_mechanical_piston" => {
                             let mut poles = 0usize;
                             if let Some(lvl) = host.client_session().client_level() {
@@ -2509,21 +2519,9 @@ impl Hooks for CreateMod {
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
-            if !sneaking && parsed.id == "create:millstone" && held_id.is_none() {
-                let has_out = state()
-                    .lock()
-                    .ok()
-                    .and_then(|st| {
-                        st.storage
-                            .millstones
-                            .get(&event.click.pos)
-                            .map(|m| !m.outputs.is_empty())
-                    })
-                    .unwrap_or(false);
-                if has_out {
-                    *event.cancellation_result = InteractionResult::Success;
-                    return Flow::Cancel;
-                }
+            if parsed.id == millstone::ID && held_id.is_none() {
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
             }
             if !sneaking && parsed.id == "create:blaze_burner" {
                 if let Some(stack) = event.click.stack {
@@ -3447,75 +3445,11 @@ impl Hooks for CreateMod {
             return Flow::Cancel;
         }
 
-        // 7. Millstone: insert millable held item OR empty-hand extract outputs (BUG-03!)
-        if block_id == "create:millstone" && !sneaking {
-            if let Some(item_id) = held_id.as_deref() {
-                if recipes::milling_result(item_id).is_some() {
-                    let inserted = if let Ok(mut st) = state().lock() {
-                        st.known_millstones.insert(pos);
-                        let mill = st.storage.millstones.entry(pos).or_default();
-                        match &mut mill.input {
-                            Some(h) if h.item_id == item_id && h.count < 64 => {
-                                h.count += 1;
-                                true
-                            }
-                            None => {
-                                mill.input = Some(HeldItem {
-                                    item_id: item_id.to_owned(),
-                                    count: 1,
-                                });
-                                mill.timer = 100;
-                                true
-                            }
-                            _ => false,
-                        }
-                    } else {
-                        false
-                    };
-                    if inserted {
-                        consume_held_in_survival(server, event.click.player, item_id);
-                        *event.cancellation_result = InteractionResult::Success;
-                        return Flow::Cancel;
-                    }
-                }
-            } else {
-                let extracted: Vec<HeldItem> = state()
-                    .lock()
-                    .ok()
-                    .and_then(|mut st| {
-                        st.storage
-                            .millstones
-                            .get_mut(&pos)
-                            .map(|m| {
-                                // The input only comes back once there is no output.
-                                let mut taken = std::mem::take(&mut m.outputs);
-                                if taken.is_empty() {
-                                    taken.extend(m.input.take());
-                                }
-                                taken
-                            })
-                    })
-                    .unwrap_or_default();
-                if !extracted.is_empty() {
-                    if let Some(p) = player.as_ref() {
-                        for h in extracted {
-                            if let Some(stack) = make_stack(server, &h.item_id, h.count) {
-                                let _ = p.give_stack(server, stack);
-                            }
-                        }
-                    }
-                    let _ = level.play_sound(
-                        server,
-                        "minecraft:entity.item.pickup",
-                        [pos[0] as f64 + 0.5, pos[1] as f64 + 0.8, pos[2] as f64 + 0.5],
-                        SoundSource::Blocks,
-                        0.35,
-                        1.3,
-                    );
-                    *event.cancellation_result = InteractionResult::Success;
-                    return Flow::Cancel;
-                }
-            }
+        // 7. Millstone: an empty hand takes things out.
+        if block_id == millstone::ID && held_id.is_none() {
+            millstone::take_items(server, pos, event.click.player);
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
         }
 
         Flow::Continue
@@ -3655,6 +3589,7 @@ impl CreateMod {
         let mut chute_writes = chute_hooks::ChuteWrites::default();
         let mut saw_writes = saw::SawWrites::default();
         let mut fan_writes = fan_hooks::FanWrites::default();
+        let mut crusher_writes = crusher::CrusherWrites::default();
         let mut felled: Vec<([i32; 3], [i32; 3], String)> = Vec::new();
 
         // Snapshot all live dropped item entities ONCE for Basin pickup + Mechanical Press ground pressing!
@@ -4308,121 +4243,15 @@ impl CreateMod {
                 }
             }
 
-            // 9. Millstones: Absorb dropped items on top & mill at exact `clamp(|rpm/16|, 1, 512)` (BUG-03!)
-            for (idx, (ent, stack, epos)) in world_items.iter().enumerate() {
-                if absorbed_indices.contains(&idx) {
-                    continue;
-                }
-                let mx = epos[0].floor() as i32;
-                let my = (epos[1] - 0.12).floor() as i32;
-                let mz = epos[2].floor() as i32;
-                for mpos in [[mx, my, mz], [mx, epos[1].floor() as i32, mz]] {
-                    let is_mill = st.known_millstones.contains(&mpos)
-                        || st
-                            .kinetics
-                            .nodes
-                            .get(&mpos)
-                            .is_some_and(|n| n.block_id == "create:millstone");
-                    if !is_mill {
-                        continue;
-                    }
-                    let fy = epos[1] - mpos[1] as f64;
-                    if !(0.45..=1.55).contains(&fy) {
-                        continue;
-                    }
-                    if let Some(item_id) = resolve_item_with_state(host, &mut st, stack.item()) {
-                        if recipes::milling_result(&item_id).is_some() {
-                            st.known_millstones.insert(mpos);
-                            let mill = st.storage.millstones.entry(mpos).or_default();
-                            let ok = match &mut mill.input {
-                                Some(h) if h.item_id == item_id && h.count < 64 => {
-                                    h.count = h.count.saturating_add(stack.count()).min(64);
-                                    true
-                                }
-                                None => {
-                                    mill.input = Some(HeldItem {
-                                        item_id: item_id.clone(),
-                                        count: stack.count(),
-                                    });
-                                    mill.timer = 100;
-                                    true
-                                }
-                                _ => false,
-                            };
-                            if ok {
-                                discards.push(*ent);
-                                absorbed_indices.insert(idx);
-                                sounds.push((
-                                    "minecraft:entity.item.pickup",
-                                    [mpos[0] as f64 + 0.5, mpos[1] as f64 + 1.0, mpos[2] as f64 + 0.5],
-                                    0.25,
-                                    1.3,
-                                ));
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            let active_mills: Vec<([i32; 3], f32)> = st
-                .kinetics
-                .nodes
-                .iter()
-                .filter(|(_, n)| n.block_id == "create:millstone" && n.rpm.abs() > 0.1)
-                .map(|(&p, n)| (p, n.rpm.abs()))
-                .collect();
-            for (mpos, rpm) in active_mills {
-                let speed = ((rpm / 16.0).floor() as i32).clamp(1, 512);
-                let cur_tick = st.tick_counter;
-                let mut completed_in: Option<String> = None;
-                let mut particle_in: Option<String> = None;
-                if let Some(mill) = st.storage.millstones.get_mut(&mpos) {
-                    if let Some(inp) = mill.input.as_mut() {
-                        if inp.count > 0 {
-                            if mill.timer <= 0 {
-                                mill.timer = 100;
-                            }
-                            mill.timer -= speed;
-                            if cur_tick % 3 == 0 {
-                                particle_in = Some(inp.item_id.clone());
-                            }
-                            if mill.timer <= 0 {
-                                completed_in = Some(inp.item_id.clone());
-                                inp.count -= 1;
-                                if inp.count == 0 {
-                                    mill.input = None;
-                                } else {
-                                    mill.timer = 100;
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(pid) = particle_in {
-                    st.pending_item_particles.push((
-                        [mpos[0] as f64 + 0.5, mpos[1] as f64 + 0.72, mpos[2] as f64 + 0.5],
-                        pid,
-                        3,
-                        false,
-                    ));
-                }
-                if let Some(in_id) = completed_in {
-                    if let Some((out_id, out_count)) = recipes::milling_result(&in_id) {
-                        if let Some(mill) = st.storage.millstones.get_mut(&mpos) {
-                            mill.add_output(out_id, out_count);
-                            if in_id == "minecraft:wheat" && cur_tick % 4 == 0 {
-                                mill.add_output("minecraft:wheat_seeds", 1);
-                            }
-                        }
-                        sounds.push((
-                            "minecraft:block.grindstone.use",
-                            [mpos[0] as f64 + 0.5, mpos[1] as f64 + 0.6, mpos[2] as f64 + 0.5],
-                            0.22,
-                            1.15,
-                        ));
-                    }
-                }
-            }
+            // 9. Millstones.
+            millstone::tick(
+                host,
+                &mut st,
+                &world_items,
+                &mut absorbed_indices,
+                &mut discards,
+                &mut saw_writes.shrinks,
+            );
 
             // 10. Deployers: Exact `WAITING (500) -> EXPANDING (1000) -> RETRACTING (1000)` animation (BUG-09!)
             let active_deployers: Vec<([i32; 3], f32)> = st
@@ -4576,86 +4405,15 @@ impl CreateMod {
                 }
             }
 
-            // 13. Crushing Wheels: Exact 1-block gap pair + strict inward-spin crushing rule (BUG-13!)
-            let crushers: Vec<([i32; 3], Axis, f32)> = st
-                .kinetics
-                .nodes
-                .iter()
-                .filter(|(_, n)| n.block_id == "create:crushing_wheel" && n.rpm.abs() > 0.1)
-                .map(|(&p, n)| (p, n.axis, n.rpm))
-                .collect();
-            for &(wpos, waxis, wrpm) in &crushers {
-                // Check partner +2 blocks away along X or Z (perpendicular to wheel axis)
-                let pair_off = match waxis {
-                    Axis::Z => [2, 0, 0],
-                    Axis::X => [0, 0, 2],
-                    Axis::Y => continue,
-                };
-                let partner = [wpos[0] + pair_off[0], wpos[1], wpos[2] + pair_off[2]];
-                let Some(prec) = st.kinetics.nodes.get(&partner) else {
-                    continue;
-                };
-                if prec.block_id != "create:crushing_wheel"
-                    || prec.axis != waxis
-                    || prec.rpm.abs() < 0.1
-                {
-                    continue;
-                }
-                // Opposite signs required for inward/outward pair!
-                if wrpm.signum() == prec.rpm.signum() {
-                    continue;
-                }
-                let gap = [wpos[0] + pair_off[0] / 2, wpos[1], wpos[2] + pair_off[2] / 2];
-                // Exact inward-spin check (`CrushingWheelBlock.updateControllers`):
-                // For Axis::Z pair along +X: left wheel (`wpos`) must spin CW (`< 0` or `> 0`) inward;
-                // right wheel (`partner`) opposite!
-                let inward = match waxis {
-                    Axis::Z => wrpm > 0.0 && prec.rpm < 0.0,
-                    Axis::X => wrpm < 0.0 && prec.rpm > 0.0,
-                    Axis::Y => false,
-                };
-                for (idx, (ent, stack, epos)) in world_items.iter().enumerate() {
-                    if absorbed_indices.contains(&idx) {
-                        continue;
-                    }
-                    let gx = (epos[0] - (gap[0] as f64 + 0.5)).abs();
-                    let gy = (epos[1] - (gap[1] as f64 + 0.5)).abs();
-                    let gz = (epos[2] - (gap[2] as f64 + 0.5)).abs();
-                    if gx <= 0.65 && gz <= 0.65 && gy <= 0.85 {
-                        if !inward {
-                            // Outward spin rejects items upward!
-                            if let Some(in_id) = resolve_item_with_state(host, &mut st, stack.item()) {
-                                let _ = in_id;
-                            }
-                            continue;
-                        }
-                        if let Some(in_id) = resolve_item_with_state(host, &mut st, stack.item()) {
-                            if let Some((out_id, out_count)) = recipes::milling_result(&in_id) {
-                                discards.push(*ent);
-                                absorbed_indices.insert(idx);
-                                st.pending_item_particles.push((
-                                    [gap[0] as f64 + 0.5, gap[1] as f64 + 0.5, gap[2] as f64 + 0.5],
-                                    in_id.clone(),
-                                    10,
-                                    false,
-                                ));
-                                spawns.push((
-                                    [gap[0] as f64 + 0.5, gap[1] as f64 - 0.55, gap[2] as f64 + 0.5],
-                                    out_id,
-                                    stack.count().saturating_mul(out_count).min(64),
-                                    [0.0, -0.1, 0.0],
-                                ));
-                                sounds.push((
-                                    "minecraft:block.grindstone.use",
-                                    [gap[0] as f64 + 0.5, gap[1] as f64 + 0.5, gap[2] as f64 + 0.5],
-                                    0.35,
-                                    0.9,
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
+            // 13. Crushing Wheels.
+            crusher::tick(
+                host,
+                overworld,
+                &mut st,
+                &world_items,
+                &mut absorbed_indices,
+                &mut crusher_writes,
+            );
 
             // 14. Drain queued Fluid Tank vertical merge updates (BUG-08!)
             if !st.pending_tank_sync.is_empty() {
@@ -5231,6 +4989,7 @@ impl CreateMod {
         }
         saw::apply_writes(host, overworld, saw_writes);
         fan_hooks::apply_writes(host, overworld, fan_writes);
+        crusher::apply_writes(host, overworld, crusher_writes);
 
         for (bpos, new_heat) in burner_state_updates {
             if let Some(bs) = overworld.block_state(host, bpos) {

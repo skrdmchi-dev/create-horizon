@@ -255,6 +255,11 @@ pub trait BeltAccess<T> {
     fn feed_funnel(&mut self, _pos: Pos, _stack: &Stack<T>) -> Option<Stack<T>> {
         None
     }
+    /// Offers a stack to the Crushing Wheels at `pos` if they push the way the belt moves: whether
+    /// they took it, or `None` if there are none.
+    fn feed_crusher(&mut self, _pos: Pos, _movement: Dir, _stack: &Stack<T>) -> Option<bool> {
+        None
+    }
     fn tunnels(&mut self) -> Option<&mut Tunnels<T>> {
         None
     }
@@ -860,6 +865,45 @@ impl<T: Clone + PartialEq + SameItem, A: BeltAccess<T>> Hooks<T> for ChainHooks<
 
     fn tunnels(&mut self, item: &mut Transported<T>, next: f32, positive: bool) -> bool {
         self.pass_tunnels(item, next, positive)
+    }
+
+    /// `BeltCrusherInteractionHandler.checkForCrushers`
+    fn crushers(&mut self, item: &mut Transported<T>, next: f32, positive: bool) -> bool {
+        let movement = self.belt.direction();
+        let step = if positive { 1 } else { -1 };
+        let mut segment = (item.position.floor() as i32).clamp(0, self.belt.length - 1);
+        while if positive {
+            segment as f32 <= next
+        } else {
+            segment as f32 + 1.0 >= next
+        } {
+            let at = position_for_offset(self.controller, self.belt, segment);
+            let entry = segment as f32 + 0.5 - 0.399 * step as f32;
+            let past = entry + 0.799 * step as f32;
+            let crossed = if positive {
+                next > entry && next < past
+            } else {
+                next < entry && next > past
+            };
+            segment += step;
+            // Nothing goes in before it is there, so ask with an empty stack first.
+            let mut offer = item.stack.clone();
+            if !crossed {
+                offer.count = 0;
+            }
+            let Some(took) = self.access.feed_crusher(add(at, [0, 1, 0]), movement, &offer) else {
+                continue;
+            };
+            if !crossed {
+                return false;
+            }
+            item.position = entry;
+            if took {
+                item.stack.count = 0;
+            }
+            return true;
+        }
+        false
     }
 
     fn funnels(&mut self, item: &mut Transported<T>, next: f32, positive: bool) -> bool {

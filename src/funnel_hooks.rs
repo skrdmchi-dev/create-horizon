@@ -18,7 +18,7 @@ use crate::engine::transport::{Stack, Transported};
 use crate::funnels::{
     self, Flap, FunnelState, Mode, Slots, Support, extract, insert_stacked, take_from_belt,
 };
-use crate::recipes::{self, HeldItem, MachineStorage};
+use crate::recipes::{HeldItem, MachineStorage};
 use crate::tunnels;
 use crate::{CreateState, dir_from_api, horizontal_from_yaw, make_stack, state};
 
@@ -334,6 +334,8 @@ enum Place {
     Millstone,
     /// `ProcessingInventory`: takes one item while empty and never gives any out.
     Saw,
+    /// The same between two Crushing Wheels, for a whole stack.
+    Crusher,
     Belt,
     Chute,
 }
@@ -375,6 +377,7 @@ impl<'a> Target<'a> {
             "create:millstone" => Place::Millstone,
             "create:chute" | "create:smart_chute" => Place::Chute,
             crate::saw::ID if state.contains("facing=up") && facing != Dir::Down => Place::Saw,
+            crate::crusher::ID => Place::Crusher,
             "create:belt" => {
                 belts.as_ref()?;
                 Place::Belt
@@ -460,7 +463,7 @@ impl Slots<ItemStack> for Target<'_> {
     fn slots(&mut self) -> usize {
         match &self.place {
             Place::Container(items) => items.size(self.host),
-            Place::Depot | Place::Belt | Place::Chute | Place::Saw => 1,
+            Place::Depot | Place::Belt | Place::Chute | Place::Saw | Place::Crusher => 1,
             Place::Basin => self
                 .storage
                 .basins
@@ -518,7 +521,7 @@ impl Slots<ItemStack> for Target<'_> {
                 .map_or(0, |c| c.extract(amount, simulate)),
             // `MillstoneInventoryHandler`: nothing comes out of the input.
             Place::Millstone if slot == 0 => 0,
-            Place::Saw => 0,
+            Place::Saw | Place::Crusher => 0,
             _ => {
                 let n = self.held(slot).map_or(0, |h| h.count).min(amount);
                 if !simulate && n > 0 {
@@ -621,34 +624,26 @@ impl Slots<ItemStack> for Target<'_> {
                 }
                 1
             }
+            Place::Crusher => {
+                let Some(id) = self.plain_id(&stack.payload) else {
+                    return 0;
+                };
+                let crusher = self.storage.crushers.entry(self.pos).or_default();
+                let count = stack.count.min(stack.maximum);
+                let held = HeldItem { item_id: id, count };
+                let fits = if simulate {
+                    crusher.clone().insert(held)
+                } else {
+                    crusher.insert(held)
+                };
+                if fits { count } else { 0 }
+            }
             Place::Millstone => {
-                let Some(id) = self
-                    .plain_id(&stack.payload)
-                    .filter(|id| slot == 0 && recipes::milling_result(id).is_some())
-                else {
+                let Some(id) = self.plain_id(&stack.payload).filter(|_| slot == 0) else {
                     return 0;
                 };
                 let mill = self.storage.millstones.entry(self.pos).or_default();
-                let have = mill
-                    .input
-                    .as_ref()
-                    .filter(|h| h.count > 0)
-                    .map(|h| (h.item_id == id, h.count));
-                let n = match have {
-                    Some((false, _)) => 0,
-                    Some((true, c)) => stack.count.min(stack.maximum.saturating_sub(c)),
-                    None => stack.count.min(stack.maximum),
-                };
-                if !simulate && n > 0 {
-                    if have.is_none() {
-                        mill.timer = 100;
-                    }
-                    mill.input = Some(HeldItem {
-                        item_id: id,
-                        count: have.map_or(0, |(_, c)| c) + n,
-                    });
-                }
-                n
+                mill.insert(&id, stack.count, stack.maximum, simulate)
             }
         }
     }

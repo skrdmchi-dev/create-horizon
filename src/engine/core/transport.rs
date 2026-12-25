@@ -504,6 +504,10 @@ pub trait Hooks<T: Clone> {
     fn funnels(&mut self, _item: &mut Transported<T>, _next: f32, _positive: bool) -> bool {
         false
     }
+    /// BeltCrusherInteractionHandler.checkForCrushers: true keeps the item where it is.
+    fn crushers(&mut self, _item: &mut Transported<T>, _next: f32, _positive: bool) -> bool {
+        false
+    }
     /// BeltTunnelInteractionHandler.flapTunnelsAndCheckIfStuck: true keeps the item where it is.
     fn tunnels(&mut self, _item: &mut Transported<T>, _next: f32, _positive: bool) -> bool {
         false
@@ -789,6 +793,7 @@ impl<T: Clone + PartialEq> Inventory<T> {
                 || no_movement
                 || item.stack.count == 0
                 || hooks.tunnels(item, next, self.positive)
+                || hooks.crushers(item, next, self.positive)
             {
                 front = Some(item.position);
                 i += 1;

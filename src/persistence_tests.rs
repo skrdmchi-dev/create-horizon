@@ -170,4 +170,12 @@ fn a_saw_goes_on_where_it_stopped() {
     assert_eq!(read.input.unwrap().item_id, "minecraft:oak_log");
     assert_eq!((read.cycle, read.filter), (saw.cycle, saw.filter));
     assert!(write_saw(&SawState::default()).is_none());
+
+    let mut crusher = Crusher::default();
+    assert!(write_crusher(&crusher).is_none());
+    crusher.insert(HeldItem { item_id: "minecraft:gravel".into(), count: 7 });
+    crusher.cycle.remaining = 31.0;
+    let read = read_crusher(&write_crusher(&crusher).unwrap());
+    assert_eq!(read.input.map(|h| (h.item_id, h.count)), Some(("minecraft:gravel".into(), 7)));
+    assert_eq!(read.cycle, crusher.cycle);
 }
