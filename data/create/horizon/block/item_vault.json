@@ -3,7 +3,8 @@
   "item": true,
   "properties": {
     "hardness": 3.0,
-    "explosion_resistance": 6.0
+    "explosion_resistance": 1200.0,
+    "sounds": "minecraft:netherite_block"
   },
   "state_properties": {
     "axis": {
@@ -15,11 +16,26 @@
     },
     "large": {
       "type": "boolean"
+    },
+    "across": {
+      "type": "enum",
+      "values": ["single", "start", "middle", "end"]
+    },
+    "height": {
+      "type": "enum",
+      "values": ["single", "start", "middle", "end"]
+    },
+    "length": {
+      "type": "enum",
+      "values": ["single", "start", "middle", "end"]
     }
   },
   "default_state": {
     "axis": "z",
-    "large": "false"
+    "large": "false",
+    "across": "single",
+    "height": "single",
+    "length": "single"
   },
   "shapes": {
     "default": [

@@ -29,6 +29,8 @@ mod render;
 mod saw;
 mod saw_recipes;
 mod value_settings;
+mod vault_hooks;
+mod vaults;
 mod world_kinetics;
 pub use engine::*;
 
@@ -119,6 +121,7 @@ struct CreateState {
     /// Blocks changed since the last server tick, for tunnels and belt covers beside them.
     changed_blocks: Vec<[i32; 3]>,
     /// Stacks that broken brass tunnels were distributing.
+    placing_vaults: Vec<vault_hooks::Placing>,
     dropped_stacks: Vec<([i32; 3], engine::transport::Stack<ItemStack>)>,
     /// What a broken machine held.
     dropped_items: Vec<([i32; 3], HeldItem)>,
@@ -156,6 +159,8 @@ impl CreateState {
         self.fans.clear();
         self.fan_puffs.clear();
         fan_hooks::forget_world();
+        vault_hooks::forget_world();
+        self.placing_vaults.clear();
         crusher::forget_world();
         self.piston_cooldowns.clear();
         self.moving_pistons.clear();
@@ -679,6 +684,7 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     "create:speedometer",
     "create:mechanical_pump",
     crafter_hooks::ID,
+    vaults::ID,
 ];
 
 /// Exact 1:1 Create 6.0.10 block placement backed by `create_engine::placement`
@@ -947,6 +953,17 @@ impl BlockPart for CreatePlacementPart {
                     }
                 }
             }
+            vaults::ID => {
+                let back = face.vector();
+                let on = level
+                    .block_state([dest[0] - back[0], dest[1] - back[1], dest[2] - back[2]])
+                    .and_then(|b| level.state_string(b))
+                    .and_then(|s| vaults::axis_of(&s));
+                let axis = vault_hooks::placement_axis(on, sneaking, horiz);
+                if let Ok(ns) = s.with(&meta, "axis", axis.name()) {
+                    s = ns;
+                }
+            }
             "create:mechanical_pump" => {
                 let facing = if sneaking { look } else { look.opposite() };
                 if let Ok(ns) = s.with(&meta, "facing", facing.name()) {
@@ -1033,6 +1050,9 @@ fn apply_block_change(
             if st.storage.crafters.set_state(pos, crafter) {
                 st.dropped_items.push((pos, HeldItem::new("create:crafter_slot_cover", 1)));
             }
+            let vault = (id == vaults::ID).then(|| axis_from_str(axis.as_deref().unwrap_or("z")));
+            let held = st.storage.vaults.set_state(pos, vault);
+            st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
             if let Some(held) = st.storage.chutes.set_state(pos, chute) {
                 st.dropped_stacks.push((pos, held));
             }
@@ -1163,6 +1183,9 @@ fn adopt_block(
                 st.storage
                     .chutes
                     .set_state(pos, chutes::ChuteState::from_state(&s));
+                if let Some(axis) = vaults::axis_of(&s) {
+                    st.storage.vaults.set_state(pos, Some(axis));
+                }
                 if let Some(layout) = crafter_hooks::layout(&s) {
                     st.storage.crafters.set_state(pos, Some(layout));
                 }
@@ -1210,6 +1233,8 @@ fn adopt_block(
                 st.funnels.set_state(pos, None);
                 st.tunnels.set_state(pos, None);
                 st.storage.chutes.set_state(pos, None);
+                let held = st.storage.vaults.set_state(pos, None);
+                st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
             }
         }
     }
@@ -1242,6 +1267,8 @@ impl Hooks for CreateMod {
             let key = registrar.block_key(id);
             registrar.attach_block_part(key, "create_chute", Arc::clone(&chute));
         }
+        let vault = registrar.block_key(vaults::ID);
+        registrar.block_part(vault, vault_hooks::VaultPart);
         let air_key = registrar.particle_key("create:air");
         let fan_particles = fan_hooks::Particles::register(registrar);
         let crit_key = registrar.particle_key("minecraft:crit");
@@ -2611,6 +2638,10 @@ impl Hooks for CreateMod {
                     };
                     return Flow::Cancel;
                 }
+                if vault_hooks::classify(&state_str, held_id.as_deref(), sneaking, Dir::from_vector(event.click.hit.face)).is_some() {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
                 if deployer_hooks::classify(
                     &state_str,
                     event.click.pos,
@@ -2827,6 +2858,20 @@ impl Hooks for CreateMod {
                     InteractionResult::Success
                 };
                 return Flow::Cancel;
+            }
+            let vault_face = Dir::from_vector(event.click.hit.face);
+            if let Some(click) = vault_hooks::classify(&state_str, held_id.as_deref(), sneaking, vault_face) {
+                vault_hooks::click_server(server, level, pos, &state_str, event.click.player, click);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if !sneaking
+                && block_id == vaults::ID
+                && held_id.as_deref() == Some(vaults::ID)
+                && let (Some(face), Ok(mut st)) = (vault_face, state().lock())
+            {
+                let player = event.click.player;
+                st.placing_vaults.push(vault_hooks::Placing { player, on: pos, face });
             }
             if let Some(click) = deployer_hooks::classify(
                 &state_str,
@@ -3584,6 +3629,7 @@ impl CreateMod {
         let mut saw_writes = saw::SawWrites::default();
         let mut deployer_writes = deployer_hooks::DeployerWrites::default();
         let mut crafter_writes = crafter_hooks::CrafterWrites::default();
+        let mut vault_writes = vault_hooks::VaultWrites::default();
         let mut fan_writes = fan_hooks::FanWrites::default();
         let mut crusher_writes = crusher::CrusherWrites::default();
         let mut basin_writes = basin_hooks::BasinWrites::default();
@@ -4083,6 +4129,7 @@ impl CreateMod {
             // 10. Deployers.
             deployer_hooks::tick(host, overworld, &mut st, &mut deployer_writes);
             crafter_hooks::tick(host, overworld, &mut st, &mut crafter_writes);
+            vault_hooks::tick(&mut st, &mut vault_writes);
 
             // 11. Encased Fans.
             fan_hooks::tick(
@@ -4781,6 +4828,7 @@ impl CreateMod {
         saw::apply_writes(host, overworld, saw_writes);
         deployer_hooks::apply_writes(host, overworld, deployer_writes);
         crafter_hooks::apply_writes(host, overworld, crafter_writes);
+        vault_hooks::apply_writes(host, overworld, vault_writes);
         fan_hooks::apply_writes(host, overworld, fan_writes);
         crusher::apply_writes(host, overworld, crusher_writes);
         basin_hooks::apply_writes(host, overworld, basin_writes);
