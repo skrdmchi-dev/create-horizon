@@ -97,6 +97,7 @@ try {
     Note ("world ready after {0:n0} s" -f ((Get-Date) - $started).TotalSeconds)
 
     # Part 1: what the game's own drop tables give for every block, mined with a pickaxe.
+    Ctl command "gamerule minecraft:send_command_feedback true" | Out-Null
     $tables = "$repo\data\create\loot_table\blocks"
     $names = Get-ChildItem $tables -Filter *.json | ForEach-Object BaseName | Sort-Object
     $counts = @{ PASS = 0; FAIL = 0 }
@@ -107,12 +108,24 @@ try {
         $table = Get-Content -Raw "$tables\$name.json" | ConvertFrom-Json
         # Glass only drops with silk touch, and the clipboard's drop is code in Create.
         $want = [bool]($table.pools | Where-Object { $_.condition -ne "minecraft:tool/can_silk_touch" })
+        # The rope and its magnet drop nothing in Create; belts and cranks can't stand alone here.
+        if ($name -in "rope", "pulley_magnet", "belt", "hand_crank") { $want = $false }
         $ok = ($got -notmatch "^(nothing|0)") -eq $want
         $counts[$(if ($ok) { "PASS" } else { "FAIL" })]++
         Note ("{0} drop of {1}: {2}" -f $(if ($ok) { "ok" } else { "FAIL" }), $name, $got)
         if (-not $ok) { Add-Content $log $reply }
     }
+    # Fortune III gives more than one raw zinc an ore on average.
+    Ctl setblock 5 120 2 create:zinc_ore | Out-Null
+    $zinc = 0
+    foreach ($i in 1..20) {
+        $reply = Ctl command "loot spawn 5 121 2 mine 5 120 2 minecraft:netherite_pickaxe[minecraft:enchantments={'minecraft:fortune':3}]"
+        if ($reply -match "Dropped (\d+)") { $zinc += [int]$Matches[1] }
+    }
+    Note "$(if ($zinc -gt 24) { 'PASS' } else { 'FAIL' }) fortune: $zinc raw zinc from 20 ores"
     Note "$(if ($counts.FAIL) { 'FAIL' } else { 'PASS' }) drops: $($counts.PASS) of $($names.Count) blocks right"
+
+    Ctl command "gamerule minecraft:send_command_feedback false" | Out-Null
 
     # Part 2: real mining in survival.
     Clear-Deck
