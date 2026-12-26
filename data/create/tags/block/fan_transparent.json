@@ -15,6 +15,13 @@
     "minecraft:waxed_oxidized_copper_grate",
     "#minecraft:campfires",
     "#minecraft:fences",
-    "#minecraft:leaves"
+    "#minecraft:leaves",
+    "create:andesite_bars",
+    "create:brass_bars",
+    "create:copper_bars",
+    {
+      "id": "create:copycat_base",
+      "required": false
+    }
   ]
 }

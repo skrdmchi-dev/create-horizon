@@ -1,6 +1,10 @@
 {
   "replace": false,
   "values": [
-    "create:chocolate"
+    "create:chocolate",
+    {
+      "id": "create:flowing_chocolate",
+      "required": false
+    }
   ]
 }

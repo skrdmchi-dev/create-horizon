@@ -130,6 +130,10 @@
     "create:black_seat",
     "create:cardboard_block",
     "create:bound_cardboard_block",
-    "create:encased_fluid_pipe"
+    "create:encased_fluid_pipe",
+    {
+      "id": "create:lectern_controller",
+      "required": false
+    }
   ]
 }

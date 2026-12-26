@@ -489,6 +489,82 @@
     "create:layered_veridium",
     "create:veridium_pillar",
     "create:glass_fluid_pipe",
-    "create:encased_fluid_pipe"
+    "create:encased_fluid_pipe",
+    {
+      "id": "create:small_bogey",
+      "required": false
+    },
+    {
+      "id": "create:large_bogey",
+      "required": false
+    },
+    {
+      "id": "create:white_nixie_tube",
+      "required": false
+    },
+    {
+      "id": "create:magenta_nixie_tube",
+      "required": false
+    },
+    {
+      "id": "create:light_blue_nixie_tube",
+      "required": false
+    },
+    {
+      "id": "create:yellow_nixie_tube",
+      "required": false
+    },
+    {
+      "id": "create:lime_nixie_tube",
+      "required": false
+    },
+    {
+      "id": "create:pink_nixie_tube",
+      "required": false
+    },
+    {
+      "id": "create:gray_nixie_tube",
+      "required": false
+    },
+    {
+      "id": "create:light_gray_nixie_tube",
+      "required": false
+    },
+    {
+      "id": "create:cyan_nixie_tube",
+      "required": false
+    },
+    {
+      "id": "create:purple_nixie_tube",
+      "required": false
+    },
+    {
+      "id": "create:blue_nixie_tube",
+      "required": false
+    },
+    {
+      "id": "create:brown_nixie_tube",
+      "required": false
+    },
+    {
+      "id": "create:green_nixie_tube",
+      "required": false
+    },
+    {
+      "id": "create:red_nixie_tube",
+      "required": false
+    },
+    {
+      "id": "create:black_nixie_tube",
+      "required": false
+    },
+    {
+      "id": "create:metal_girder_encased_shaft",
+      "required": false
+    },
+    {
+      "id": "create:copycat_base",
+      "required": false
+    }
   ]
 }

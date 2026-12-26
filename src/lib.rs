@@ -50,6 +50,7 @@ mod tanks;
 mod vault_hooks;
 mod steam_hooks;
 mod whistles;
+mod wrench;
 mod windmills;
 mod gearshifts;
 mod glue;
@@ -3064,6 +3065,11 @@ impl Hooks for CreateMod {
         }
     }
 
+    fn attack_entity(&self, host: &mut dyn ServerHost, event: &mut mod_api::AttackEntityEvent<'_>) -> Flow {
+        wrench::hit(host, event.entity, event.kind, event.pos);
+        Flow::Continue
+    }
+
     fn right_click_block(
         &self,
         host: HostSide,
@@ -3302,6 +3308,14 @@ impl Hooks for CreateMod {
                 }
             }
 
+            if event.click.dimension == LevelDimension::Overworld
+                && let Some(click) =
+                    wrench::classify(&state_str, held_id.as_deref(), sneaking, || wrench::in_pickup_tag(client, &state_str))
+            {
+                *event.cancellation_result =
+                    if click == wrench::Click::Nothing { InteractionResult::Pass } else { InteractionResult::Success };
+                return Flow::Cancel;
+            }
             if parsed.id == saw::ID && parsed.facing == Some("up") && held_id.is_none() {
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
@@ -3666,33 +3680,14 @@ impl Hooks for CreateMod {
             }
         }
 
-        // 1. Wrench: rotates any kinetic block
-        if held_id.as_deref() == Some("create:wrench") && is_kinetic_block(&block_id) {
-            let new_str = if let Some(axis_val) = axis_owned.as_deref() {
-                let next_axis = axis_next(axis_from_str(axis_val)).name();
-                Some(replace_prop_in_state_str(&state_str, "axis", next_axis))
-            } else if let Some(facing_val) = facing_owned.as_deref() {
-                let horiz_only = matches!(
-                    block_id.as_str(),
-                    "create:mechanical_press" | "create:blaze_burner"
-                );
-                let next_f = next_dir(dir_from_str(facing_val), horiz_only).name();
-                Some(replace_prop_in_state_str(&state_str, "facing", next_f))
-            } else {
-                None
-            };
-            if let Some(ns) = new_str {
-                if let Some(new_state) = server.block_state_id(&ns) {
-                    let _ = level.set_block(
-                        server,
-                        pos,
-                        new_state,
-                        BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
-                    );
-                    *event.cancellation_result = InteractionResult::Success;
-                    return Flow::Cancel;
-                }
-            }
+        // 1. The Wrench on anything without rules of its own.
+        if event.click.dimension == LevelDimension::Overworld
+            && let Some(click) =
+                wrench::classify(&state_str, held_id.as_deref(), sneaking, || wrench::in_pickup_tag(server, &state_str))
+        {
+            let did = wrench::click_server(server, level, pos, &state_str, event.click.player, click_face, click);
+            *event.cancellation_result = if did { InteractionResult::Success } else { InteractionResult::Pass };
+            return Flow::Cancel;
         }
 
         // 2. Blaze Burner fuel feeding (`vid_actual` 02:13-02:24!)

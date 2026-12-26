@@ -2,6 +2,14 @@
   "values": [
     "create:crush",
     "create:fan_fire",
-    "create:fan_lava"
+    "create:fan_lava",
+    {
+      "id": "create:mechanical_drill",
+      "required": false
+    },
+    {
+      "id": "create:mechanical_saw",
+      "required": false
+    }
   ]
 }

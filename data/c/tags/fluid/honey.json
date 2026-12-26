@@ -1,6 +1,10 @@
 {
   "replace": false,
   "values": [
-    "create:honey"
+    "create:honey",
+    {
+      "id": "create:flowing_honey",
+      "required": false
+    }
   ]
 }

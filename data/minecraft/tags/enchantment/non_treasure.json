@@ -1,0 +1,12 @@
+{
+  "values": [
+    {
+      "id": "create:capacity",
+      "required": false
+    },
+    {
+      "id": "create:potato_recovery",
+      "required": false
+    }
+  ]
+}
