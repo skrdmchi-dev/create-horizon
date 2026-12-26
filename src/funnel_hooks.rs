@@ -1463,6 +1463,8 @@ pub enum FilterChange {
     BearingSetting(i32),
     /// Row and value of a pulse block's board.
     Interval(i32, i32),
+    /// The same for a Valve Handle.
+    Valve(i32, i32),
 }
 
 fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut FunnelWrites) {
@@ -1581,6 +1583,11 @@ fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut Funne
                     .get_mut(&pos)
                     .is_some_and(|d| d.set_interval(interval));
                 if changed {
+                    writes.amount_sounds.push(pos);
+                }
+            }
+            FilterChange::Valve(row, value) => {
+                if crate::valves::set(pos, row, value) {
                     writes.amount_sounds.push(pos);
                 }
             }

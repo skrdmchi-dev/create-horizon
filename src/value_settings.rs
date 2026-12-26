@@ -56,6 +56,9 @@ impl Setting {
         if board == Board::Actuator {
             return crate::actuators::MODES[self.value.clamp(0, 2) as usize].1.to_owned();
         }
+        if board == Board::Valve {
+            return format!("{}°", self.value.max(1));
+        }
         if board == Board::Interval {
             // `BrassDiodeScrollValueBehaviour.formatSettings`
             let value = self.value.max(1);
@@ -105,6 +108,8 @@ pub enum Board {
     Actuator,
     /// `BrassDiodeScrollValueBehaviour.createBoard`
     Interval,
+    /// `ValveHandleScrollValueBehaviour.createBoard`
+    Valve,
     /// `FactoryPanelBehaviour.createBoard`
     Gauge,
 }
@@ -119,6 +124,7 @@ impl Board {
             Self::Windmill => "Rotation Direction",
             Self::Bearing | Self::Actuator => "Movement Mode",
             Self::Interval => "Redstone Interval",
+            Self::Valve => "Rotation when used",
             Self::Gauge => "Target Amount in Storage",
         }
     }
@@ -128,6 +134,7 @@ impl Board {
             Self::Filter { .. } => &["Up to", "Exactly"],
             Self::Tunnel | Self::Arm | Self::Windmill | Self::Bearing | Self::Actuator => &["Select"],
             Self::Interval => &["Ticks", "Seconds", "Minutes"],
+            Self::Valve => &["\u{27F3}", "\u{27F2}"],
             Self::Gauge => &["Items", "Stacks"],
             _ => &["↺", "↻"],
         }
@@ -146,6 +153,7 @@ impl Board {
             Self::Windmill => 1,
             Self::Bearing | Self::Actuator => 2,
             Self::Interval => 60,
+            Self::Valve => 180,
             Self::Gauge => 100,
             _ => 256,
         }
@@ -156,6 +164,7 @@ impl Board {
             Self::Filter { .. } => 16,
             Self::Tunnel | Self::Arm | Self::Windmill | Self::Bearing | Self::Actuator => 1,
             Self::Interval | Self::Gauge => 10,
+            Self::Valve => 45,
             _ => 32,
         }
     }
@@ -670,6 +679,7 @@ pub fn glyph_5x7(ch: char) -> [u8; 7] {
         't' => [0b01000, 0b01000, 0b11100, 0b01000, 0b01000, 0b01000, 0b00100],
         'm' => [0b00000, 0b00000, 0b11010, 0b10101, 0b10101, 0b10001, 0b10001],
         '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '°' => [0b01100, 0b10010, 0b01100, 0b00000, 0b00000, 0b00000, 0b00000],
         '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
         '?' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b00000, 0b00100],
         '\u{221E}' => [0b00000, 0b00000, 0b01010, 0b10101, 0b10101, 0b01010, 0b00000],

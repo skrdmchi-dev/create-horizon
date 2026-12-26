@@ -71,6 +71,9 @@ pub struct CreateModels {
     /// The tube on a Stock Link, its glow, and the hat of a Stock Keeper.
     stock_parts: [Option<ModelRef>; 3],
     wifi: Vec<Option<ModelRef>>,
+    /// By `valves::colour`.
+    valves: Vec<Option<ModelRef>>,
+    turntable: Option<ModelRef>,
     /// The parts of Factory Gauges, as in `gauge_model_ids`.
     gauge_parts: Vec<Option<ModelRef>>,
     pub crafter_lid: Option<ModelRef>,
@@ -224,6 +227,9 @@ const STOCK_PARTS: [&str; 3] =
 pub fn belt_model_ids() -> Vec<String> {
     let mut ids = vec!["create:block/belt_pulley".to_owned()];
     ids.extend(ARM_PARTS.iter().chain(&ARM_MODES).chain(&PACKAGER_PARTS).chain(&WINDMILL_MODELS).chain(&STEAM_PARTS).chain(&ROPE_MODELS).chain(&WHISTLE_MOUTHS).chain(&STOCK_PARTS).chain(&crate::fixtures::MODELS).chain(&[DIODE_INDICATOR]).map(|id| (*id).to_owned()));
+    ids.extend(crate::bells::model_ids());
+    ids.extend(crate::valves::model_ids());
+    ids.push(crate::turntables::MODEL.to_owned());
     ids.push(GANTRY_COGS.to_owned());
     ids.extend(crate::gantries::shaft_models());
     ids.extend(crate::actuators::MODES.map(|(name, _)| format!("create:block/movement_mode/{name}")));
@@ -454,6 +460,9 @@ impl CreateModels {
         self.whistle_mouths = WHISTLE_MOUTHS.map(get);
         self.stock_parts = STOCK_PARTS.map(get);
         crate::fixtures::resolve(get);
+        crate::bells::resolve(get);
+        self.valves = crate::valves::model_ids().iter().map(|id| get(id)).collect();
+        self.turntable = get(crate::turntables::MODEL);
         self.wifi = (0..crate::stock_hooks::WIFI_FRAMES).map(|n| get(&format!("create:block/wifi/{n}"))).collect();
         self.gauge_parts = gauge_model_ids().map(|id| get(&id)).collect();
         self.steam_jets =
@@ -717,6 +726,8 @@ pub fn draw_kinetics(
     let mut large_water_wheels = Vec::new();
     let mut large_water_wheels_ext = Vec::new();
     let mut crank_shafts = Vec::new();
+    let mut turntables = Vec::new();
+    let mut valves: HashMap<usize, Vec<ModelInstance>> = HashMap::new();
     let mut crank_handles = Vec::new();
     let mut flywheels = Vec::new();
     let mut crushing_wheels = Vec::new();
@@ -823,6 +834,18 @@ pub fn draw_kinetics(
                     world_spin_z(rec.facing.opposite(), handle_deg, [0.0; 3]),
                     light,
                 ));
+            }
+            crate::turntables::ID => {
+                turntables.push(make_instance(pos, world_spin_y(Dir::Up, shaft_deg, [0.0; 3]), light));
+            }
+            id if crate::valves::is(id) => {
+                let angle = if rec.crank_ticks == 0 && rec.rpm != 0.0 {
+                    shaft_deg
+                } else {
+                    crate::valves::get(pos).shown(rec.crank_ticks, rec.facing, partial)
+                };
+                let copy = make_instance(pos, world_spin_y(rec.facing, angle, [0.0; 3]), light);
+                valves.entry(crate::valves::colour(id).unwrap_or(0)).or_default().push(copy);
             }
             "create:creative_motor" => {
                 let fl = sample_face_light(host, client_level, pos, rec.facing);
@@ -1218,6 +1241,10 @@ pub fn draw_kinetics(
     submit(draw, models.large_water_wheel, &large_water_wheels);
     submit(draw, models.large_water_wheel_ext, &large_water_wheels_ext);
     submit(draw, models.hand_crank_shaft, &crank_shafts);
+    submit(draw, models.turntable, &turntables);
+    for (colour, copies) in &valves {
+        submit(draw, models.valves.get(*colour).copied().flatten(), copies);
+    }
     submit(draw, models.hand_crank_handle, &crank_handles);
     submit(draw, models.flywheel, &flywheels);
     submit(draw, models.crushing_wheel, &crushing_wheels);
@@ -2224,6 +2251,19 @@ pub fn draw_stock(
             .translate([-0.5; 3]);
         let sheet = make_instance(cell, pose.transform(), sample_light(host, level, cell));
         submit_parts(draw, models.wifi.get(wifi.age).copied().flatten(), &[sheet]);
+    }
+    // `SoulParticle` turns with the camera, `SoulBaseParticle` lies flat. Both shine.
+    for soul in crate::bells::souls() {
+        let cell = soul.at.map(|v| v.floor() as i32);
+        let pose = Pose::IDENTITY.translate(std::array::from_fn(|i| (soul.at[i] - f64::from(cell[i])) as f32));
+        let pose = if soul.base {
+            pose.rotate(Axis::X, 90.0)
+        } else {
+            let turn = facing_camera(soul.at, view) + if soul.mirror { 180.0 } else { 0.0 };
+            pose.rotate(Axis::Y, turn)
+        };
+        let sheet = make_instance(cell, pose.translate([-0.5; 3]).transform(), LightCoords::FULL_BRIGHT);
+        submit_parts(draw, soul.model(), &[sheet]);
     }
 }
 
@@ -3538,6 +3578,13 @@ pub fn draw_redstone(
         {
             push_value_text(&mut quads, *pos, slot_pose(diode.slot()), &diode.label(), 0xFF59_2424);
         }
+        if let Some((pos, facing)) = crate::valves::shown(host) {
+            let (pose, label) = (slot_pose(crate::valves::slot(facing)), crate::valves::get(pos).label());
+            push_value_text(&mut quads, pos, pose, &label, 0xFFED_EDED);
+            if crate::valves::aimed(host) == Some(pos) {
+                push_slot_corners(&mut quads, pos, pose, true);
+            }
+        }
         match aimed(host) {
             Some(Aimed::Tone(pos, facing, i)) => {
                 let set = links.iter().any(|(p, l)| *p == pos && l.items[i].is_some());
@@ -3565,15 +3612,23 @@ fn push_value_text(quads: &mut Vec<WorldQuad>, pos: [i32; 3], pose: Pose, text: 
     let x = |v: i32| -3.0 * (-4.0 + scale * v as f32) / 64.0;
     let y = |v: i32| -3.0 * (-3.75 + scale * (v as f32 + margin)) / 64.0;
     let mut left = 0;
+    let mut cells = std::collections::BTreeSet::new();
     for ch in text.chars() {
         for (row, bits) in crate::value_settings::glyph_5x7(ch).into_iter().enumerate() {
-            for bit in (0..5).filter(|bit| bits >> (4 - bit) & 1 == 1) {
-                let (cx, cy) = (left + bit, row as i32);
-                push_slot_rect(quads, pos, pose, [x(cx), y(cy), x(cx + 1), y(cy + 1)], -5.0 / 64.0, color);
-            }
+            cells.extend((0..5).filter(|bit| bits >> (4 - bit) & 1 == 1).map(|bit| (left + bit, row as i32)));
         }
         left += advance(ch);
     }
+    let mut draw = |(cx, cy): (i32, i32), z: f32, color| {
+        push_slot_rect(quads, pos, pose, [x(cx), y(cy), x(cx + 1), y(cy + 1)], z / 64.0, color);
+    };
+    // `drawString8x`: only the light text of plain slots has an outline.
+    if color == 0xFFED_EDED {
+        let around = |&(cx, cy): &(i32, i32)| (0..9).map(move |i| (cx + i % 3 - 1, cy + i / 3 - 1));
+        let outline: std::collections::BTreeSet<_> = cells.iter().flat_map(around).collect();
+        outline.difference(&cells).for_each(|cell| draw(*cell, -5.0, 0xFF33_3333));
+    }
+    cells.iter().for_each(|cell| draw(*cell, -5.0, color));
 }
 
 /// The turn that makes an upright item at `at` face the player, in degrees.

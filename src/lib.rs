@@ -4,6 +4,7 @@ mod advancements;
 mod arm_hooks;
 mod basin_hooks;
 mod basin_recipes;
+mod bells;
 mod belt_hooks;
 mod belts;
 mod brackets;
@@ -26,6 +27,8 @@ mod funnel_hooks;
 mod funnels;
 mod tunnel_hooks;
 mod tunnels;
+mod turntables;
+mod valves;
 mod goggles_hud;
 mod package_entity;
 mod packager;
@@ -75,6 +78,7 @@ mod seats;
 mod threshold_screen;
 mod windmills;
 mod carried_tools;
+mod contacts;
 mod contraptions;
 mod turning;
 mod gauge_hooks;
@@ -160,6 +164,7 @@ struct CreateState {
     /// Registered vanilla particle keys for `add_particle`
     flame_particle_key: Option<ParticleKey>,
     soul_flame_particle_key: Option<ParticleKey>,
+    soul_particle_key: Option<ParticleKey>,
     splash_particle_key: Option<ParticleKey>,
     pipe_particle_keys: Option<[ParticleKey; 3]>,
     /// Fluid particles to show: the fluid, where, and how they move.
@@ -253,6 +258,8 @@ impl CreateState {
         package_entity::forget_world();
         seats::forget_world();
         nozzles::forget_world();
+        bells::forget_world();
+        valves::forget_world();
         self.placing_vaults.clear();
         self.landings.clear();
         self.ghosts.clear();
@@ -334,6 +341,9 @@ impl CreateState {
                 let count = panel.hovered.value.max(0) as u32;
                 self.gauges.asks.push(gauge_hooks::Ask::Amount { at, count, up_to: panel.hovered.row == 0 });
             }
+        } else if panel.board == value_settings::Board::Valve {
+            let change = funnel_hooks::FilterChange::Valve(panel.hovered.row, panel.hovered.value);
+            self.pending_filters.push((panel.pos, change));
         } else if panel.board == value_settings::Board::Interval {
             let change = funnel_hooks::FilterChange::Interval(panel.hovered.row, panel.hovered.value);
             self.pending_filters.push((panel.pos, change));
@@ -1025,7 +1035,7 @@ impl BlockPart for CreatePlacementPart {
                     s = ns;
                 }
             }
-            "create:hand_crank" => {
+            id if id == "create:hand_crank" || valves::is(id) => {
                 let facing = engine::placement::crank(face, sneaking, ports);
                 if let Ok(ns) = s.with(&meta, "facing", facing.name()) {
                     s = ns;
@@ -1898,7 +1908,8 @@ impl Hooks for CreateMod {
     fn register(&self, registrar: &mut dyn Registrar, context: &RegistrationContext) {
         jei::register(registrar, context);
         let part: Arc<dyn BlockPart> = Arc::new(CreatePlacementPart);
-        for &id in PLACEMENT_BLOCKS {
+        let valves = valves::ids();
+        for id in PLACEMENT_BLOCKS.iter().copied().chain(valves.iter().map(String::as_str)) {
             let key = registrar.block_key(id);
             registrar.attach_block_part(key, "create_placement", Arc::clone(&part));
         }
@@ -1926,6 +1937,8 @@ impl Hooks for CreateMod {
         observers::register(registrar);
         fixtures::register(registrar);
         nozzles::register(registrar);
+        bells::register(registrar);
+        contacts::register(registrar);
         seats::register(registrar);
         nixie::register(registrar);
         boards::register(registrar);
@@ -1968,6 +1981,7 @@ impl Hooks for CreateMod {
         registrar.block_part(wheel, crusher::WheelPart);
         let flame_key = registrar.particle_key("minecraft:flame");
         let soul_key = registrar.particle_key("minecraft:soul_fire_flame");
+        let ghost_key = registrar.particle_key("minecraft:soul");
         let splash_key = registrar.particle_key("minecraft:splash");
         let pipe_keys = ["minecraft:block", "minecraft:dripping_water", "minecraft:dripping_lava"]
             .map(|id| registrar.particle_key(id));
@@ -1978,6 +1992,7 @@ impl Hooks for CreateMod {
             if let Ok(mut st) = state().lock() {
                 st.flame_particle_key = Some(flame_key);
                 st.soul_flame_particle_key = Some(soul_key);
+                st.soul_particle_key = Some(ghost_key);
                 st.splash_particle_key = Some(splash_key);
                 st.pipe_particle_keys = Some(pipe_keys);
                 st.cloud_particle_key = Some(cloud_key);
@@ -2415,6 +2430,27 @@ impl Hooks for CreateMod {
         jei::item_tooltip(host, event);
     }
 
+    /// `TurntableHandler.gameRenderFrame`
+    fn render_frame_pre(&self, host: &mut dyn ClientHost, event: &mut mod_api::RenderFramePreEvent) {
+        let _in = dims::at(&*host);
+        turntables::frame(host, event.elapsed.as_secs_f32() * 20.0, event.world_partial_tick);
+    }
+
+    fn hears_projectile_impacts(&self, _: &dyn Host, event: &mut mod_api::HearsProjectileImpactsEvent) {
+        event.hears |= bells::ANY.load(std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `AbstractBellBlock.onProjectileHit`
+    fn projectile_impact(&self, host: &mut dyn ServerHost, event: &mut mod_api::ProjectileImpactEvent<'_>) -> Flow {
+        let _in = dims::at(&*host);
+        if let Some(level) = current_level(host).filter(|_| event.entity.is_none() && !event.cancelled) {
+            let players = host.players().server_players();
+            let owner = players.into_iter().find(|p| p.entity().id() == event.owner).map(|p| p.uuid());
+            bells::hit(host, level, event.block, event.face, event.at, owner);
+        }
+        Flow::Continue
+    }
+
     fn client_tick_post(&self, host: &mut dyn ClientHost, event: &mut ClientTickPostEvent) {
         let _in = dims::at(&*host);
         dims::note_client();
@@ -2438,6 +2474,8 @@ impl Hooks for CreateMod {
         link_screen::client_tick(host);
         links::client_tick(host);
         fixtures::client_tick();
+        bells::client_tick(host);
+        turntables::client_tick(host);
         stock_screen::client_tick(host);
         conveyor_hooks::client_tick(host);
         frogport_hooks::client_tick(host);
@@ -2506,6 +2544,7 @@ impl Hooks for CreateMod {
                 .or_else(|| actuators::aimed_slot(host).map(|(pos, ..)| pos))
                 .or_else(|| steam_hooks::aimed_slot(host).map(|(pos, ..)| pos))
                 .or(aimed_gauge.map(|at| at.pos))
+                .or_else(|| valves::aimed(host))
                 .or_else(|| match redstone::aimed(host)? {
                     redstone::Aimed::Interval(pos) => Some(pos),
                     redstone::Aimed::Tone(..) => None,
@@ -2668,6 +2707,11 @@ impl Hooks for CreateMod {
                             Some((value_settings::Board::Interval, row, value))
                         })
                         .or_else(|| {
+                            st.kinetics.nodes.get(&pos).filter(|n| valves::is(&n.block_id))?;
+                            let (row, value) = valves::get(pos).setting();
+                            Some((value_settings::Board::Valve, row, value))
+                        })
+                        .or_else(|| {
                             let gauge = st.gauges.all.get(held_gauge?)?;
                             Some((value_settings::Board::Gauge, i32::from(!gauge.up_to), gauge.count as i32))
                         });
@@ -2678,6 +2722,8 @@ impl Hooks for CreateMod {
                             if let Some(player) = host.local_player() {
                                 redstone::redstone().clicked.push((pos, player.uuid()));
                             }
+                        } else if let Some((value_settings::Board::Valve, ..)) = mode {
+                            valves::press(pos);
                         } else if mode.is_some() {
                             // `ScrollValueBehaviour` has no short interaction.
                         } else if let Some(player) = host.local_player() {
@@ -2939,6 +2985,7 @@ impl Hooks for CreateMod {
                     | value_settings::Board::Bearing
                     | value_settings::Board::Actuator
                     | value_settings::Board::Interval
+                    | value_settings::Board::Valve
                     | value_settings::Board::Gauge
             ) {
                 panel.hovered = panel.board.scrolled(panel.hovered, dy > 0.0, shift);
@@ -3139,6 +3186,9 @@ impl Hooks for CreateMod {
                 value_settings::draw_hover_tip(event.draw, &["Redstone Interval", "Click and hold to edit"]);
             }
             None => {}
+        }
+        if valves::aimed(host).is_some() {
+            value_settings::draw_hover_tip(event.draw, &["Rotation when used", "Click and hold to edit"]);
         }
 
         // `EdgeInteractionRenderer`: a wrench on the edge between two crafters.
@@ -3675,6 +3725,23 @@ impl Hooks for CreateMod {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
+                let height = click_point[1] - f64::from(event.click.pos[1]);
+                if bells::classify(&state_str, held_id.as_deref(), sneaking, click_face, height) {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
+                let valve = valves::classify(
+                    &state_str, held_id.as_deref(), sneaking, event.click.pos, click_face, click_point,
+                );
+                if let Some(click) = valve {
+                    if click == valves::Click::Slot
+                        && let Ok(mut st) = state().lock()
+                    {
+                        st.value_ui.filter_hold.get_or_insert((event.click.pos, 0));
+                    }
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
                 let taken = || seats::taken(&*client, level, event.click.pos);
                 if seats::classify(&state_str, held_id.as_deref(), sneaking, taken).is_some() {
                     *event.cancellation_result = InteractionResult::Success;
@@ -4107,6 +4174,18 @@ impl Hooks for CreateMod {
             }
             if let Some(click) = fixtures::classify(&state_str, held_id.as_deref(), sneaking) {
                 fixtures::click_server(server, level, pos, &state_str, event.click.player, click);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            let height = click_point[1] - f64::from(pos[1]);
+            if bells::classify(&state_str, held_id.as_deref(), sneaking, click_face, height) {
+                bells::ring(server, level, pos, &state_str, click_face, Some(event.click.player));
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            let valve = valves::classify(&state_str, held_id.as_deref(), sneaking, pos, click_face, click_point);
+            if let Some(click) = valve {
+                valves::click_server(server, level, pos, &state_str, event.click.player, click);
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
@@ -4614,6 +4693,10 @@ impl Hooks for CreateMod {
         if state().lock().is_ok_and(|st| st.world_running) {
             redstone::tick(host, event.level);
             fixtures::tick(host, event.level);
+            bells::tick(host, event.level);
+            contacts::tick(host, event.level);
+            valves::tick(host, event.level);
+            turntables::tick(host, event.level);
             seats::tick(host, event.level);
         }
         if let Ok(mut st) = state().lock() {
@@ -5019,7 +5102,8 @@ impl CreateMod {
             }
             // `HandCrankBlock.neighborChanged`: a crank breaks off when its support is gone.
             for (&pos, rec) in &st.kinetics.nodes {
-                if rec.block_id != "create:hand_crank" {
+                let valve = valves::is(&rec.block_id);
+                if rec.block_id != "create:hand_crank" && !valve {
                     continue;
                 }
                 let back = rec.facing.opposite().vector();
@@ -5033,13 +5117,13 @@ impl CreateMod {
                     .and_then(|s| host.block_state_string(s));
                 // `AllSoundEvents.CRANKING`: a wooden thud and a button click.
                 let turning = engine::audio::crank_sound(st.tick_counter as i32, rec.crank_ticks as i32);
-                if let Some((volume, pitch)) = turning {
+                if let Some((volume, pitch)) = turning.filter(|_| !valve) {
                     let at = pos.map(|v| f64::from(v) + 0.5);
                     let click = "minecraft:block.wooden_button.click_off";
                     sounds.push(("minecraft:block.wood.place", at, 0.075 * volume, 0.5 * pitch));
                     sounds.push((click, at, 0.025 * volume, 0.5 * pitch));
                 }
-                if loose && crank.is_some_and(|s| s.starts_with("create:hand_crank")) {
+                if loose && crank.is_some_and(|s| s.starts_with("create:hand_crank") || valves::is(observers::id_of(&s))) {
                     breaks.push(pos);
                 }
             }

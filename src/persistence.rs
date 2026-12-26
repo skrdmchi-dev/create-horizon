@@ -1734,6 +1734,11 @@ fn machines(host: &dyn Host, st: &CreateState) -> (BTreeMap<Pos, Compound>, Hash
                 put_int(&mut c, "InUse", node.crank_ticks as i32);
                 put_bool(&mut c, "Backwards", node.source_rpm < 0.0);
             }
+            id if crate::valves::is(id) => {
+                crate::valves::save(node.pos, &mut c);
+                put_int(&mut c, "InUse", node.crank_ticks as i32);
+                put_int(&mut c, "Turns", node.source_rpm as i32);
+            }
             "create:mechanical_press" if node.press_cycle.running => {
                 put_int(&mut c, "Ticks", node.press_cycle.ticks);
                 put_bool(&mut c, "Applied", node.press_cycle.applied);
@@ -2081,6 +2086,14 @@ pub fn restore_ghost(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, 
                     node.crank_ticks = count(k, "InUse").unwrap_or(0);
                     if node.crank_ticks > 0 {
                         node.source_rpm = if flag(k, "Backwards") { -32.0 } else { 32.0 };
+                    }
+                }
+                id if crate::valves::is(id) => {
+                    crate::valves::load(node.pos, k);
+                    node.crank_ticks = count(k, "InUse").unwrap_or(0);
+                    if node.crank_ticks > 0 {
+                        node.source_rpm = int(k, "Turns").unwrap_or(0) as f32;
+                        node.shift.turn = Some(crate::valves::get(node.pos).context());
                     }
                 }
                 "create:mechanical_press" => {
