@@ -7,7 +7,7 @@ param(
     [string]$Tag = "after",
     [ValidateSet("", "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes", "categories", "crafting")][string]$Part = "",
     # Where the "+" of the recipe is, for the part "crafting".
-    [int[]]$Plus = @(),
+    [int[]]$Plus = @(390, 136),
     [string]$Version = "nightly-2026-12-20-c666da0"
 )
 $ErrorActionPreference = "Stop"
@@ -446,11 +446,13 @@ try {
         # Most first: iron, wheat, sticks, the sword.
         Do-Ctl scroll-at ($x + 24 + 60 + 9) ($y + 46) 1; Do-Ctl wait 3; Do-Ctl key r tap; Do-Ctl wait 15; Shot "02_recipe"
         if ($plus) { Do-Ctl scroll-at $plus[0] $plus[1] 0.01; Do-Ctl wait 3; Shot "03_plus"; Do-Ctl click-at $plus[0] $plus[1]; Do-Ctl wait 10; Shot "04_ordered" }
+        # The wheel that pointed at the sword also ordered it. Anything beside the ingredients drops the recipe.
+        Do-Ctl click-at ($x + 33) ($y + $tall - 63) right; Do-Ctl wait 3; Shot "04_sword_out"
         $rx = $x + 113 - 10 + 10; $ry = $y + $tall - 72 - 31 + 9
         Do-Ctl click-at $rx $ry; Do-Ctl click-at $rx $ry; Do-Ctl wait 3; Shot "05_three"
         Do-Ctl click-at ($x + 40) ($y + $tall - 31); Do-Ctl type "Main Base"; Do-Ctl wait 3; Do-Ctl click-at ($x + 180) ($y + $tall - 30); Do-Ctl wait 40; Shot "06_sent"; Do-Ctl key esc tap; Do-Ctl wait 5
         Holds "six iron and three sticks left" '"count":34,"item":"minecraft:iron_ingot".*"count":7,"item":"minecraft:stick"' 2 120 2
-        Stand 4.0 121 5.0; Click 2.5 122.0 2.5; Do-Ctl wait 4; Carries "the package knows the recipe" "ordered_crafts.*count.*iron_ingot"; Add-Content $log ((Ctl inventory).Trim())
+        Stand 4.0 121 5.0; Click 2.5 122.0 2.5; Do-Ctl wait 4; Carries "the package knows the recipe" 'ordered_crafts:\[\{count:3,(?:(?!ordered_stacks).)*iron_ingot'; Add-Content $log ((Ctl inventory).Trim())
     }
 }
 catch { Note "FAILED: $_" }
