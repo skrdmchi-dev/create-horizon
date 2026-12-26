@@ -1134,10 +1134,10 @@ fn read_burner(c: &Compound, burner: &mut Burner) {
 }
 
 /// `MechanicalBearingBlockEntity.write`, with the blocks that `ControlledContraptionEntity` saves.
-fn write_windmill(bearing: &Bearing, body: Option<&Body>) -> Option<Compound> {
+fn write_windmill(bearing: &Bearing, body: Option<&Body>, minute: Option<&Body>) -> Option<Compound> {
     let setting = bearing.setting();
     let speed = bearing.seen_speed();
-    let queued = bearing.mech.is_none() && bearing.mill.will_assemble();
+    let queued = bearing.mech.is_none() && bearing.clock.is_none() && bearing.mill.will_assemble();
     if !queued && !bearing.running() && setting == 0 && bearing.error.is_none() && speed == (0.0, 0.0) {
         return None;
     }
@@ -1162,6 +1162,13 @@ fn write_windmill(bearing: &Bearing, body: Option<&Body>) -> Option<Compound> {
         put_int(&mut c, "Sails", bearing.sails as i32);
         if let Some(body) = body {
             write_body(&mut c, body);
+        }
+        if let (Some(offset), Some(body)) = (bearing.clock.as_ref().and_then(|c| c.minute), minute) {
+            let mut hand = Compound::new();
+            put_int(&mut hand, "Offset", offset);
+            put_float(&mut hand, "Angle", bearing.minute_angle());
+            write_body(&mut hand, body);
+            put(&mut c, "MinuteHand", Tag::Compound(hand));
         }
     }
     Some(c)
@@ -1219,6 +1226,13 @@ fn read_windmill(c: &Compound, pos: Pos, bearing: &mut Bearing) -> Option<Body> 
             bearing.mill = Windmill::restored(false, 0.0, 0.0, true);
         }
         return None;
+    }
+    if bearing.clock.is_some() {
+        let minute = child(c, "MinuteHand");
+        let angle = minute.and_then(|m| float(m, "Angle")).unwrap_or(0.0);
+        bearing.restore_clock(float(c, "Angle").unwrap_or(0.0), angle, minute.and_then(|m| int(m, "Offset")));
+        let (blocks, glue) = read_body(c);
+        return Some(with_tools(Body::loaded(blocks, glue, bearing.place(pos)), c));
     }
     bearing.sails = count(c, "Sails").unwrap_or(0) as usize;
     bearing.restore(true, float(c, "Angle").unwrap_or(0.0));
@@ -2011,8 +2025,8 @@ fn machines(host: &dyn Host, st: &CreateState) -> (BTreeMap<Pos, Compound>, Hash
     }
 
     for (&pos, bearing) in &storage.windmills {
-        let body = storage.bodies.get(&Owner::Bearing(pos)).filter(|b| b.alive());
-        if let Some(c) = write_windmill(bearing, body) {
+        let body = |owner| storage.bodies.get(&owner).filter(|b| b.alive());
+        if let Some(c) = write_windmill(bearing, body(Owner::Bearing(pos)), body(Owner::MinuteHand(pos))) {
             add(pos, "Windmill", c);
         }
     }
@@ -2211,12 +2225,17 @@ pub fn restore_ghost(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, 
                 st.storage.crushers.insert(pos, read_crusher(&host, crusher));
             }
         }
-        crate::windmills::ID | crate::windmills::MECHANICAL => {
+        crate::windmills::ID | crate::windmills::MECHANICAL | crate::windmills::CLOCKWORK => {
             if let (Some(c), Some(bearing)) = (child(c, "Windmill"), st.storage.windmills.get_mut(&pos)) {
                 if let Some(body) = read_windmill(c, pos, bearing) {
                     st.storage.bodies.insert(Owner::Bearing(pos), body);
                 }
-                if bearing.mech.is_some() {
+                if let (Some(hand), Some(place)) = (child(c, "MinuteHand"), bearing.minute_place(pos)) {
+                    let (blocks, glue) = read_body(hand);
+                    let body = with_tools(Body::loaded(blocks, glue, place), hand);
+                    st.storage.bodies.insert(Owner::MinuteHand(pos), body);
+                }
+                if bearing.mech.is_some() || bearing.clock.is_some() {
                     st.saves.waking.insert(pos, st.tick_counter + WAKE_TICKS);
                 }
             }

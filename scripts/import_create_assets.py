@@ -424,17 +424,17 @@ def import_funnels(jar_path: str, create_assets: str) -> int:
 
 
 def decode_png(data: bytes):
-    """Decodes an 8-bit RGBA or palette PNG into rows of (r, g, b, a)."""
+    """Decodes an 8-bit RGB(A) or a palette PNG into rows of (r, g, b, a)."""
     i, idat, palette, alpha = 8, bytearray(), b"", b""
-    width = height = kind = 0
+    width = height = kind = bits = 0
     while i < len(data):
         size, tag = struct.unpack(">I4s", data[i : i + 8])
         chunk = data[i + 8 : i + 8 + size]
         i += 12 + size
         if tag == b"IHDR":
             width, height, bits, kind = struct.unpack(">IIBB", chunk[:10])
-            if bits != 8 or kind not in (3, 6):
-                raise ValueError("Only 8-bit RGBA and palette PNGs are supported")
+            if kind not in (2, 3, 6) or bits != 8 and kind != 3:
+                raise ValueError("Only 8-bit RGB(A) and palette PNGs are supported")
         elif tag == b"PLTE":
             palette = chunk
         elif tag == b"tRNS":
@@ -442,8 +442,8 @@ def decode_png(data: bytes):
         elif tag == b"IDAT":
             idat += chunk
     raw = zlib.decompress(bytes(idat))
-    step = 4 if kind == 6 else 1
-    stride = width * step
+    step = {6: 4, 2: 3}.get(kind, 1)
+    stride = width * step if bits == 8 else (width * bits + 7) // 8
     previous, rows = bytearray(stride), []
     for y in range(height):
         start = y * (stride + 1)
@@ -457,7 +457,12 @@ def decode_png(data: bytes):
         previous = line
         if kind == 6:
             rows.append([tuple(line[x : x + 4]) for x in range(0, stride, 4)])
+        elif kind == 2:
+            rows.append([(*line[x : x + 3], 255) for x in range(0, stride, 3)])
         else:
+            if bits != 8:
+                each = 8 // bits
+                line = [line[x // each] >> (each - 1 - x % each) * bits & (1 << bits) - 1 for x in range(width)]
             rows.append(
                 [(*palette[v * 3 : v * 3 + 3], alpha[v] if v < len(alpha) else 255) for v in line]
             )
@@ -494,6 +499,8 @@ ARM_MODES = ("round_robin", "forced_round_robin", "prefer_first")
 ROTATION_MODES = {"clockwise": (3, 1), "counter_clockwise": (4, 5)}
 MOVEMENT_MODES = {"rotate_place": (6, 1), "rotate_place_returned": (7, 1), "rotate_never_place": (8, 1),
                   "move_place": (9, 1), "move_place_returned": (10, 1), "move_never_place": (11, 1)}
+
+CLOCK_HANDS = {"hour_first": (5, 5), "minute_first": (6, 5), "hour_first_24": (7, 5)}
 
 
 def write_mode_icon(write, icons, folder, name, column, row):
@@ -603,6 +610,8 @@ def import_windmill(source: str, create_assets: str) -> int:
         write_mode_icon(write, icons, "rotation_mode", name, column, row)
     for name, (column, row) in MOVEMENT_MODES.items():
         write_mode_icon(write, icons, "movement_mode", name, column, row)
+    for name, (column, row) in CLOCK_HANDS.items():
+        write_mode_icon(write, icons, "clock_hands", name, column, row)
     # One block face of the box shown around glued blocks.
     glue = os.path.join(source, "src", "main", "resources", "assets", "create", "textures", "special", "glue.png")
     with open(glue, "rb") as f:
@@ -1301,6 +1310,13 @@ def main():
     if "--copycats" in sys.argv[1:]:
         n = import_copycats(sys.argv[sys.argv.index("--copycats") + 1], os.path.join(repo_root, "assets", "create"))
         print(f"Wrote {n} copycat files")
+        return
+    if "--connected" in sys.argv[1:]:
+        from connected_textures import import_connected
+
+        source = sys.argv[sys.argv.index("--connected") + 1]
+        n = import_connected(source, os.path.join(repo_root, "assets", "create"), decode_png, encode_png)
+        print(f"Wrote {n} connected texture files")
         return
     if "--doors" in sys.argv[1:]:
         n = import_doors(sys.argv[sys.argv.index("--doors") + 1], os.path.join(repo_root, "assets", "create"))

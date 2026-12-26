@@ -41,6 +41,7 @@ mod packager;
 mod packager_hooks;
 mod packages;
 mod persistence;
+mod pillars;
 mod placement_helpers;
 mod hopper_hooks;
 mod item_models;
@@ -89,6 +90,7 @@ mod sequenced;
 mod threshold_screen;
 mod windmills;
 mod carried_tools;
+mod connected;
 mod contacts;
 mod contraptions;
 mod turning;
@@ -368,7 +370,7 @@ impl CreateState {
         } else if panel.board == value_settings::Board::Arm {
             let mode = engine::mechanical_arm::SelectionMode::from_index(panel.hovered.value);
             self.pending_filters.push((panel.pos, funnel_hooks::FilterChange::ArmMode(mode)));
-        } else if matches!(panel.board, value_settings::Board::Windmill | value_settings::Board::Bearing | value_settings::Board::Actuator) {
+        } else if matches!(panel.board, value_settings::Board::Windmill | value_settings::Board::Bearing | value_settings::Board::Clock | value_settings::Board::Actuator) {
             let change = funnel_hooks::FilterChange::BearingSetting(panel.hovered.value);
             self.pending_filters.push((panel.pos, change));
         } else if panel.board == value_settings::Board::Gauge {
@@ -947,6 +949,7 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     fixtures::CLOCK,
     fixtures::SURPRISE_CLOCK,
     windmills::MECHANICAL,
+    windmills::CLOCKWORK,
     steam_hooks::ID,
     whistles::ID,
     "create:sail_frame",
@@ -1139,6 +1142,7 @@ impl BlockPart for CreatePlacementPart {
             | "create:mechanical_drill"
             | windmills::ID
             | windmills::MECHANICAL
+            | windmills::CLOCKWORK
             | "create:encased_fan" => {
                 let by_chute = (block == "create:encased_fan")
                     .then(|| chute_hooks::fan_facing(level, dest, face))
@@ -1621,8 +1625,7 @@ fn apply_block_change(
             let loggable = new.property(meta, "waterlogged").ok().flatten().is_some();
             st.storage.pipes.neighbour_changed(pos, id, loggable);
         }
-        let bearing = windmills::is_bearing(id)
-            .then(|| (dir_from_str(facing.as_deref().unwrap_or("north")), id == windmills::MECHANICAL));
+        let bearing = windmills::Kind::of(id).map(|kind| (dir_from_str(facing.as_deref().unwrap_or("north")), kind));
         windmills::set_state(&mut st, pos, bearing);
         let part = new.property(meta, "part").ok().flatten();
         let gantry = gantries::of(id, facing.map(dir_from_str), part, powered == Some("true"));
@@ -1936,9 +1939,8 @@ fn adopt_ghost(st: &mut CreateState, pos: [i32; 3], s: &str, above_basin: bool) 
     brackets::follow(st, pos, p.id, |key| gearshifts::prop(s, key));
     let _ = st.storage.pipes.set_state(pos, pipes::Shape::from_state(s));
     gearshifts::follow(st, pos, p.id, |key| gearshifts::prop(s, key));
-    if windmills::is_bearing(p.id) {
-        let mechanical = p.id == windmills::MECHANICAL;
-        windmills::set_state(st, pos, p.facing.map(|f| (dir_from_str(f), mechanical)));
+    if let Some(kind) = windmills::Kind::of(p.id) {
+        windmills::set_state(st, pos, p.facing.map(|f| (dir_from_str(f), kind)));
     }
     actuators::set_state(st, pos, actuators::Kind::of_state(s));
     gantries::set_state(st, pos, gantries::of_state(s), false);
@@ -2023,6 +2025,7 @@ impl Hooks for CreateMod {
         contacts::register(registrar);
         copycats::register(registrar);
         chassis::register(registrar);
+        pillars::register(registrar);
         sticker::register(registrar);
         tracks::register(registrar);
         sliding_doors::register(registrar);
@@ -2104,6 +2107,10 @@ impl Hooks for CreateMod {
         event
             .providers
             .register("create:air_flow".to_owned(), Arc::new(fan_hooks::AirFlowProvider));
+    }
+
+    fn modify_baking_result(&self, _: &RegistrationContext, event: &mut mod_api::ModifyBakingResultEvent<'_, '_>) {
+        connected::keep(event.models);
     }
 
     fn standalone_models(
@@ -2844,9 +2851,10 @@ impl Hooks for CreateMod {
                         })
                         .or_else(|| {
                             let mill = st.storage.windmills.get(&pos)?;
-                            let board = match mill.mech {
-                                Some(_) => value_settings::Board::Bearing,
-                                None => value_settings::Board::Windmill,
+                            let board = match mill.kind() {
+                                windmills::Kind::Mechanical => value_settings::Board::Bearing,
+                                windmills::Kind::Clockwork => value_settings::Board::Clock,
+                                windmills::Kind::Windmill => value_settings::Board::Windmill,
                             };
                             Some((board, 0, mill.setting()))
                         })
@@ -3157,6 +3165,7 @@ impl Hooks for CreateMod {
                     | value_settings::Board::Arm
                     | value_settings::Board::Windmill
                     | value_settings::Board::Bearing
+                    | value_settings::Board::Clock
                     | value_settings::Board::Actuator
                     | value_settings::Board::Interval
                     | value_settings::Board::Valve
@@ -3327,12 +3336,11 @@ impl Hooks for CreateMod {
             value_settings::draw_hover_tip(event.draw, &["Distribution Method", "Click and hold to edit"]);
         }
 
-        if windmills::is_bearing(s.split('[').next().unwrap_or(&s))
+        if let Some(kind) = windmills::Kind::of(s.split('[').next().unwrap_or(&s))
             && !host.is_key_down("key.keyboard.left.shift")
             && windmills::aimed_slot(host).is_some()
         {
-            let title = if s.starts_with(windmills::ID) { "Rotation Direction" } else { "Movement Mode" };
-            value_settings::draw_hover_tip(event.draw, &[title, "Click and hold to edit"]);
+            value_settings::draw_hover_tip(event.draw, &[kind.label(), "Click and hold to edit"]);
         }
 
         if !host.is_key_down("key.keyboard.left.shift") && actuators::aimed_slot(host).is_some() {
@@ -3664,7 +3672,7 @@ impl Hooks for CreateMod {
                                 .and_then(|m| m.error.clone())
                                 .or_else(|| actuator.and_then(|a| a.error.clone()))
                                 .or_else(|| st.storage.gantries.carriages.get(&bpos)?.error.clone());
-                            if let Some(mill) = mill.filter(|m| !sneaking && !m.running() && (m.mech.is_none() || rec.rpm != 0.0)) {
+                            if let Some(mill) = mill.filter(|m| !sneaking && m.clock.is_none() && !m.running() && (m.mech.is_none() || rec.rpm != 0.0)) {
                                 let ahead = tunnels::add(bpos, mill.facing.vector());
                                 let attached = host
                                     .client_session()

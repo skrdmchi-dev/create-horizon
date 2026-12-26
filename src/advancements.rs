@@ -9,9 +9,10 @@ use crate::world_kinetics::Pos;
 use crate::{CreateState, state};
 
 /// The machines that remember who placed them.
-const OWNED: [&str; 11] = [
+const OWNED: [&str; 12] = [
     "create:windmill_bearing",
     "create:mechanical_bearing",
+    "create:clockwork_bearing",
     "create:mechanical_piston",
     "create:sticky_mechanical_piston",
     "create:rope_pulley",

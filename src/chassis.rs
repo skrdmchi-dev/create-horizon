@@ -1,7 +1,5 @@
 //! `LinearChassisBlock`, `RadialChassisBlock`, `ChassisBlockEntity` and `ChassisRangeDisplay`:
 //! blocks that take a line, or a disc, of others along when a structure starts to move.
-//!
-//! Left out: their connected textures.
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
