@@ -205,7 +205,7 @@ try {
         Do-Ctl wait 3; State "redstone reaches it" "powered=true" 3 123 2
         foreach ($n in 1..5) { Do-Ctl wait 3; Shot "02_blows_$n" }
         Stand 10.5 121 7.5; Do-Ctl look-at 10.5 122.3 3.5; foreach ($n in 1..3) { Do-Ctl wait 3; Shot "03_sizes_$n" }
-        Stand 6.5 121 7.5; Do-Ctl look-at 3.5 123.5 2.5; Do-Ctl wait 10; Shot "04_goggles"
+        Stand 5.5 122 5.0; Do-Ctl look-at 3.5 123.5 2.5; Do-Ctl wait 10; Shot "04_goggles"; Stand 6.5 121 7.5
         Do-Ctl look-at 3.98 121.7 3.6; Do-Ctl wait 10; Shot "05_boiler"
         Do-Ctl setblock 3 123 1 minecraft:air; Do-Ctl wait 10; State "and off again" "powered=false" 3 123 2; Shot "06_off"
         Restart; State "it is still there" "size=large" 3 123 2; Stand 6.5 121 7.5; Do-Ctl look-at 3.5 123.5 2.5; Do-Ctl wait 40; Shot "07_after_restart"
