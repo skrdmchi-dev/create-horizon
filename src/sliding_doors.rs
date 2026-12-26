@@ -3,7 +3,7 @@
 //!
 //! The game's own door does the placing, the two halves and what redstone does to one door. It can't
 //! be kept from the latter, so what Create does differently is put right on the next tick: two doors
-//! side by side act as one.
+//! side by side act as one. A door put beside a signal starts shut, so that it slides open.
 //!
 //! Left out: doors that open where an elevator or a train stops, and clicking one on a structure.
 use std::collections::{HashMap, HashSet};
@@ -211,6 +211,115 @@ pub fn click_server(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, text: 
     }
 }
 
+/// `DoorBlock.getHinge`. `balance` is how many full blocks are on the right less those on the left, by
+/// both halves; `doors` whether the lower half of a door is on the left and on the right; `click`
+/// where in the block it was clicked, by x and z.
+fn hinge(ahead: Dir, balance: i32, doors: [bool; 2], click: [f64; 2]) -> &'static str {
+    let [left, right] = doors;
+    if !(!left || right) || balance > 0 {
+        return "right";
+    }
+    if !(!right || left) || balance < 0 {
+        return "left";
+    }
+    let ([x, _, z], [click_x, click_z]) = (ahead.vector(), click);
+    let on_left = (x >= 0 || click_z >= 0.5) && (x <= 0 || click_z <= 0.5) && (z >= 0 || click_x <= 0.5) && (z <= 0 || click_x >= 0.5);
+    if on_left { "left" } else { "right" }
+}
+
+/// `getStateForPlacement` where there is a signal: it is put there shut, and slides open. None
+/// leaves it to the game.
+fn placed(level: &dyn LevelHost, event: &StateForPlacementEvent<'_>) -> Option<BlockState> {
+    let context = event.context;
+    let PlacementSource::Player { yaw, .. } = context.source else { return None };
+    let pos = [context.pos.x, context.pos.y, context.pos.z];
+    let up = [0, 1, 0];
+    let signal = |at: Pos| level.try_has_neighbor_signal(at) == Some(true);
+    if !signal(pos) && !signal(add(pos, up)) || !level.block_states().replaceable(level.block_state(add(pos, up))?)? {
+        return None;
+    }
+    let ahead = crate::horizontal_from_yaw(yaw);
+    let right = ahead.clockwise(Axis::Y);
+    let sides = [right.opposite(), right].map(|d| add(pos, d.vector()));
+    let full = |at: Pos| i32::from(level.collision_shape(at).is_some_and(|s| s == [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]));
+    let [left_full, right_full] = sides.map(|at| full(at) + full(add(at, up)));
+    let doors = sides.map(|at| {
+        level.block_state(at).is_some_and(|s| {
+            level.state_property(s, "half") == Some("lower") && level.state_property(s, "hinge").is_some()
+        })
+    });
+    let click = [context.hit[0] - f64::from(pos[0]), context.hit[2] - f64::from(pos[2])];
+    let state = level.state_with_property(event.state, "facing", ahead.name())?;
+    level.state_with_property(state, "hinge", hinge(ahead, right_full - left_full, doors, click))
+}
+
+/// `ServerExplosion.calculateExplodedPositions` of a wind burst: the blocks its rays reach. Only what
+/// `stops` it takes strength off them. `unit` is a random number from 0 to 1.
+fn reached(center: [f64; 3], radius: f32, stops: impl Fn(Pos) -> bool, unit: impl Fn() -> f64) -> HashSet<Pos> {
+    let mut found = HashSet::new();
+    let edge = |v: i32| v == 0 || v == 15;
+    for [x, y, z] in (0..16).flat_map(|x| (0..16).flat_map(move |y| (0..16).map(move |z| [x, y, z]))) {
+        if !edge(x) && !edge(y) && !edge(z) {
+            continue;
+        }
+        let way = [x, y, z].map(|v| f64::from(v) / 15.0 * 2.0 - 1.0);
+        let length = way.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let mut power = f64::from(radius) * (0.7 + unit() * 0.6);
+        let mut at = center;
+        while power > 0.0 {
+            let pos = at.map(|v| v.floor() as i32);
+            if stops(pos) {
+                break;
+            }
+            found.insert(pos);
+            for (a, w) in at.iter_mut().zip(way) {
+                *a += w / length * 0.3;
+            }
+            power -= 0.225;
+        }
+    }
+    found
+}
+
+/// `DoorBlock.onExplosionHit`. The game tells mods of a wind burst, but not which blocks it reaches.
+pub fn wind_bursts(host: &mut dyn ServerHost, level: LevelRef, explosion: &ExplosionStart<'_>) {
+    if !matches!(explosion.interaction, BlockInteraction::TriggerBlock) {
+        return;
+    }
+    // `ServerExplosion.canTriggerBlocks`: a Breeze's asks the game rule. Its charge is mostly gone from
+    // the world by now, and only its burst is exactly this large (a Wind Charge 1.2, a mace 3.5, Wind
+    // Charged a random 3 to 5).
+    let source = explosion.source.and_then(|id| host.entity(id)).and_then(|e| e.kind(&*host));
+    let breeze = source.map_or(explosion.radius == 3.0, |k| k.id(&*host) == "minecraft:breeze_wind_charge");
+    if breeze && matches!(level.game_rule(&*host, "minecraft:mob_griefing"), Ok(Some(GameRuleValue::Bool(false)))) {
+        return;
+    }
+    let stops = |pos: Pos| {
+        level.block_state(&*host, pos).is_some_and(|s| host.block_in_tag(s.block(), "minecraft:blocks_wind_charge_explosions") == Some(true))
+    };
+    let blocks = reached(explosion.center, explosion.radius, stops, crate::package_entity::unit);
+    for pos in blocks {
+        let Some(text) = read(&*host, level, pos) else { continue };
+        // One that only its partner's signal holds open doesn't say so in its state.
+        let powered = SERVER.lock().as_ref().and_then(|all| all.get(&pos)).is_some_and(|d| d.powered);
+        if prop(&text, "half") == Some("lower") && !powered && !flag(&text, "powered") {
+            set_open(host, level, pos, &text, !flag(&text, "open"));
+        }
+    }
+}
+
+/// `setOpen`
+fn set_open(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, text: &str, open: bool) {
+    write(host, level, pos, &opened(text, open), false);
+    let next = beside(text, pos);
+    let other = read(&*host, level, next).filter(|o| pairs(text, o) && flag(o, "open") != open);
+    if let Some(other) = other {
+        set_open(host, level, next, &other, open);
+    }
+    sound(host, level, pos, open, 1.0, pitch());
+    event(host, level, pos, open);
+}
+
 /// `SlidingDoorBlockEntity.tick`
 fn tick(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) {
     let Some(mut text) = read(&*host, level, pos).filter(|t| prop(t, "half") == Some("lower")) else { return };
@@ -224,7 +333,8 @@ fn tick(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) {
     let asked = ASKED.lock().as_mut().is_some_and(|a| a.remove(&pos));
     if asked || door.own != flag(&text, "powered") {
         let signal = |at: Pos| level.has_neighbor_signal(&*host, at) || level.has_neighbor_signal(&*host, add(at, [0, 1, 0]));
-        let verdict = door.judge(&text, signal(pos), other.as_deref().map(|o| (o, signal(next))));
+        let own_signal = signal(pos);
+        let verdict = door.judge(&text, own_signal, other.as_deref().map(|o| (o, signal(next))));
         door.powered = verdict.powered;
         if let Some(open) = verdict.open {
             text = opened(&text, open);
@@ -233,6 +343,11 @@ fn tick(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) {
                 sound(host, level, pos, open, 1.0, pitch());
                 event(host, level, pos, open);
             }
+        }
+        // The game has not told a door it did not open itself of its own signal.
+        if door.powered && flag(&text, "open") && !flag(&text, "powered") && own_signal {
+            text = with(&text, "powered", "true");
+            write(host, level, pos, &text, false);
         }
     }
     let open = flag(&text, "open");
@@ -276,7 +391,18 @@ struct DoorPart;
 
 impl BlockPart for DoorPart {
     fn block_subscribed(&self) -> &'static [Option<HookId>] {
-        &[Some(HookId::CanSurvive), Some(HookId::NeighborChanged)]
+        &[Some(HookId::StateForPlacement), Some(HookId::CanSurvive), Some(HookId::NeighborChanged)]
+    }
+
+    fn state_for_placement(
+        &self,
+        level: &dyn LevelHost,
+        event: &mut StateForPlacementEvent<'_>,
+    ) -> Option<Option<BlockState>> {
+        let _in = dims::enter(event.dimension);
+        // `onPlace`: it looks at its signals on its first tick.
+        ask([event.context.pos.x, event.context.pos.y, event.context.pos.z]);
+        placed(level, event).map(Some)
     }
 
     /// The lower half needs nothing under it.
@@ -459,6 +585,29 @@ mod tests {
         assert!(pairs(&left, &right));
         assert!(!pairs(&left, &left));
         assert!(!pairs(&left, &door("south", "right", false, false)));
+    }
+
+    #[test]
+    fn hinges_go_where_the_game_puts_them() {
+        // Nothing beside it: the half that was clicked.
+        assert_eq!(hinge(Dir::North, 0, [false; 2], [0.2, 0.5]), "left");
+        assert_eq!(hinge(Dir::North, 0, [false; 2], [0.8, 0.5]), "right");
+        assert_eq!(hinge(Dir::East, 0, [false; 2], [0.5, 0.2]), "left");
+        assert_eq!(hinge(Dir::South, 0, [false; 2], [0.2, 0.5]), "right");
+        // A door on the left makes a pair, a wall on the left holds it.
+        assert_eq!(hinge(Dir::North, 0, [true, false], [0.2, 0.5]), "right");
+        assert_eq!(hinge(Dir::North, 0, [false, true], [0.8, 0.5]), "left");
+        assert_eq!(hinge(Dir::North, -2, [false; 2], [0.8, 0.5]), "left");
+        assert_eq!(hinge(Dir::North, 2, [false; 2], [0.2, 0.5]), "right");
+    }
+
+    #[test]
+    fn wind_reaches_a_little_further_than_its_radius() {
+        let open = reached([0.5, 0.5, 0.5], 1.2, |_| false, || 0.5);
+        assert!(open.contains(&[0, 0, 0]) && open.contains(&[0, 0, -1]) && open.contains(&[1, 0, 0]));
+        assert!(!open.contains(&[0, 0, -3]));
+        let walled = reached([0.5, 0.5, 0.5], 1.2, |p| p[2] < 0, || 0.5);
+        assert!(!walled.contains(&[0, 0, -1]) && walled.contains(&[0, 0, 1]));
     }
 
     #[test]
