@@ -16,7 +16,7 @@ function Thaw { Ctl command "tick unfreeze" | Out-Null; Start-Sleep -Millisecond
 function Motor($on, $x, $y, $z, $facing) {
     Ctl setblock $x $y $z $(if ($on) { "create:creative_motor[facing=$facing]" } else { "minecraft:air" }) | Out-Null
 }
-function Pig { $e = @((Ctl entities 40 pig | ConvertFrom-Json).entities)[0]; if ($e) { $p = if ($e.position) { $e.position } else { $e.pos }; @($p | ForEach-Object { [math]::Round([double]$_, 2) }) } }
+function Pig { for ($i = 0; $i -lt 10; $i++) { $e = @((Ctl entities 40 pig | ConvertFrom-Json).entities)[0]; if ($e) { break }; Start-Sleep -Milliseconds 400 }; if ($e) { $p = if ($e.position) { $e.position } else { $e.pos }; @($p | ForEach-Object { [math]::Round([double]$_, 2) }) } }
 function Near($a, $b, $far) { $a -and $b -and [math]::Abs($a[0] - $b[0]) -lt $far -and [math]::Abs($a[1] - $b[1]) -lt $far -and [math]::Abs($a[2] - $b[2]) -lt $far }
 function At($what, $who, $want, $far = 0.35) { Check $what (Near $who $want $far) "$who, wanted $want" }
 function Displays {
@@ -29,13 +29,13 @@ function Displays {
 function Test-Piston {
     Ctl setblock 6 121 2 "create:sticky_mechanical_piston[axis_along_first=false,facing=east,state=retracted]" | Out-Null
     Ctl fill 1 121 2 5 121 2 "create:piston_extension_pole[facing=east]" | Out-Null
-    Ctl fill 7 121 2 7 121 4 minecraft:slime_block | Out-Null
-    Ctl setblock 7 122 2 create:red_seat | Out-Null; Ctl setblock 7 122 4 create:blue_seat | Out-Null
+    Stand 9.5 121 6.5; Ctl fill 7 121 2 9 121 2 minecraft:slime_block | Out-Null
+    Ctl setblock 7 122 2 create:red_seat | Out-Null; Ctl setblock 9 122 2 create:blue_seat | Out-Null
     Ctl command "summon minecraft:pig 7.5 123.4 2.5 {Rotation:[0f,0f]}" | Out-Null; Start-Sleep -Milliseconds 1200
     $pig = Pig; Note "the pig sits at $pig"
-    Stand 7.5 121 7.5; Hold minecraft:stick 0; Use 7.5 122.3 4.6; Start-Sleep -Milliseconds 500
-    $me = Where-Am; At "the player sits" $me @(7.5, $me[1], 4.5); Ctl look 180 20 | Out-Null; Shot "01_seated"
-    Freeze; Motor $true 6 121 3 north; Step 30; Shot "02_moving"
+    Hold minecraft:stick 0; Use 9.5 122.3 2.6; Start-Sleep -Milliseconds 500
+    $me = Where-Am; At "the player sits" $me @(9.5, $me[1], 2.5); Ctl look 90 20 | Out-Null; Shot "01_seated"
+    Freeze; Motor $true 6 121 3 north; Step 40; Start-Sleep -Milliseconds 500; Shot "02_moving"; Note "piston: $(State 6 121 2)"
     $far = (Pig)[0] - $pig[0]; Check "the pig is carried" ($far -gt 0.5) "by $far"
     At "the player as far" (Where-Am) @(($me[0] + $far), $me[1], $me[2]); At "the pig keeps its height" (Pig) @(($pig[0] + $far), $pig[1], $pig[2]) 0.05
     Ctl key f5 tap | Out-Null; Step 4; Shot "03_from_behind"; Ctl key f5 tap | Out-Null; Ctl key f5 tap | Out-Null
@@ -54,7 +54,7 @@ function Test-Piston {
 }
 
 function Test-Bearing {
-    Ctl setblock 6 121 2 "create:mechanical_bearing[facing=up]" | Out-Null
+    Stand 6.5 123 7.5; Ctl setblock 6 121 2 "create:mechanical_bearing[facing=up]" | Out-Null
     Ctl fill 3 122 2 9 122 2 minecraft:slime_block | Out-Null
     Ctl setblock 9 123 2 create:red_seat | Out-Null; Ctl setblock 3 123 2 create:blue_seat | Out-Null
     Ctl command "summon minecraft:pig 9.5 124.4 2.5 {Rotation:[0f,0f]}" | Out-Null; Start-Sleep -Milliseconds 1200
