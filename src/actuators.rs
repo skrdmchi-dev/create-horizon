@@ -368,6 +368,8 @@ fn tick_one(
         // The shafts of a loaded world turn a moment later.
         return None;
     }
+    let owner = kind.owner(pos);
+    let stalled = contraptions::is_stalled(st, owner);
     // `onSpeedChanged`
     if actuator.seen != (theoretical, rpm) {
         let before = actuator.seen.1;
@@ -376,7 +378,11 @@ fn tick_one(
         if actuator.parent.is_none() {
             let distance = context.filter(|c| c.kind == Turn::TurnDistance).map(|c| c.effective(theoretical));
             match &mut actuator.core {
-                Some(core) => drop(core.speed_changed(before, rpm, false, distance)),
+                Some(core) => {
+                    if core.speed_changed(before, rpm, stalled, distance) {
+                        contraptions::stop_tools(st, owner);
+                    }
+                }
                 None => {
                     actuator.assemble = true;
                     actuator.limit = distance;
@@ -387,7 +393,6 @@ fn tick_one(
     if actuator.parent.is_some() {
         return None;
     }
-    let owner = kind.owner(pos);
     let Some(core) = &mut actuator.core else {
         if std::mem::take(&mut actuator.assemble) && rpm != 0.0 {
             let started = match kind {
@@ -426,7 +431,7 @@ fn tick_one(
     let speed = kind.speed(rpm);
     let action = match kind {
         Kind::Piston { .. } => {
-            core.tick(rpm, speed, actuator.mode, false, |m| runs_into(m.from, m.to))
+            core.tick(rpm, speed, actuator.mode, stalled, |m| runs_into(m.from, m.to))
         }
         Kind::Pulley { .. } => {
             let mut drive = Drive { actuator: core.clone(), has_payload: actuator.payload };
@@ -437,7 +442,7 @@ fn tick_one(
                 pos,
                 rpm,
                 actuator.mode,
-                false,
+                stalled,
                 |_| runs_into(offset, offset + step),
                 |below| {
                     let there = View::of(host, level, st).inspect(below);

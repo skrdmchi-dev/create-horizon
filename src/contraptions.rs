@@ -8,6 +8,8 @@ use std::sync::{Arc, OnceLock};
 
 use mod_api::*;
 
+use crate::carried_tools::{self, Tools};
+use crate::engine::contraption::actors::Tool;
 use crate::engine::contraption::collider::{self, Bounds, Place, Touched};
 use crate::engine::contraption::glue::Volume;
 use crate::engine::contraption::piston::{self, LineCell};
@@ -66,6 +68,8 @@ pub struct Solid {
     cells: HashMap<Pos, Touched>,
     /// The furthest corner from the middle of the anchor.
     reach: f64,
+    /// The blocks that clear their own way.
+    tools: HashMap<Pos, Tool>,
 }
 
 /// A structure that is out of the world.
@@ -85,6 +89,7 @@ pub struct Body {
     linger: Option<u8>,
     /// Where this client last had it.
     seen: Option<Place>,
+    pub tools: Tools,
 }
 
 pub type Bodies = BTreeMap<Owner, Body>;
@@ -96,18 +101,24 @@ pub fn corner(pos: Pos) -> [f64; 3] {
 impl Body {
     /// One read from a save.
     pub fn loaded(blocks: Vec<Held>, glue: Vec<Volume>, place: Place) -> Self {
-        Self { blocks, glue, before: place, now: place, lifted: true, ..Self::default() }
+        let tools = Tools::of(&blocks);
+        Self { blocks, glue, before: place, now: place, lifted: true, tools, ..Self::default() }
     }
 
-    /// Whether it still moves, rather than only being shown until its blocks arrive.
     /// The same, passing through a piston's casing.
     pub fn on(mut self, base: Option<Base>) -> Self {
         self.base = base;
         self
     }
 
+    /// Whether it still moves, rather than only being shown until its blocks arrive.
     pub fn alive(&self) -> bool {
         self.linger.is_none()
+    }
+
+    /// Whether its blocks have left the world and not come back.
+    pub fn is_out(&self) -> bool {
+        self.lifted && self.alive()
     }
 
     pub fn place(&self, partial: f32) -> Place {
@@ -161,6 +172,7 @@ impl Solid {
                 0.0
             };
             solid.cells.insert(held.at, Touched { climbable, bounce, friction });
+            solid.tools.extend(carried_tools::tool_of(&held.state).map(|(tool, _)| (held.at, tool)));
         }
         solid.boxes = merged(solid.boxes);
         let far = |b: &Bounds| {
@@ -186,6 +198,10 @@ pub fn is_blocked(host: &dyn Host, level: LevelRef, solid: &Solid, anchor: Pos, 
     solid.leading(to).iter().any(|&at| {
         let pos = add(anchor, at);
         let Some(state) = level.block_state(host, pos) else { return true };
+        if let Some(&tool) = solid.tools.get(&at) {
+            let shape = level.block_shape(host, state, pos, BlockShapeKind::Collision);
+            return shape.is_none_or(|s| !s.is_empty()) && !carried_tools::clears(host, level, tool, pos);
+        }
         let blocks = host.block_states();
         if blocks.replaceable(state).unwrap_or(false) {
             return false;
@@ -806,6 +822,7 @@ pub fn stop(st: &mut CreateState, owner: Owner, anchor: Pos, turn: QuarterTurn) 
         return;
     }
     body.linger = Some(2);
+    body.tools.stop();
     let (axis, steps) = turn.parts();
     let angle = f32::from(steps) * 90.0;
     body.now = Place { at: corner(anchor), axis, angle };
@@ -820,6 +837,18 @@ pub fn stop(st: &mut CreateState, owner: Owner, anchor: Pos, turn: QuarterTurn) 
     });
     let landing = Landing { anchor, blocks: blocks.collect(), glue: std::mem::take(&mut body.glue), turn, base: body.base };
     st.landings.push(landing);
+}
+
+/// Whether a tool holds the structure up.
+pub fn is_stalled(st: &CreateState, owner: Owner) -> bool {
+    st.storage.bodies.get(&owner).is_some_and(|b| b.tools.stalled)
+}
+
+/// `Contraption.stop`, when the machine turns the other way.
+pub fn stop_tools(st: &mut CreateState, owner: Owner) {
+    if let Some(body) = st.storage.bodies.get_mut(&owner) {
+        body.tools.stop();
+    }
 }
 
 /// Before the machines move their structures.
@@ -901,6 +930,7 @@ fn take_contents(
         true
     });
     body.solid = Some(Arc::new(Solid::new(host, level, &body.blocks, anchor)));
+    body.tools = Tools::of(&body.blocks);
     body.lifted = true;
     let blocks = body.blocks.clone();
     st.belts.forget(blocks.iter().map(|b| add(anchor, b.at)));
@@ -1397,6 +1427,7 @@ pub fn draw_ghosts(
         // One set of models and names is enough.
         std::mem::swap(&mut st.models, &mut ghost.st.models);
         std::mem::swap(&mut st.item_names, &mut ghost.st.item_names);
+        ghost.st.storage.carried_tools = body.tools.looks(place, partial);
         let from = WorldRenderView::new(place.to_local(view.camera), view.partial_tick, view.game_time);
         let mut moved = Moved { host, place, lights: HashMap::new(), draw };
         CARRIED.set(true);

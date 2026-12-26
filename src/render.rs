@@ -83,6 +83,7 @@ pub struct CreateModels {
     pub fan_propeller: Option<ModelRef>,
     /// Horizontal, then vertical: turning forwards, backwards and standing still.
     pub saw_blades: [[Option<ModelRef>; 3]; 2],
+    pub harvester_blade: Option<ModelRef>,
     pub spout_top: Option<ModelRef>,
     pub spout_middle: Option<ModelRef>,
     pub spout_bottom: Option<ModelRef>,
@@ -283,6 +284,7 @@ pub const STANDALONE_MODEL_IDS: &[&str] = &[
     "create:block/mechanical_saw/blade_vertical_active",
     "create:block/mechanical_saw/blade_vertical_reversed",
     "create:block/mechanical_saw/blade_vertical_inactive",
+    "create:block/mechanical_harvester/blade",
     "create:block/spout/top",
     "create:block/spout/middle",
     "create:block/spout/bottom",
@@ -451,6 +453,7 @@ impl CreateModels {
             ["active", "reversed", "inactive"]
                 .map(|m| get(&format!("create:block/mechanical_saw/blade_{way}_{m}")))
         });
+        self.harvester_blade = get("create:block/mechanical_harvester/blade");
         self.spout_top = get("create:block/spout/top");
         self.spout_middle = get("create:block/spout/middle");
         self.spout_bottom = get("create:block/spout/bottom");
@@ -893,7 +896,14 @@ pub fn draw_kinetics(
                 let fl = sample_face_light(host, client_level, pos, rec.facing);
                 drill_heads.push(make_instance(
                     pos,
-                    world_spin_z(rec.facing, shaft_deg, [0.0; 3]),
+                    match storage.carried_tools.get(&pos) {
+                        // `DrillActorVisual`
+                        Some(look) => affine_centered(
+                            mat3_mul(face_south(rec.facing), rot_world_axis(Axis::Z, look.angle.to_radians())),
+                            [0.0; 3],
+                        ),
+                        None => world_spin_z(rec.facing, shaft_deg, [0.0; 3]),
+                    },
                     fl,
                 ));
             }
@@ -918,7 +928,9 @@ pub fn draw_kinetics(
                 if vertical && rec.axis == Axis::X {
                     turn = mat3_mul(rot_world_axis(Axis::Y, std::f32::consts::FRAC_PI_2), turn);
                 }
-                let motion = if rec.rpm > 0.0 {
+                let motion = if let Some(look) = storage.carried_tools.get(&pos) {
+                    if look.cutting { 0 } else { 2 }
+                } else if rec.rpm > 0.0 {
                     0
                 } else if rec.rpm < 0.0 {
                     1
@@ -1178,6 +1190,25 @@ pub fn draw_kinetics(
             submit(draw, *model, list);
         }
     }
+    // `HarvesterRenderer` and `HarvesterActorVisual`
+    let near = |pos: [i32; 3]| {
+        (0..3).map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).sum::<f64>() < 96.0 * 96.0
+    };
+    let blades: Vec<ModelInstance> = storage
+        .harvesters
+        .iter()
+        .filter(|(p, _)| near(**p))
+        .map(|(&pos, &facing)| {
+            let pivot = [0.5, 6.0 / 16.0, 9.0 / 16.0];
+            let pose = Pose { m: face_south(facing), t: [0.5; 3] }
+                .translate([-0.5; 3])
+                .translate(pivot)
+                .rotate(Axis::X, storage.carried_tools.get(&pos).map_or(0.0, |l| l.angle))
+                .translate(pivot.map(|v| -v));
+            make_instance(pos, pose.transform(), sample_light(host, client_level, pos))
+        })
+        .collect();
+    submit(draw, models.harvester_blade, &blades);
     submit(draw, models.gauge_head_speed, &gauge_heads_speed);
     submit(draw, models.gauge_head_stress, &gauge_heads_stress);
     submit(draw, models.gauge_dial, &gauge_dials);

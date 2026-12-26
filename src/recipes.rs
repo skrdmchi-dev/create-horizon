@@ -210,6 +210,10 @@ pub struct MachineStorage {
     pub actuators: crate::actuators::Actuators,
     pub bodies: crate::contraptions::Bodies,
     pub gantries: crate::gantries::Gantries,
+    /// Mechanical Harvesters, and the way they look.
+    pub harvesters: HashMap<BlockKey3, crate::engine::placement::Direction>,
+    /// On a moving structure: how its tools are drawn.
+    pub carried_tools: HashMap<BlockKey3, crate::carried_tools::Look>,
     /// Who placed a machine that gives advancements.
     pub owners: HashMap<BlockKey3, u128>,
     pub sequencers: HashMap<BlockKey3, crate::sequenced_gearshift::Sequencer>,

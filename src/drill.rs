@@ -4,8 +4,8 @@
 use std::collections::HashSet;
 
 use mod_api::{
-    BlockState, BlockUpdateFlags, EntityRef, HostBlockStates, LevelRef, ServerHost, SoundSource,
-    StateCollision,
+    BlockState, BlockUpdateFlags, EntityRef, Host, HostBlockStates, ItemStack, LevelRef, ServerHost,
+    SoundSource, StateCollision,
 };
 
 use crate::world_kinetics::{Axis, Dir, Pos};
@@ -64,7 +64,7 @@ fn breaker_id(pos: Pos) -> i32 {
 }
 
 /// `isBreakable`: the block's hardness, or `None` when it can't be broken.
-fn hardness(host: &dyn ServerHost, block: BlockState, name: &str) -> Option<f32> {
+pub fn hardness(host: &dyn Host, block: BlockState, name: &str) -> Option<f32> {
     let id = name.split('[').next().unwrap_or(name);
     let liquid = matches!(id, "minecraft:water" | "minecraft:lava" | "minecraft:bubble_column");
     if liquid
@@ -204,17 +204,19 @@ pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: DrillWri
         let _ = entity.hurt(host, "create:mechanical_drill", amount, None, None);
     }
     for broken in writes.broken {
-        let drops = level.destroy_block(host, broken.target, true, None, true);
-        if let Ok(Some(drops)) = drops {
-            if matches!(broken.name.split('[').next(), Some("minecraft:ice" | "minecraft:frosted_ice")) {
-                melt(host, level, broken.target);
-            }
+        if let Some(drops) = destroy(host, level, broken.target, &broken.name) {
             let [x, y, z] = broken.drops_at;
             for stack in drops {
                 let _ = level.spawn_item_with_motion(host, x, y, z, stack, [0.0; 3], 10);
             }
             if broken.saw {
-                saw::fell(host, level, broken.machine, broken.target, &broken.name);
+                let (cut, saw) = (broken.target, broken.machine);
+                saw::fell(host, level, cut, &broken.name, &mut |host, pos, stack| {
+                    let distance = (0..3).map(|i| f64::from(pos[i] - cut[i]).powi(2)).sum::<f64>().sqrt();
+                    let velocity = std::array::from_fn(|i| f64::from(cut[i] - saw[i]) * distance / 20.0);
+                    let [x, y, z] = pos.map(|v| f64::from(v) + 0.5);
+                    let _ = level.spawn_item_with_motion(host, x, y, z, stack, velocity, 10);
+                });
             }
         }
         // Breaking it told the drill to look again; `tick` then sends it to sleep.
@@ -224,6 +226,15 @@ pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: DrillWri
             progress.1 = -1;
         }
     }
+}
+
+/// `BlockHelper.destroyBlock`: what the block drops, or None when nothing broke.
+pub fn destroy(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, name: &str) -> Option<Vec<ItemStack>> {
+    let drops = level.destroy_block(host, pos, true, None, true).ok().flatten()?;
+    if matches!(name.split('[').next(), Some("minecraft:ice" | "minecraft:frosted_ice")) {
+        melt(host, level, pos);
+    }
+    Some(drops)
 }
 
 /// `BlockHelper.destroyBlockAs`: ice leaves water when something is below it.
