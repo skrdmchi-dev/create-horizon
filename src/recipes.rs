@@ -199,7 +199,7 @@ pub struct MachineStorage {
     pub spout_sounds: Vec<(BlockKey3, f32)>,
     pub deployers: HashMap<BlockKey3, crate::deployer_hooks::DeployerState>,
     /// What Deployers just struck: the fake player's entity id and the Deployer.
-    pub struck: HashMap<u32, (u32, BlockKey3)>,
+    pub struck: HashMap<u32, (u32, crate::deployer_hooks::Striker)>,
     pub deployer_sounds: Vec<(&'static str, [f64; 3], f32, f32)>,
     pub chutes: crate::chutes::Chutes<mod_api::ItemStack>,
     pub saws: HashMap<BlockKey3, crate::saw::SawState>,

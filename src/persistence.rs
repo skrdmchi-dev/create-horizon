@@ -1016,6 +1016,31 @@ fn write_deployer<T: Items<ItemStack>>(items: &T, deployer: &DeployerState) -> C
     c
 }
 
+/// Works on a Deployer as it is saved.
+pub(crate) fn edit_deployer<R>(host: &dyn Host, machine: &mut Compound, f: impl FnOnce(&mut DeployerState) -> R) -> R {
+    let mut deployer = child(machine, "Deployer").map(|c| read_deployer(&host, c)).unwrap_or_default();
+    let result = f(&mut deployer);
+    put(machine, "Deployer", Tag::Compound(write_deployer(&host, &deployer)));
+    result
+}
+
+/// `DepotMountedStorage.extractItem`: one item off a depot as it is saved.
+pub(crate) fn take_from_depot(host: &dyn Host, machine: &mut Compound, wanted: impl Fn(&ItemStack) -> bool) -> Option<ItemStack> {
+    let held = child(machine, "Depot").and_then(|c| read_held(&host, c))?;
+    let mut stack = held.stack(host)?;
+    if !wanted(&stack) || stack.set_count(1).is_err() {
+        return None;
+    }
+    if held.count > 1 {
+        if let Some(Tag::Compound(depot)) = get_mut(machine, "Depot") {
+            put_int(depot, "count", held.count as i32 - 1);
+        }
+    } else {
+        take(machine, "Depot");
+    }
+    Some(stack)
+}
+
 fn read_deployer<T: Items<ItemStack>>(items: &T, c: &Compound) -> DeployerState {
     let mut deployer = DeployerState::default();
     // Saves from before the Deployer worked have a number for `State`.
