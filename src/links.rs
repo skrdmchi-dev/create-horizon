@@ -535,7 +535,14 @@ fn enchanting(host: &dyn Host, level: LevelRef, pos: Pos, mut random: impl FnMut
 
 /// `provideLine`, `provideEntries` and the boiler's status. `along` is the way from the link to its
 /// source.
-fn gather(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, along: Dir, page: &Page<'_>) -> Found {
+fn gather(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    link: Pos,
+    pos: Pos,
+    along: Dir,
+    page: &Page<'_>,
+) -> Found {
     let config = page.config;
     let limit = page.rows * if page.target == Target::Lectern { ENTRIES_PER_PAGE } else { 1 };
     // These ask the game for what its hooks may ask us in turn, so the state isn't held.
@@ -689,7 +696,6 @@ fn gather(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, along: Dir, page
         }
         // `FactoryGaugeDisplaySource`
         Source::GaugeStatus => {
-            let link = add(pos, along.opposite().vector());
             let gauges = st.gauges.all.linked_to(link).take(limit);
             Found::Entries(gauges.map(|(_, gauge)| {
                 let name = gauge.filter.as_ref().map(|f| item_name(&*host, &st.item_names, f));
@@ -1040,6 +1046,12 @@ pub struct Settings {
     pub line: i32,
 }
 
+/// `getSourcePosition`: a Factory Gauge connected to the link, or the block it is on.
+fn source_of(link: Pos, facing: Dir) -> Pos {
+    let gauge = state().lock().ok().and_then(|st| st.gauges.all.linked_to(link).next().map(|(at, _)| at.pos));
+    gauge.unwrap_or_else(|| add(link, facing.opposite().vector()))
+}
+
 /// `None` when it points nowhere.
 pub fn settings(host: &dyn Host, level: LevelRef, pos: Pos) -> Option<Settings> {
     let there = |pos| block_string(host, level, pos).unwrap_or_default();
@@ -1048,7 +1060,7 @@ pub fn settings(host: &dyn Host, level: LevelRef, pos: Pos) -> Option<Settings> 
     if offset == [0; 3] {
         return None;
     }
-    let source_pos = add(pos, facing_of(&there(pos)).opposite().vector());
+    let source_pos = source_of(pos, facing_of(&there(pos)));
     let target_pos = add(pos, offset);
     let (source_state, target_state) = (there(source_pos), there(target_pos));
     let config = child(&data, "Source").cloned().unwrap_or_default();
@@ -1069,7 +1081,7 @@ fn transfer(host: &mut dyn ServerHost, level: LevelRef, link: Pos, along: Dir, s
     let (Some(source), Some(target)) = (set.source, set.target) else { return false };
     let (rows, columns) = target.size(&*host, level, set.target_pos);
     let page = Page { source, target, config: &set.config, rows, columns };
-    let found = gather(host, level, set.source_pos, along, &page);
+    let found = gather(host, level, link, set.source_pos, along, &page);
     let by = Writer { link, target: set.target_pos, line: set.line.max(0) as usize };
     let lines = page.lines(&found);
     match target {
@@ -1201,7 +1213,7 @@ impl BlockEntityPart for LinkPart {
             crate::belt_hooks::set_state(host, level, pos, &with(&block, "powered", if powered { "true" } else { "false" }));
         }
         let along = facing.opposite();
-        let source_pos = add(pos, along.vector());
+        let source_pos = source_of(pos, facing);
         let source_state = block_string(&*host, level, source_pos).unwrap_or_default();
         let mut config = child(&data, "Source").cloned().unwrap_or_default();
         let source = Source::chosen(&config, &source_state);
@@ -1217,7 +1229,10 @@ impl BlockEntityPart for LinkPart {
             timer.refresh += 1;
             let passed = state().lock().ok().and_then(|st| st.tunnels.get(source_pos).map(|t| t.passed));
             let seen = tells(host, level, source, pos, source_pos, &source_state);
-            let told = timer.seen.is_some() && seen != timer.seen;
+            // Connecting a gauge, or loading one, tells the link too, even one with a signal.
+            let gauge = source == Source::GaugeStatus;
+            let told = (gauge || timer.seen.is_some()) && seen != timer.seen;
+            send |= gauge && told;
             timer.seen = seen;
             let due = !powered && (told || timer.refresh >= source.every());
             if timer.refresh >= source.every() {
