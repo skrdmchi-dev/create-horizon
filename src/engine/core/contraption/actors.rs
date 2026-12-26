@@ -16,6 +16,7 @@ pub enum Tool {
     Plough,
     Saw,
     Drill,
+    Deployer,
 }
 
 impl Tool {
@@ -24,6 +25,7 @@ impl Tool {
         let reach = match self {
             Self::Harvester | Self::Plough => 0.45,
             Self::Saw | Self::Drill => f64::from(0.65_f32),
+            Self::Deployer => 2.0,
         };
         let normal = facing.vector();
         std::array::from_fn(|i| f64::from(local_block[i]) + 0.5 + f64::from(normal[i]) * reach)

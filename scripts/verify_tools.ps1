@@ -1,14 +1,14 @@
-﻿# Mechanical Drills, Saws, Harvesters and Ploughs that work while a Mechanical Piston or a bearing carries them.
+﻿# Mechanical Drills, Saws, Harvesters, Ploughs and Deployers that work while a Mechanical Piston or a bearing carries them.
 #
 #   ... -Build native-c666da0-0123456789ab -Part drill   # the parts can run at the same time
 param(
     [string]$Build = "",
-    [ValidateSet("drill", "field", "saw")][string]$Part = "drill",
+    [ValidateSet("drill", "field", "saw", "place", "punch")][string]$Part = "drill",
     [string]$Launcher = "$env:USERPROFILE\Downloads\horizon-launcher.exe",
     [string]$Version = "nightly-2026-12-20-c666da0"
 )
 $Suite = "tools"
-$Left = @{ drill = 20; field = 500; saw = 980 }[$Part]
+$Left = @{ drill = 20; field = 500; saw = 980; place = 20; punch = 500 }[$Part]
 . "$PSScriptRoot\verify_common.ps1"
 
 function Name($x, $y, $z) { (State $x $y $z) -replace "minecraft:|create:|\[.*", "" }
@@ -137,6 +137,52 @@ function Test-Saw {
     Check "it breaks what is above" ((Name 6 123 2) -eq "air") (Name 6 123 2)
     Ctl setblock 6 123 2 minecraft:cobblestone | Out-Null; Start-Sleep -Milliseconds 6000
     Check "and the next block" ((Name 6 123 2) -eq "air") (Name 6 123 2); Shot "05_again"
+}
+
+function Put($x, $y, $z, $slot, $item, $count = 1) { Ctl command "item replace block $x $y $z container.$slot with $item $count" | Out-Null }
+
+function Test-Place {
+    # Looks down, two above the floor it lays.
+    Piston 123 4
+    Ctl setblock 7 123 2 minecraft:slime_block | Out-Null
+    Ctl setblock 7 124 2 minecraft:chest | Out-Null
+    Put 7 124 2 3 minecraft:oak_planks 20
+    Ctl setblock 7 122 2 "create:deployer[facing=down,axis_along_first=true]" | Out-Null
+    Ctl setblock 9 120 2 minecraft:stone | Out-Null
+    Stand 9.0 123 8.5; Hold minecraft:stick 0; Aim 9.5 121.5 2.5; Start-Sleep -Milliseconds 400; Shot "01_ready"
+    Freeze; Motor $true 6 123 3 north
+    foreach ($n in 1..4) { Step 9; Shot "02_moving_$n" }
+    Note "so far: $(Row 7 12 120 2)"
+    Ctl save | Out-Null; Stop-Game; Start-Game; Start-Sleep -Milliseconds 2500
+    $script:floor = $null; Stand 9.0 123 8.5; Aim 9.5 121.5 2.5; Start-Sleep -Milliseconds 400; Shot "03_after_restart"
+    Thaw; Wait-Out 123 30; Shot "04_out"
+    Check "it lays a row of planks around the stone" ((Row 7 12 120 2) -eq "oak_planks oak_planks stone oak_planks oak_planks air") (Row 7 12 120 2)
+    Check "from the chest" ((Chest 11 124 2) -match '"count":1[56],"item":"minecraft:oak_planks"') (Chest 11 124 2)
+    Check "it is a Deployer again" ((Name 11 122 2) -eq "deployer") (State 11 122 2)
+    Motor $false 6 123 3; Motor $true 6 123 1 south; Start-Sleep -Milliseconds 7500; Shot "05_back"
+    Note "back: $(Name 7 122 2), chest $(Chest 7 124 2), row $(Row 7 12 120 2)"
+}
+
+function Test-Punch {
+    Piston 121 4
+    Ctl setblock 7 121 2 minecraft:slime_block | Out-Null
+    Ctl setblock 7 122 2 minecraft:chest | Out-Null
+    Put 7 122 2 0 minecraft:iron_pickaxe
+    Ctl setblock 8 121 2 "create:deployer[facing=east,axis_along_first=true]" | Out-Null
+    Hold create:wrench 1; Stand 8.9 121 4.6; Aim 8.88 121.5 2.6875; Start-Sleep -Milliseconds 300; Ctl mouse right click | Out-Null; Start-Sleep -Milliseconds 300
+    foreach ($x in 11, 12) { Ctl setblock $x 121 2 minecraft:stone | Out-Null }
+    Ctl command "summon minecraft:pig 13.5 121 2.5 {NoAI:1b,PersistenceRequired:1b,Health:1.0f}" | Out-Null
+    Stand 10.0 123 7.5; Hold minecraft:stick 0; Aim 10.5 121.5 2.5; Start-Sleep -Milliseconds 400; Shot "01_ready"
+    Freeze; Motor $true 6 121 3 north; Step 30; Shot "02_mining_1"; Step 12; Shot "02_mining_2"
+    Note "held up: $(Row 6 14 121 2)"; Step 30; Shot "02_mining_3"; Thaw
+    Wait-Out 121 60; Shot "03_out"
+    Check "the way is clear" ((Row 11 13 121 2) -eq "slime_block deployer air") (Row 6 14 121 2)
+    $held = Chest 11 122 2
+    Check "the chest has the cobblestone" ($held -match '"count":2,"item":"minecraft:cobblestone"') $held
+    Check "and what the pig dropped" ($held -match "porkchop") $held
+    Check "the pickaxe stays in its hand" ($held -notmatch "pickaxe") $held
+    Check "nothing lies around" ((Drops) -notmatch "cobblestone|porkchop|pickaxe") (Drops)
+    Hold minecraft:stick 0; Stand 12.6 121 4.6; Aim 12.88 121.5 2.6875; Start-Sleep -Milliseconds 400; Shot "04_holds_it"
 }
 
 Run-Tests { & "Test-$Part" }

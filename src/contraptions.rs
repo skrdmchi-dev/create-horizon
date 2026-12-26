@@ -172,7 +172,8 @@ impl Solid {
                 0.0
             };
             solid.cells.insert(held.at, Touched { climbable, bounce, friction });
-            solid.tools.extend(carried_tools::tool_of(&held.state).map(|(tool, _)| (held.at, tool)));
+            let tool = carried_tools::tool_of(&held.state).filter(|(tool, _)| *tool != Tool::Deployer);
+            solid.tools.extend(tool.map(|(tool, _)| (held.at, tool)));
         }
         solid.boxes = merged(solid.boxes);
         let far = |b: &Bounds| {

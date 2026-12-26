@@ -1,4 +1,4 @@
-//! Drills, Saws, Harvesters and Ploughs that work while a structure carries them:
+//! Drills, Saws, Harvesters, Ploughs and Deployers that work while a structure carries them:
 //! `AbstractContraptionEntity.tickActors`, `BlockBreakingMovementBehaviour` and what each tool
 //! makes of it. Create keeps a `MovementContext` for every tool; here it is an [`Actor`].
 use std::collections::HashMap;
@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use mod_api::*;
 
-use crate::contraptions::{Bodies, Held, Owner, id_of, prop};
+use crate::contraptions::{Bodies, Body, Held, Owner, id_of, prop};
 use crate::engine::contraption::actors::breaking::{BreakState, Breaker, ContraptionKind, Step, Target, contact_damage};
 use crate::engine::contraption::actors::harvester::{self, Age, Blade, LootTool, Plant, Replacement, Rules};
 use crate::engine::contraption::actors::{self, MotionState, MotionTracker, Sample, Spin, Tool, points_backwards};
@@ -15,6 +15,8 @@ use crate::engine::kinetics::Pos;
 use crate::engine::placement::Direction as Dir;
 use crate::persistence as nbt;
 use crate::tunnels::add;
+use crate::deployer_hooks::{self, DeployerState, Go, Striker};
+use crate::engine::deployer::{self, Aim, Mode};
 use crate::{CreateState, drill, make_stack, replace_prop_in_state_str as with, saw, state};
 
 pub const HARVESTER: &str = "create:mechanical_harvester";
@@ -34,6 +36,7 @@ pub fn tool_of(state: &str) -> Option<(Tool, Dir)> {
         saw::ID => Tool::Saw,
         HARVESTER => Tool::Harvester,
         PLOUGH => Tool::Plough,
+        deployer_hooks::ID => Tool::Deployer,
         _ => return None,
     };
     Some((tool, crate::contraptions::facing_of(state)?))
@@ -57,8 +60,13 @@ pub struct Actor {
     waiting: Option<(i32, Pos)>,
     /// `StationaryTimer`
     timer: i32,
+    /// Whether it ever had to wait there.
+    stationary: bool,
     blade: Blade,
     spin: Spin,
+    /// `blockBreakingProgress` of a Deployer, and the ticks until its next blow.
+    punching: Option<(Pos, f32)>,
+    retry: Option<i32>,
 }
 
 /// How the machine of a carried tool is drawn.
@@ -67,6 +75,21 @@ pub struct Look {
     pub angle: f32,
     /// Whether the blade of a saw runs.
     pub cutting: bool,
+    /// Of a Deployer.
+    pub arm: Option<Arm>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Arm {
+    position: Option<[f64; 3]>,
+    motion: [f64; 3],
+    idle: bool,
+}
+
+impl Arm {
+    pub fn extension(self, time: f32, partial: f32) -> f32 {
+        deployer::moving_extension(self.position, self.motion, self.idle, false, time, partial)
+    }
 }
 
 /// All the tools of a structure.
@@ -114,14 +137,17 @@ impl Actor {
             breaker: Breaker::default(),
             waiting: None,
             timer: 0,
+            stationary: false,
             blade: Blade::default(),
             spin: Spin::default(),
+            punching: None,
+            retry: None,
         }
     }
 
     /// `MovementContext.stall`
     fn stalled(&self) -> bool {
-        self.breaker.stalled() || self.waiting.is_some()
+        self.breaker.stalled() || self.waiting.is_some() || self.punching.is_some()
     }
 
     fn backwards(&self) -> bool {
@@ -140,7 +166,13 @@ impl Actor {
             disabled: false,
             allow_stationary_first_visit: false,
         };
-        let moved = self.tracker.sample(sample, |m| m, |m| place.unrotate(m));
+        // Only a Deployer works backwards as well.
+        let always = self.tool == Tool::Deployer;
+        let moved = if always {
+            deployer::track_actor(&mut self.tracker, sample, |m| m, |m| place.unrotate(m))
+        } else {
+            self.tracker.sample(sample, |m| m, |m| place.unrotate(m))
+        };
         let axis = turning.filter(|(way, _)| {
             !stalled
                 && moved.visit.is_none()
@@ -155,9 +187,10 @@ impl Actor {
         let motion = way.vector().map(|v| f64::from(v) * f64::from(degrees) / 360.0);
         let mut now = self.tracker.state();
         (now.motion, now.relative_motion) = (motion, motion);
+        self.stationary = true;
         let due = self.timer <= 0;
         self.timer = if due { STATIONARY_TICKS } else { self.timer - 1 };
-        let active = !points_backwards(motion, self.facing);
+        let active = always || !points_backwards(motion, self.facing);
         now.first_movement &= !(due && active);
         self.tracker = MotionTracker::restore(now).unwrap_or(self.tracker);
         active.then(|| (point, due.then(|| point.map(|v| v.floor() as i32))))
@@ -242,6 +275,11 @@ impl Actor {
             angle: if self.tool == Tool::Harvester { self.blade.angle(partial) } else { self.spin.angle(partial) },
             // `SawRenderer.renderInContraption`
             cutting: if stalled { level } else { !self.backwards() && actors::animation_speed(speed, false) != 0.0 },
+            arm: (self.tool == Tool::Deployer).then(|| Arm {
+                position: self.tracker.state().position,
+                motion,
+                idle: stalled || self.stationary,
+            }),
         }
     }
 
@@ -256,7 +294,12 @@ impl Actor {
         nbt::put(&mut c, "Motion", vector(moving.motion));
         nbt::put(&mut c, "RelativeMotion", vector(moving.relative_motion));
         nbt::put_bool(&mut c, "FirstMovement", moving.first_movement);
-        nbt::put_int(&mut c, "StationaryTimer", self.timer);
+        if self.stationary {
+            nbt::put_int(&mut c, "StationaryTimer", self.timer);
+        }
+        if let Some(retry) = self.retry {
+            nbt::put_int(&mut c, "Timer", retry);
+        }
         let breaking = self.breaker.state();
         if let Some(target) = breaking.target {
             nbt::put(&mut c, "BreakingPos", Tag::IntArray(target.to_vec()));
@@ -295,6 +338,8 @@ impl Actor {
         };
         self.tracker = MotionTracker::restore(moving).unwrap_or_default();
         self.timer = int("StationaryTimer");
+        self.stationary = nbt::get(c, "StationaryTimer").is_some();
+        self.retry = nbt::int(c, "Timer");
         let breaking = BreakState {
             target: cell("BreakingPos"),
             progress: u8::try_from(int("Progress")).unwrap_or(0),
@@ -322,6 +367,9 @@ impl Tools {
             if let Step::Clear { position } = actor.breaker.cancel() {
                 self.loose.push((actor.breaker_id, position));
             }
+            if let Some((position, _)) = actor.punching.take() {
+                self.loose.push((actor.breaker_id, position));
+            }
         }
         self.stalled = false;
     }
@@ -345,6 +393,13 @@ impl Tools {
     }
 }
 
+/// The way a bearing looks, and how far it turned in the last tick.
+fn turning(bearings: &crate::windmills::Windmills, owner: Owner, body: &Body) -> Option<(Dir, f32)> {
+    let Owner::Bearing(pos) = owner else { return None };
+    let turned = (body.now.angle - body.before.angle + 540.0).rem_euclid(360.0) - 180.0;
+    bearings.get(&pos).map(|b| (b.facing, turned))
+}
+
 /// `tickActors` of every structure, before anything moves them on.
 pub fn tick(host: &dyn Host, level: LevelRef, st: &mut CreateState, writes: &mut Writes) {
     let mut bodies: Bodies = std::mem::take(&mut st.storage.bodies);
@@ -353,15 +408,14 @@ pub fn tick(host: &dyn Host, level: LevelRef, st: &mut CreateState, writes: &mut
         if body.tools.is_empty() || !body.is_out() {
             continue;
         }
-        let turning = match owner {
-            Owner::Bearing(pos) => st.storage.windmills.get(&pos).map(|b| {
-                (b.facing, (body.now.angle - body.before.angle + 540.0).rem_euclid(360.0) - 180.0)
-            }),
-            _ => None,
-        };
+        let turning = turning(&st.storage.windmills, owner, body);
         let place = body.now;
         let mut stalled = false;
         for actor in &mut body.tools.actors {
+            if actor.tool == Tool::Deployer {
+                stalled |= actor.stalled();
+                continue;
+            }
             let Some((point, visit)) = actor.follow(place, turning) else { continue };
             let moving = actor.tracker.state();
             let source = Source { owner, point, motion: moving.motion, relative: moving.relative_motion };
@@ -405,7 +459,7 @@ fn target(host: &dyn Host, level: LevelRef, tool: Tool, pos: Pos) -> Target {
     let text = host.block_state_string(block).unwrap_or_default();
     let tagged = |tag| host.block_in_tag(block.block(), tag) == Some(true);
     let breakable = match tool {
-        Tool::Harvester => false,
+        Tool::Harvester | Tool::Deployer => false,
         Tool::Drill => {
             drill::hardness(host, block, &text).is_some()
                 && !no_collision(host, level, pos, block)
@@ -558,7 +612,7 @@ fn touch(host: &mut dyn ServerHost, level: LevelRef, tool: Tool, pos: Pos, sourc
         let kind = match tool {
             Tool::Drill => Some("create:mechanical_drill"),
             Tool::Saw => Some("create:mechanical_saw"),
-            Tool::Harvester | Tool::Plough => None,
+            Tool::Harvester | Tool::Plough | Tool::Deployer => None,
         };
         if let Some(kind) = kind {
             let _ = entity.hurt(host, kind, contact_damage(source.relative), None, None);
@@ -664,8 +718,177 @@ fn collect_or_drop(host: &mut dyn ServerHost, level: LevelRef, source: Source, s
 }
 
 // ---------------------------------------------------------------------------------------------
+// Deployers
+// ---------------------------------------------------------------------------------------------
+
+/// A Deployer's go at the cell it reached, or another blow at the block it is breaking.
+struct Deploy {
+    at: Pos,
+    arrived: bool,
+    aim: Aim,
+    source: Source,
+    breaker: i32,
+    punching: Option<(Pos, f32)>,
+}
+
+/// Works on a Deployer that travels along.
+pub fn with_deployer<R>(
+    host: &dyn Host,
+    st: &mut CreateState,
+    owner: Owner,
+    at: Pos,
+    f: impl FnOnce(&mut DeployerState) -> R,
+) -> Option<R> {
+    let body = st.storage.bodies.get_mut(&owner).filter(|b| b.is_out())?;
+    let held = body.blocks.iter_mut().find(|b| b.at == at && id_of(&b.state) == deployer_hooks::ID)?;
+    Some(nbt::edit_deployer(host, held.machine.get_or_insert_with(Compound::new), f))
+}
+
+/// `DeployerMovementBehaviour`. They act at once and with the state lock free, so that the
+/// structure knows whether to wait before it is moved on.
+pub fn tick_deployers(host: &mut dyn ServerHost, level: LevelRef) {
+    let mut due = Vec::new();
+    if let Ok(mut st) = state().lock() {
+        let storage = &mut st.storage;
+        for (&owner, body) in &mut storage.bodies {
+            if !body.is_out() {
+                continue;
+            }
+            let (place, turning) = (body.now, turning(&storage.windmills, owner, body));
+            for actor in body.tools.actors.iter_mut().filter(|a| a.tool == Tool::Deployer) {
+                let Some((point, visit)) = actor.follow(place, turning) else { continue };
+                let again = deployer::stalled_retry(&mut actor.retry, actor.punching.map(|p| p.0));
+                let Some(cell) = visit.or(again) else { continue };
+                let moving = actor.tracker.state();
+                let unit = |v: [f64; 3]| place.rotate(v).map(|v| v.clamp(-1.0, 1.0));
+                let forward = unit(actor.facing.vector().map(f64::from));
+                due.push(Deploy {
+                    at: actor.at,
+                    arrived: visit.is_some(),
+                    aim: deployer::moving_aim(cell, point, forward, unit([0.0, 0.0, 1.0])),
+                    source: Source { owner, point, motion: moving.motion, relative: moving.relative_motion },
+                    breaker: actor.breaker_id,
+                    punching: actor.punching,
+                });
+            }
+        }
+    }
+    for go in due {
+        deploy(host, level, go);
+    }
+}
+
+fn deploy(host: &mut dyn ServerHost, level: LevelRef, d: Deploy) {
+    let (owner, cell) = (d.source.owner, d.aim.clicked);
+    let read = |host: &dyn Host, st: &mut CreateState| with_deployer(host, st, owner, d.at, |dep| dep.clone());
+    let dep = state().lock().ok().and_then(|mut st| {
+        let dep = read(host, &mut st)?;
+        if !d.arrived || dep.hand().is_some() {
+            return Some(dep);
+        }
+        // `tryGrabbingItem`
+        let Some(taken) = take_one(host, &mut st, owner, |s| dep.passes(s)) else { return Some(dep) };
+        with_deployer(host, &mut st, owner, d.at, |dep| dep.set_hand(Some(taken)))?;
+        read(host, &mut st)
+    });
+    let Some(dep) = dep else { return };
+    let (mode, hand) = (dep.machine.mode, dep.hand().cloned());
+    let id = hand.as_ref().map(|h| h.item().id(host).to_string()).unwrap_or_default();
+    if d.arrived && mode == Mode::Use && !deployer_hooks::should_use(host, level, &dep, None, cell, Some(id.as_str())) {
+        return;
+    }
+    let plan = Go {
+        aim: d.aim,
+        mode,
+        hand: hand.clone(),
+        id,
+        breaker: d.breaker,
+        breaking: d.punching,
+        striker: Striker::Carried(owner, d.at),
+    };
+    let Some(done) = deployer_hooks::go(host, level, plan) else { return };
+    let limits: Vec<u32> = done.others.iter().map(|s| host.max_stack_size(s.item()).unwrap_or(64)).collect();
+    let excess = state().lock().ok().and_then(|mut st| {
+        let actor = st.storage.bodies.get_mut(&owner).and_then(|b| b.tools.actors.iter_mut().find(|a| a.at == d.at));
+        if let Some(actor) = actor {
+            actor.punching = done.breaking;
+            // The tick it starts in counts.
+            if d.arrived {
+                deployer::stalled_retry(&mut actor.retry, done.breaking.map(|b| b.0));
+            }
+        }
+        with_deployer(host, &mut st, owner, d.at, |dep| {
+            if dep.hand() == hand.as_ref() {
+                dep.set_hand(done.hand);
+            }
+            for (stack, limit) in done.others.iter().zip(limits) {
+                dep.give(stack.clone(), limit);
+            }
+            dep.take_excess()
+        })
+    });
+    // Put down in the meantime, it has nowhere to keep them.
+    for stack in excess.unwrap_or(done.others) {
+        collect_or_drop(host, level, d.source, stack);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // What the structure holds
 // ---------------------------------------------------------------------------------------------
+
+/// `ItemHelper.extract` of one item from everything that travels along.
+fn take_one(host: &dyn Host, st: &mut CreateState, owner: Owner, wanted: impl Fn(&ItemStack) -> bool) -> Option<ItemStack> {
+    let body = st.storage.bodies.get_mut(&owner)?;
+    for held in &mut body.blocks {
+        let id = id_of(&held.state);
+        let found = if vanilla_slots(id).is_some() {
+            let data = held.data.as_mut().filter(|d| nbt::get(d, "LootTable").is_none());
+            data.and_then(|d| take_slot(d, "Items", "count", |c| ItemStack::from_nbt(host, c).filter(|s| wanted(s))))
+        } else if id == crate::vaults::ID {
+            match held.machine.as_mut().and_then(|m| nbt::get_mut(m, "Vault")) {
+                Some(Tag::Compound(vault)) => take_slot(vault, "Inventory", "Count", |c| {
+                    ItemStack::from_saved_nbt(host, nbt::child(c, "Item")?).filter(|s| wanted(s))
+                }),
+                _ => None,
+            }
+        } else if id == "create:depot" {
+            let one = held.machine.as_mut().and_then(|m| nbt::take_from_depot(host, m, &wanted));
+            if one.is_some() {
+                st.ghosts.remove(&owner);
+            }
+            one
+        } else {
+            None
+        };
+        if let Some(mut one) = found
+            && one.set_count(1).is_ok()
+        {
+            return Some(one);
+        }
+    }
+    None
+}
+
+/// Takes one item from the first slot `read` accepts.
+fn take_slot<T>(c: &mut Compound, key: &str, count: &str, read: impl Fn(&Compound) -> Option<T>) -> Option<T> {
+    let Some(Tag::List(list)) = nbt::get_mut(c, key) else { return None };
+    let mut slots: Vec<usize> = (0..list.len()).collect();
+    slots.sort_by_key(|&i| match &list[i] {
+        Tag::Compound(c) => number(c, "Slot").unwrap_or(0),
+        _ => i32::MAX,
+    });
+    for i in slots {
+        let Tag::Compound(slot) = &mut list[i] else { continue };
+        let Some(item) = read(slot) else { continue };
+        match number(slot, count).unwrap_or(1) {
+            ..=1 => drop(list.remove(i)),
+            n => nbt::put_int(slot, count, n - 1),
+        }
+        return Some(item);
+    }
+    None
+}
 
 /// Puts items into the chests that travel along. What doesn't fit comes back.
 fn collect(host: &dyn Host, owner: Owner, mut stack: ItemStack) -> Option<ItemStack> {
@@ -836,6 +1059,42 @@ mod tests {
         assert_eq!(visits(&mut drill, -9.6), 0);
         let mut beside = Actor::new([1, 1, 0], Tool::Drill, Dir::Up);
         assert_eq!(visits(&mut beside, 9.6), 0);
+    }
+
+    #[test]
+    fn a_deployer_works_both_ways_and_waits_while_it_punches() {
+        let mut deployer = Actor::new([0; 3], Tool::Deployer, Dir::East);
+        assert_eq!(deployer.follow(at(0.0), None).unwrap().1, None);
+        // Two ahead, and the first step counts.
+        assert_eq!(deployer.follow(at(0.1), None).unwrap().1, Some([2, 0, 0]));
+        assert_eq!(deployer.follow(at(-0.6), None).unwrap().1, Some([1, 0, 0]));
+        deployer.punching = Some(([1, 0, 0], 0.5));
+        assert!(deployer.stalled());
+        assert_eq!(deployer.follow(at(0.6), None).unwrap().1, None);
+        let mut tools = Tools { actors: vec![deployer], ..Tools::default() };
+        tools.stop();
+        assert_eq!(tools.loose.len(), 1);
+        assert!(!tools.actors[0].stalled());
+    }
+
+    #[test]
+    fn one_item_comes_from_the_first_slot_that_fits() {
+        let mut chest = Compound::new();
+        let slot = |slot: i8, id: &str, count: i32| {
+            let mut c = Compound::new();
+            nbt::put(&mut c, "Slot", Tag::Byte(slot));
+            nbt::put_text(&mut c, "id", id);
+            nbt::put_int(&mut c, "count", count);
+            c
+        };
+        nbt::put(&mut chest, "Items", nbt::list([slot(5, "a", 1), slot(2, "b", 2), slot(0, "c", 9)].into_iter()));
+        let mut take = |id: &str| take_slot(&mut chest, "Items", "count", |c| nbt::text(c, "id").filter(|t| id.is_empty() || t == id));
+        assert_eq!(take("b").as_deref(), Some("b"));
+        assert_eq!(take("b").as_deref(), Some("b"));
+        assert_eq!(take("b"), None);
+        assert_eq!(take("").as_deref(), Some("c"));
+        assert_eq!(take("a").as_deref(), Some("a"));
+        assert_eq!(nbt::children(&chest, "Items").count(), 1);
     }
 
     #[test]

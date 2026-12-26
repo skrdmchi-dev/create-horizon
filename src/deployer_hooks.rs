@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use crate::belt_hooks::{BeltRandom, block_string, to_stack};
 use crate::deployer_recipes::{DEPLOYING, DeployerRecipe, ITEM_APPLICATION};
 use crate::engine::deployer::{
-    self, BeltAction, Held, Mode, Phase, PunchProgress, Stationary, Target, TickAction, Waiting,
+    self, Aim, BeltAction, Held, Mode, Phase, PunchProgress, Stationary, Target, TickAction, Waiting,
 };
 use crate::engine::kinetics::{Axis, Pos};
 use crate::engine::placement::Direction as Dir;
@@ -80,6 +80,15 @@ impl DeployerState {
     /// Everything it carries, for when it is broken.
     pub fn take_all(&mut self) -> Vec<ItemStack> {
         self.items.drain(..).flatten().chain(self.overflow.drain(..)).collect()
+    }
+
+    /// `tryDisposeOfExcess` on a moving structure: all but a held stack that passes the filter.
+    pub fn take_excess(&mut self) -> Vec<ItemStack> {
+        let filter = self.filter.as_ref().map(ItemStack::item);
+        let mut excess = Vec::new();
+        let fits = |s: &ItemStack| filter.is_none_or(|f| f == s.item());
+        deployer::drain_moving(&mut [], &mut [], &mut self.items, 0, fits, |s| excess.push(s));
+        excess
     }
 
     fn drain(&mut self) -> bool {
@@ -370,7 +379,8 @@ fn reach(host: &dyn Host, level: LevelRef, pos: Pos, facing: Dir) -> f32 {
 }
 
 /// `DeployerHandler.shouldActivate`.
-fn should_use(host: &dyn Host, level: LevelRef, st: &DeployerState, facing: Dir, clicked: Pos, id: Option<&str>) -> bool {
+/// `facing` is None on a moving structure.
+pub fn should_use(host: &dyn Host, level: LevelRef, st: &DeployerState, facing: Option<Dir>, clicked: Pos, id: Option<&str>) -> bool {
     let target = level.block_state(host, clicked);
     let name = block_string(host, level, clicked).unwrap_or_default();
     let block = parse_state_str(&name).id.to_owned();
@@ -396,7 +406,7 @@ fn should_use(host: &dyn Host, level: LevelRef, st: &DeployerState, facing: Dir,
         fluid: fluid.as_deref(),
         transports_items: transports_items(&block),
     };
-    deployer::should_use(held, target, Some(facing))
+    deployer::should_use(held, target, facing)
 }
 
 /// `startFistBump`: another Deployer up to four blocks ahead that looks this way.
@@ -446,7 +456,7 @@ pub(crate) fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateSt
                 return Waiting::Retry;
             }
             let id = dep.hand().and_then(|h| st.item_names.get(&h.item()));
-            if mode == Mode::Use && !should_use(host, level, &dep, facing, clicked, id.map(String::as_str)) {
+            if mode == Mode::Use && !should_use(host, level, &dep, Some(facing), clicked, id.map(String::as_str)) {
                 return Waiting::Retry;
             }
             if mode == Mode::Punch
@@ -652,15 +662,44 @@ fn never_used(id: &str) -> bool {
     matches!(id, "minecraft:ender_pearl" | "minecraft:milk_bucket" | "minecraft:potion")
 }
 
+/// Who gets what a struck mob drops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Striker {
+    Standing(Pos),
+    Carried(crate::contraptions::Owner, Pos),
+}
+
+/// What a Deployer sets out to do.
+pub struct Go {
+    pub aim: Aim,
+    pub mode: Mode,
+    pub hand: Option<ItemStack>,
+    /// Of the item in its hand.
+    pub id: String,
+    pub breaker: i32,
+    pub breaking: Option<(Pos, f32)>,
+    pub striker: Striker,
+}
+
+/// What it has afterwards.
+pub struct Done {
+    pub hand: Option<ItemStack>,
+    pub others: Vec<ItemStack>,
+    pub breaking: Option<(Pos, f32)>,
+}
+
 /// One Deployer's go at the block two ahead of it. Needs the state lock to be free: whatever it
 /// clicks may be one of the mod's own machines.
 struct Turn<'a> {
     host: &'a mut dyn ServerHost,
     level: LevelRef,
     player: PlayerRef,
-    pos: Pos,
+    striker: Striker,
+    breaker: i32,
+    breaking: Option<(Pos, f32)>,
     clicked: Pos,
-    facing: Dir,
+    /// The way its ray goes.
+    forward: [f64; 3],
     eye: [f64; 3],
     yaw: f32,
     pitch: f32,
@@ -676,9 +715,11 @@ impl Turn<'_> {
         // So it clicks from behind the face, with its body out of the target.
         let mut eye = self.eye;
         if matches!(action, PlayerAction::UseOn { .. }) {
-            let away = [0.4, if self.facing == Dir::Down { 1.7 } else { 0.4 }, 0.4];
-            let v = self.facing.vector();
-            eye = std::array::from_fn(|i| eye[i] - f64::from(v[i]) * away[i]);
+            let v = self.forward;
+            // Slanted on a turning structure, it takes a longer way.
+            let flat = if v[1].abs() > 0.5 { 0.4 } else { 0.4 / v[0].abs().max(v[2].abs()) };
+            let away = [flat, if v[1] < -0.5 { 1.7 } else { 0.4 }, flat];
+            eye = std::array::from_fn(|i| eye[i] - v[i] * away[i]);
         }
         let setup = PlayerActionSetup::new(self.hand.clone(), eye, self.yaw, self.pitch, false);
         match self.player.perform_action_scoped(self.host, action, setup) {
@@ -727,7 +768,7 @@ impl Turn<'_> {
                 if st.storage.struck.len() > 64 {
                     st.storage.struck.clear();
                 }
-                st.storage.struck.insert(target.id(), (self.player.entity().id(), self.pos));
+                st.storage.struck.insert(target.id(), (self.player.entity().id(), self.striker));
             }
             self.act(PlayerAction::Attack { target });
             return true;
@@ -743,7 +784,8 @@ impl Turn<'_> {
         let Some(block) = self.level.block_state(host, clicked) else { return };
         let shape = self.level.block_shape(host, block, clicked, BlockShapeKind::Outline);
         if shape.is_none_or(|boxes| boxes.is_empty()) {
-            return self.crack(None);
+            self.breaking = None;
+            return;
         }
         // `BlockHelper.extinguishFire`
         let beside = std::array::from_fn(|i| clicked[i] + face.vector()[i]);
@@ -764,26 +806,18 @@ impl Turn<'_> {
         let _ = self.player.set_inventory_slot(host, slot, self.hand.clone());
         let speed = self.player.destroy_progress(host, self.level, clicked, block).unwrap_or(0.0);
         let _ = self.player.set_inventory_slot(host, slot, None);
-        let before = state()
-            .lock()
-            .ok()
-            .and_then(|st| st.storage.deployers.get(&self.pos)?.breaking)
-            .map_or(0.0, |(_, progress)| progress);
+        let before = self.breaking.map_or(0.0, |(_, progress)| progress);
         if let Some(sound) = host.block_states().sound(block) {
             let at = clicked.map(|v| f64::from(v) + 0.5);
             self.level.play_sound(host, &sound.hit, at, SoundSource::Neutral, 0.25, 1.0);
         }
         match deployer::punch_progress(before, speed) {
-            PunchProgress::Clear => self.crack(None),
+            PunchProgress::Clear => self.breaking = None,
             PunchProgress::Continue { progress, crack_stage } => {
                 if let Some(stage) = crack_stage {
-                    self.level.set_break_progress(host, breaker_id(self.pos), clicked, stage);
+                    self.level.set_break_progress(host, self.breaker, clicked, stage);
                 }
-                if let Ok(mut st) = state().lock()
-                    && let Some(dep) = st.storage.deployers.get_mut(&self.pos)
-                {
-                    dep.breaking = Some((clicked, progress));
-                }
+                self.breaking = Some((clicked, progress));
             }
             PunchProgress::Harvest => {
                 // A chest's contents still spill out; only the block's own drops are kept.
@@ -798,17 +832,9 @@ impl Turn<'_> {
                     at.map(|v| v.floor() as i32) == clicked && own.as_ref().is_none_or(|o| o.same_item(stack))
                 };
                 self.collecting(ours, |t| t.act(PlayerAction::BreakBlock { pos: clicked }));
-                self.level.set_break_progress(self.host, breaker_id(self.pos), clicked, -1);
-                self.crack(None);
+                self.level.set_break_progress(self.host, self.breaker, clicked, -1);
+                self.breaking = None;
             }
-        }
-    }
-
-    fn crack(&mut self, breaking: Option<(Pos, f32)>) {
-        if let Ok(mut st) = state().lock()
-            && let Some(dep) = st.storage.deployers.get_mut(&self.pos)
-        {
-            dep.breaking = breaking;
         }
     }
 
@@ -835,6 +861,9 @@ impl Turn<'_> {
             }
             return;
         }
+        // Looking down on a moving structure, Create's ray ends beside the block. The game only
+        // takes clicks on the block itself; which half was hit stays the same.
+        let point = std::array::from_fn(|i| point[i].clamp(f64::from(clicked[i]), f64::from(clicked[i]) + 1.0));
         let hit = BlockHit::new(point, face.vector(), inside);
         if self.act(PlayerAction::UseOn { hand: Hand::Main, pos, hit }) || self.hand.is_none() || never_used(&self.id) {
             return;
@@ -848,6 +877,11 @@ impl Turn<'_> {
     /// `ItemUseWorld` keeps a bucket's own ray inside the target. Returns whether to use the
     /// bucket as usual.
     fn bucket(&mut self, air: bool) -> bool {
+        // Looking up or down on a moving structure, Create's ray starts beside the Deployer, clear
+        // of the fake wall.
+        if self.pitch.abs() > 89.0 && self.forward[1].abs() < 0.5 {
+            return true;
+        }
         let (level, clicked) = (self.level, self.clicked);
         let state = block_string(self.host, level, clicked).unwrap_or_default();
         if self.id == "minecraft:bucket" {
@@ -858,10 +892,11 @@ impl Turn<'_> {
         if !air {
             return true;
         }
-        let far = std::array::from_fn(|i| self.eye[i] + f64::from(self.facing.vector()[i]) * 2.0);
-        let behind = std::array::from_fn(|i| clicked[i] + self.facing.vector()[i]);
+        let facing = nearest(self.forward);
+        let far = std::array::from_fn(|i| self.eye[i] + self.forward[i] * 2.0);
+        let behind = std::array::from_fn(|i| clicked[i] + facing.vector()[i]);
         let wall = level.clip(self.host, self.eye, far, ClipBlock::Outline, ClipFluid::None);
-        if wall.is_some_and(|w| !w.miss && w.block == behind && dir_of(w.face) == self.facing.opposite()) {
+        if wall.is_some_and(|w| !w.miss && w.block == behind && dir_of(w.face) == facing.opposite()) {
             return true;
         }
         // Nothing behind to pour against: Create's fake wall stands there.
@@ -884,7 +919,56 @@ impl Turn<'_> {
     }
 }
 
-/// `DeployerBlockEntity.activate` and `DeployerHandler.activateInner`.
+/// `Direction.getNearest`
+fn nearest(v: [f64; 3]) -> Dir {
+    let along = |d: Dir| (0..3).map(|i| f64::from(d.vector()[i]) * v[i]).sum::<f64>();
+    let mut best = Dir::North;
+    let mut most = f64::MIN_POSITIVE;
+    for d in [Dir::Down, Dir::Up, Dir::North, Dir::South, Dir::West, Dir::East] {
+        if along(d) > most {
+            (best, most) = (d, along(d));
+        }
+    }
+    best
+}
+
+/// `DeployerHandler.activateInner`
+pub fn go(host: &mut dyn ServerHost, level: LevelRef, go: Go) -> Option<Done> {
+    let player = host.fake_player(level, PLAYER, "Deployer")?;
+    let ray = go.aim.action_ray();
+    let length = (0..3).map(|i| (ray.end[i] - ray.start[i]).powi(2)).sum::<f64>().sqrt();
+    let forward = std::array::from_fn(|i| (ray.end[i] - ray.start[i]) / length);
+    let mut turn = Turn {
+        host,
+        level,
+        player,
+        striker: go.striker,
+        breaker: go.breaker,
+        breaking: go.breaking,
+        clicked: go.aim.clicked,
+        forward,
+        eye: ray.start,
+        yaw: go.aim.yaw,
+        pitch: go.aim.pitch,
+        hand: go.hand,
+        id: go.id,
+        others: Vec::new(),
+    };
+    if !turn.entity(go.mode) {
+        let hit = level.clip(turn.host, ray.start, ray.end, ClipBlock::Outline, ClipFluid::None);
+        let (face, point, inside) = match hit {
+            Some(hit) if !hit.miss => (dir_of(hit.face), hit.location, hit.inside),
+            _ => (nearest(forward).opposite(), ray.end, false),
+        };
+        match go.mode {
+            Mode::Punch => turn.punch(face),
+            Mode::Use => turn.use_item(face, point, inside),
+        }
+    }
+    Some(Done { hand: turn.hand, others: turn.others, breaking: turn.breaking })
+}
+
+/// `DeployerBlockEntity.activate`
 fn activate(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, facing: Dir) {
     let Some(aim) = deployer::stationary_aim(pos, facing) else { return };
     let block = block_string(host, level, aim.clicked).unwrap_or_default();
@@ -894,42 +978,18 @@ fn activate(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, facing: Dir) {
     let taken = state().lock().ok().and_then(|st| {
         let dep = st.storage.deployers.get(&pos)?;
         let id = dep.hand().and_then(|h| st.item_names.get(&h.item()).cloned());
-        Some((dep.machine.mode, dep.hand().cloned(), id.unwrap_or_default()))
+        Some((dep.machine.mode, dep.hand().cloned(), id.unwrap_or_default(), dep.breaking))
     });
-    let Some((mode, hand, id)) = taken else { return };
-    let Some(player) = host.fake_player(level, PLAYER, "Deployer") else { return };
-    let ray = aim.action_ray();
-    let mut turn = Turn {
-        host,
-        level,
-        player,
-        pos,
-        clicked: aim.clicked,
-        facing,
-        eye: ray.start,
-        yaw: aim.yaw,
-        pitch: aim.pitch,
-        hand: hand.clone(),
-        id,
-        others: Vec::new(),
-    };
-    if !turn.entity(mode) {
-        let hit = level.clip(turn.host, ray.start, ray.end, ClipBlock::Outline, ClipFluid::None);
-        let (face, point, inside) = match hit {
-            Some(hit) if !hit.miss => (dir_of(hit.face), hit.location, hit.inside),
-            _ => (facing.opposite(), ray.end, false),
-        };
-        match mode {
-            Mode::Punch => turn.punch(face),
-            Mode::Use => turn.use_item(face, point, inside),
-        }
-    }
-    let (left, others) = (turn.hand, turn.others);
+    let Some((mode, hand, id, breaking)) = taken else { return };
+    let breaker = breaker_id(pos);
+    let plan = Go { aim, mode, hand: hand.clone(), id, breaker, breaking, striker: Striker::Standing(pos) };
+    let Some(Done { hand: left, others, breaking }) = go(host, level, plan) else { return };
     let limits: Vec<u32> =
         others.iter().map(|s| host.max_stack_size(s.item()).unwrap_or(64)).collect();
     let Ok(mut st) = state().lock() else { return };
     // It may have broken itself, with its contents already on the ground.
     if let Some(dep) = st.storage.deployers.get_mut(&pos) {
+        dep.breaking = breaking;
         // What it clicked may have traded items with it in the meantime.
         if dep.hand() == hand.as_ref() {
             dep.set_hand(left);
@@ -969,14 +1029,19 @@ pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: Deployer
 pub fn collect_drops(host: &dyn Host, entity: u32, killer: Option<u32>, drops: &[ItemStack]) -> bool {
     let limits: Vec<u32> = drops.iter().map(|s| host.max_stack_size(s.item()).unwrap_or(64)).collect();
     let Ok(mut st) = state().lock() else { return false };
-    let Some((fake, pos)) = st.storage.struck.remove(&entity) else { return false };
-    let Some(dep) = st.storage.deployers.get_mut(&pos).filter(|_| killer == Some(fake)) else {
+    let Some((fake, striker)) = st.storage.struck.remove(&entity) else { return false };
+    if killer != Some(fake) {
         return false;
-    };
-    for (stack, limit) in drops.iter().zip(limits) {
-        dep.give(stack.clone(), limit);
     }
-    true
+    let give = |dep: &mut DeployerState| {
+        for (stack, limit) in drops.iter().zip(limits) {
+            dep.give(stack.clone(), limit);
+        }
+    };
+    match striker {
+        Striker::Standing(pos) => st.storage.deployers.get_mut(&pos).map(give).is_some(),
+        Striker::Carried(owner, at) => crate::carried_tools::with_deployer(host, &mut st, owner, at, give).is_some(),
+    }
 }
 
 /// `deployerKillsDoNotSpawnXP`
