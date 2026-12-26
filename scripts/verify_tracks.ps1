@@ -4,13 +4,13 @@
 param(
     [Parameter(Mandatory)][string]$Build,
     [string]$Tag = "after",
-    [ValidateSet("", "curves", "laying")][string]$Part = "",
+    [ValidateSet("", "curves", "laying", "hands")][string]$Part = "",
     [string]$Version = "nightly-2026-12-20-c666da0"
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "tracks-verify\$Tag"
-$parts = "curves", "laying"
+$parts = "curves", "laying", "hands"
 if (-not $Part) {
     $children = foreach ($p in $parts) {
         Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $Build -Tag $Tag -Part $p"
@@ -203,6 +203,56 @@ try {
         Do-Ctl key shift down; Do-Ctl wait 4; Use; Do-Ctl key shift up
         Hasnt "dropped" "items entity @s hotbar.0 create:track[minecraft:enchantment_glint_override=true]"
         Shot "4-dropped"
+    }
+    if ($Part -eq "hands") {
+        function Turn($z) {
+            Track xo 0 120 $z; Track zo 12 120 ($z + 12)
+            At -2.5 120 ($z + 0.5) 0.5 120.1 ($z + 0.5); Use
+            At 12.5 120 ($z + 9.5) 12.5 120.1 ($z + 12.5); Use
+        }
+        # In creative nothing falls.
+        Turn 0; State "turn" "turn=true" 4 120 0
+        At 4.5 120 -2 4.5 120.1 0.5; Do-Ctl mouse left click; Do-Ctl wait 10
+        State "broken" "minecraft:air" 4 120 0; State "other end" "turn=false" 12 120 8
+        Hasnt "nothing falls" "entity @e[type=item,nbt={Item:{id:`"create:track`"}},x=-2,y=118,z=-2,dx=18,dy=6,dz=18]"
+        # In survival its tracks do.
+        Turn 20
+        Do-Ctl command "gamemode survival"
+        At 4.5 120 18 4.5 120.1 20.5; Do-Ctl mouse left down; Do-Ctl wait 110; Shot "1-dug"; Do-Ctl mouse left up
+        State "dug" "minecraft:air" 4 120 20; State "its other end" "turn=false" 12 120 28
+        Has "tracks fall" "entity @e[type=item,nbt={Item:{id:`"create:track`"}},x=-2,y=118,z=18,dx=18,dy=6,dz=18]"
+        # Where a track stays a track, nothing falls either.
+        Do-Ctl command "kill @e[type=item]"
+        Turn 20; Do-Ctl wait 6; Do-Ctl command "setblock 4 120 20 create:track[shape=xo,turn=false]"; Do-Ctl wait 6
+        State "let go" "turn=false" 12 120 28
+        Hasnt "nothing falls there" "entity @e[type=item,nbt={Item:{id:`"create:track`"}},x=-2,y=118,z=18,dx=18,dy=6,dz=18]"
+        Do-Ctl command "kill @e[type=item]"
+        # Too few of them.
+        Hold "create:track" 5
+        Track xo 20 120 0; Track xo 34 120 0
+        At 17.5 120 0.5 20.5 120.1 0.5; Use
+        At 31.5 120 0.5 34.5 120.1 0.5; Shot "2-too-few"; Use
+        State "not laid" "minecraft:air" 26 120 0
+        # And of what it is paved with.
+        Hold "create:track" 64; Do-Ctl command "item replace entity @s weapon.offhand with minecraft:stone_slab 5"
+        Do-Ctl fill 19 119 18 36 119 24 minecraft:air; Do-Ctl setblock 20 119 21 minecraft:stone; Do-Ctl setblock 34 119 21 minecraft:stone
+        Do-Ctl fill 16 119 18 18 119 24 minecraft:stone
+        Track xo 20 120 21; Track xo 34 120 21
+        At 17.5 120 21.5 20.5 120.1 21.5; Use
+        Stand 31.5 120 21.5; Do-Ctl look-at 34.5 120.1 21.5; Do-Ctl wait 12; Shot "3-too-few-slabs"; Use
+        State "not paved" "minecraft:air" 26 120 21
+        Do-Ctl command "item replace entity @s weapon.offhand with minecraft:stone_slab 64"; Do-Ctl command "item replace entity @s hotbar.1 with minecraft:stone_slab 64"; Do-Ctl wait 12; Use
+        State "slabs" "stone_slab" 26 119 21; State "on slabs" "create:track" 26 120 21
+        Do-Ctl command "gamemode creative"
+        At 27 125 29 27 120 21; Shot "4-slabs"
+        # Sprinting makes the turn as wide as it goes.
+        Do-Ctl command "item replace entity @s weapon.offhand with minecraft:air"; Hold "create:track" 64
+        Track xo 20 120 30; Track zo 32 120 42
+        At 17.5 120 30.5 20.5 120.1 30.5; Use
+        At 32.5 120 39.5 32.5 120.1 42.5
+        Do-Ctl key ctrl down; Do-Ctl wait 12; Shot "5-wide-preview"; Use; Do-Ctl key ctrl up
+        State "wide from" "turn=true" 20 120 30; State "wide to" "turn=true" 32 120 42
+        At 22 126 40 26 120 34; Shot "6-wide"
     }
     Note "done"
 }
