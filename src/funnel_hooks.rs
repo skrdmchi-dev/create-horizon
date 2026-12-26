@@ -432,6 +432,10 @@ impl<'a> Target<'a> {
         }
     }
 
+    pub fn is_crafter(&self) -> bool {
+        matches!(self.place, Place::Crafters(_))
+    }
+
     pub fn is_packager(&self) -> bool {
         matches!(self.place, Place::Packager)
     }

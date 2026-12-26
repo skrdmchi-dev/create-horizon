@@ -65,6 +65,14 @@ impl Setting {
                 _ => format!("{value}:00"),
             };
         }
+        if board == Board::Gauge {
+            // `FactoryPanelBehaviour.formatValue`
+            return match (self.value, self.row) {
+                (0, _) => " Inactive ".to_owned(),
+                (value, 0) => value.to_string(),
+                (value, _) => format!("{value}\u{25A4}"),
+            };
+        }
         if let Board::Filter { max } = board {
             // `FilteringBehaviour.formatValue`
             return match self.row {
@@ -97,6 +105,8 @@ pub enum Board {
     Actuator,
     /// `BrassDiodeScrollValueBehaviour.createBoard`
     Interval,
+    /// `FactoryPanelBehaviour.createBoard`
+    Gauge,
 }
 
 impl Board {
@@ -109,6 +119,7 @@ impl Board {
             Self::Windmill => "Rotation Direction",
             Self::Bearing | Self::Actuator => "Movement Mode",
             Self::Interval => "Redstone Interval",
+            Self::Gauge => "Target Amount in Storage",
         }
     }
 
@@ -117,6 +128,7 @@ impl Board {
             Self::Filter { .. } => &["Up to", "Exactly"],
             Self::Tunnel | Self::Arm | Self::Windmill | Self::Bearing | Self::Actuator => &["Select"],
             Self::Interval => &["Ticks", "Seconds", "Minutes"],
+            Self::Gauge => &["Items", "Stacks"],
             _ => &["↺", "↻"],
         }
     }
@@ -134,6 +146,7 @@ impl Board {
             Self::Windmill => 1,
             Self::Bearing | Self::Actuator => 2,
             Self::Interval => 60,
+            Self::Gauge => 100,
             _ => 256,
         }
     }
@@ -142,7 +155,7 @@ impl Board {
         match self {
             Self::Filter { .. } => 16,
             Self::Tunnel | Self::Arm | Self::Windmill | Self::Bearing | Self::Actuator => 1,
-            Self::Interval => 10,
+            Self::Interval | Self::Gauge => 10,
             _ => 32,
         }
     }
@@ -161,7 +174,7 @@ impl Board {
 
     /// The lowest value the board can be left on.
     fn min(self) -> i32 {
-        i32::from(!self.icons())
+        i32::from(!self.icons() && self != Self::Gauge)
     }
 
     /// `ValueSettingsScreen.mouseScrolled` for the filter and tunnel boards.
@@ -657,6 +670,11 @@ pub fn glyph_5x7(ch: char) -> [u8; 7] {
         't' => [0b01000, 0b01000, 0b11100, 0b01000, 0b01000, 0b01000, 0b00100],
         'm' => [0b00000, 0b00000, 0b11010, 0b10101, 0b10101, 0b10001, 0b10001],
         '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        '?' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b00000, 0b00100],
+        '\u{221E}' => [0b00000, 0b00000, 0b01010, 0b10101, 0b10101, 0b01010, 0b00000],
+        '\u{23F6}' => [0b00000, 0b00100, 0b01110, 0b11111, 0b00000, 0b00000, 0b00000],
+        '\u{25A4}' => [0b11111, 0b10001, 0b11111, 0b10001, 0b11111, 0b10001, 0b11111],
         _ => [0; 7],
     }
 }

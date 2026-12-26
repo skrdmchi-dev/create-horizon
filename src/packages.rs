@@ -114,8 +114,8 @@ pub fn ordered(host: &dyn Host, package: &ItemStack, data: &OrderData<ItemStack>
     put_bool(&mut order, "is_final_link", data.final_link);
     put_int(&mut order, "fragment_index", data.fragment);
     put_bool(&mut order, "is_final", data.last);
-    if let Some(items) = &data.context {
-        let entries = items.iter().filter_map(|stack| {
+    if let Some(whole) = &data.context {
+        let entries = whole.items.iter().filter_map(|stack| {
             let mut entry = Compound::new();
             put(&mut entry, "item_stack", Tag::Compound(stack.payload.to_saved_nbt(host)?));
             put_int(&mut entry, "count", stack.count as i32);
@@ -125,7 +125,22 @@ pub fn ordered(host: &dyn Host, package: &ItemStack, data: &OrderData<ItemStack>
         put(&mut stacks, "entries", list(entries));
         let mut context = Compound::new();
         put(&mut context, "ordered_stacks", Tag::Compound(stacks));
-        put(&mut context, "ordered_crafts", Tag::List(Vec::new()));
+        let pattern = whole.craft.iter().filter_map(|item| {
+            let mut entry = Compound::new();
+            let item = item.as_ref().map_or_else(|| Some(Compound::new()), |i| i.to_saved_nbt(host));
+            put(&mut entry, "item_stack", Tag::Compound(item?));
+            put_int(&mut entry, "count", 1);
+            Some(entry)
+        });
+        let crafts = (!whole.craft.is_empty()).then(|| {
+            let mut stacks = Compound::new();
+            put(&mut stacks, "entries", list(pattern));
+            let mut craft = Compound::new();
+            put(&mut craft, "pattern", Tag::Compound(stacks));
+            put_int(&mut craft, "count", 1);
+            craft
+        });
+        put(&mut context, "ordered_crafts", list(crafts.into_iter()));
         put(&mut order, "order_context", Tag::Compound(context));
     }
     let mut saved = package.to_saved_nbt(host)?;
@@ -133,6 +148,17 @@ pub fn ordered(host: &dyn Host, package: &ItemStack, data: &OrderData<ItemStack>
     put(&mut components, ORDER, Tag::Compound(order));
     put(&mut saved, "components", Tag::Compound(components));
     ItemStack::from_saved_nbt(host, &saved)
+}
+
+/// `getCraftingInformation`: what goes into each crafter, when the order is one recipe.
+pub fn crafting(host: &dyn Host, package: &ItemStack) -> Option<Vec<Option<ItemStack>>> {
+    let components = components(host, package)?;
+    let context = child(child(&components, ORDER)?, "order_context")?;
+    let mut crafts = children(context, "ordered_crafts");
+    let craft = crafts.next().filter(|_| crafts.next().is_none())?;
+    let entries = children(child(craft, "pattern")?, "entries");
+    let item = |c| to_stack(host, &ItemStack::from_saved_nbt(host, child(c, "item_stack")?)?);
+    Some(entries.map(|c| item(c).filter(|s| s.count > 0).map(|s| s.payload)).collect())
 }
 
 /// The words of a sign's line, saved as text or as a component.

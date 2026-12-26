@@ -202,13 +202,15 @@ pub struct Crafters<T> {
     map: BTreeMap<Pos, Crafter<T>>,
     /// Crafters that were just given an item.
     touched: Vec<Pos>,
+    /// Crafters to start as if by redstone.
+    starting: Vec<Pos>,
     drops: Vec<([f64; 3], T)>,
     sounds: Vec<Sound>,
 }
 
 impl<T> Default for Crafters<T> {
     fn default() -> Self {
-        Self { map: BTreeMap::new(), touched: Vec::new(), drops: Vec::new(), sounds: Vec::new() }
+        Self { map: BTreeMap::new(), touched: Vec::new(), starting: Vec::new(), drops: Vec::new(), sounds: Vec::new() }
     }
 }
 
@@ -342,6 +344,11 @@ impl<T: Clone> Crafters<T> {
             c.input.data.iter().map(|&d| add(at, d)).filter(|p| self.map.contains_key(p)).collect();
         all.sort_by_key(|p| (-p[1], step * p[axis.index()]));
         all
+    }
+
+    /// `checkCompletedRecipe(true)` at the next tick.
+    pub fn start(&mut self, pos: Pos) {
+        self.starting.push(pos);
     }
 
     /// `Inventory.insertItem` of one crafter: takes one item.
@@ -581,6 +588,10 @@ pub struct CrafterWrites {
 
 pub(crate) fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, writes: &mut CrafterWrites) {
     let rpm = |st: &CreateState, pos: Pos| st.kinetics.nodes.get(&pos).map_or(0.0, |n| n.rpm);
+    for pos in std::mem::take(&mut st.storage.crafters.starting) {
+        let rpm = rpm(st, pos);
+        st.storage.crafters.check(pos, rpm, true);
+    }
     for pos in std::mem::take(&mut st.storage.crafters.touched) {
         let rpm = rpm(st, pos);
         if st.storage.crafters.get(pos).is_some_and(|c| c.is_idle() && c.slot.is_some()) {

@@ -66,6 +66,9 @@ mod whistles;
 mod windmills;
 mod contraptions;
 mod turning;
+mod gauge_hooks;
+mod gauge_screen;
+mod gauges;
 mod gearshifts;
 mod outliner;
 mod glue;
@@ -185,6 +188,7 @@ struct CreateState {
     stock: stock_hooks::Stock,
     chains: conveyor_hooks::Chains,
     frog: frogport_hooks::Client,
+    gauges: gauge_hooks::Gauging,
     stock_ui: Option<stock_screen::Ui>,
     requester_ui: Option<requester::Ui>,
     sequencer_ui: Option<gearshifts::Ui>,
@@ -239,6 +243,7 @@ impl CreateState {
         self.stock = stock_hooks::Stock::default();
         self.chains.forget();
         self.frog = frogport_hooks::Client::default();
+        self.gauges = gauge_hooks::Gauging::default();
         frogport_hooks::forget_world();
         self.stock_ui = None;
         self.requester_ui = None;
@@ -301,6 +306,11 @@ impl CreateState {
         } else if matches!(panel.board, value_settings::Board::Windmill | value_settings::Board::Bearing | value_settings::Board::Actuator) {
             let change = funnel_hooks::FilterChange::BearingSetting(panel.hovered.value);
             self.pending_filters.push((panel.pos, change));
+        } else if panel.board == value_settings::Board::Gauge {
+            if let Some(at) = self.gauges.client.held.take() {
+                let count = panel.hovered.value.max(0) as u32;
+                self.gauges.asks.push(gauge_hooks::Ask::Amount { at, count, up_to: panel.hovered.row == 0 });
+            }
         } else if panel.board == value_settings::Board::Interval {
             let change = funnel_hooks::FilterChange::Interval(panel.hovered.row, panel.hovered.value);
             self.pending_filters.push((panel.pos, change));
@@ -857,6 +867,7 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     stock_hooks::LINK,
     stock_hooks::TICKER,
     requester::ID,
+    gauge_hooks::ID,
 ];
 
 /// Exact 1:1 Create 6.0.10 block placement backed by `create_engine::placement`
@@ -1250,6 +1261,31 @@ impl BlockPart for CreatePlacementPart {
                     }
                 }
             }
+            gauge_hooks::ID => {
+                let looks = match ctx.source {
+                    PlacementSource::Player { yaw, pitch, .. } => packager_hooks::ordered_by_nearest(yaw, pitch),
+                    _ => [look, horiz, Dir::Down, Dir::Up, horiz.opposite(), look.opposite()],
+                };
+                let layout = gauge_hooks::placement(looks, horiz, face, |d| {
+                    let v = d.vector();
+                    let at = [dest[0] + v[0], dest[1] + v[1], dest[2] + v[2]];
+                    level.collision_shape(at).is_none_or(|boxes| !boxes.is_empty())
+                });
+                let Some(layout) = layout else { return Some(None) };
+                let wet = level
+                    .state_string(level.block_state(dest)?)
+                    .is_some_and(|s| s.starts_with("minecraft:water[level=0"));
+                for (key, value) in [
+                    ("face", layout.face_name()),
+                    ("facing", layout.facing.name()),
+                    ("powered", "false"),
+                    ("waterlogged", if wet { "true" } else { "false" }),
+                ] {
+                    if let Ok(ns) = s.with(&meta, key, value) {
+                        s = ns;
+                    }
+                }
+            }
             requester::ID => {
                 let axis = if matches!(horiz.axis(), Axis::X) { "x" } else { "z" };
                 if let Ok(ns) = s.with(&meta, "axis", axis) {
@@ -1404,6 +1440,7 @@ fn apply_block_change(
     let engine = steam_hooks::layout(id, new.property(meta, "face").ok().flatten(), facing);
     let whistle = whistles::layout(id, |key| new.property(meta, key).ok().flatten().map(|v| v.to_string()));
     let on_network = stock_hooks::layout(id, |key| new.property(meta, key).ok().flatten().map(|v| v.to_string()));
+    let gauge = gauge_hooks::layout(id, |key| new.property(meta, key).ok().flatten().map(|v| v.to_string()));
     let arm = (id == arm_hooks::ID).then_some(ceiling == Some("true"));
     if let Ok(mut st) = state().lock() {
         if let Some(held) = arm_hooks::set_state(&mut st, pos, arm) {
@@ -1452,6 +1489,7 @@ fn apply_block_change(
         st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
         st.stock.set_state(pos, on_network);
         frogport_hooks::set_state(&mut st, pos, id == frogport_hooks::ID);
+        gauge_hooks::set_state(&mut st, pos, gauge);
         st.chains.set_state(pos, id == conveyor_hooks::ID);
         drill::neighbour_changed(&mut st, pos);
         st.belts.set_state(pos, belt);
@@ -1566,6 +1604,7 @@ fn draw_machines(
             storage,
             arm_selection,
             stock,
+            gauges,
             chains,
             frog,
             ..
@@ -1577,6 +1616,7 @@ fn draw_machines(
         render::draw_stock(host, models, stock, view, partial, draw);
         render::draw_conveyors(host, models, item_names, kinetics, chains, view, partial, draw);
         render::draw_frogports(host, models, item_names, storage, chains, frog, view, partial, draw);
+        render::draw_gauges(host, models, item_names, gauges, view, partial, draw);
         render::draw_arms(host, models, item_names, kinetics, storage, arm_selection, view, partial, draw);
         render::draw_windmills(host, models, item_names, storage, view, partial, draw);
         render::draw_actuators(host, models, storage, view, partial, draw);
@@ -1676,6 +1716,7 @@ fn adopt_block(
     st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
     st.stock.set_state(pos, None);
     frogport_hooks::set_state(st, pos, false);
+    gauge_hooks::set_state(st, pos, None);
     st.chains.set_state(pos, false);
     let held = st.storage.vaults.set_state(pos, None);
     st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
@@ -1726,6 +1767,7 @@ fn adopt_ghost(st: &mut CreateState, pos: [i32; 3], s: &str, above_basin: bool) 
     whistles::set_state(st, pos, whistles::layout_of(s));
     st.stock.set_state(pos, stock_hooks::layout_of(s));
     frogport_hooks::set_state(st, pos, p.id == frogport_hooks::ID);
+    gauge_hooks::set_state(st, pos, gauge_hooks::layout_of(s));
     st.chains.set_state(pos, p.id == conveyor_hooks::ID);
     if let Some(layout) = packager_hooks::layout(s) {
         let _ = packager_hooks::set_state(&mut st.storage, pos, Some(layout));
@@ -1814,6 +1856,7 @@ impl Hooks for CreateMod {
         registrar.block_part(requester, requester::RequesterPart);
         let frogport = registrar.block_key(frogport_hooks::ID);
         registrar.block_part(frogport, frogport_hooks::FrogportPart);
+        gauge_hooks::register(registrar);
         let air_key = registrar.particle_key("create:air");
         let fan_particles = fan_hooks::Particles::register(registrar);
         let crit_key = registrar.particle_key("minecraft:crit");
@@ -2130,6 +2173,10 @@ impl Hooks for CreateMod {
         if event.key == mod_api::InteractionKey::Attack && arm_hooks::left_click_client(host) {
             return Flow::Cancel;
         }
+        if event.hand == Hand::Main && event.key == mod_api::InteractionKey::Use && gauge_hooks::use_key(host) {
+            event.cancelled = true;
+            return Flow::Cancel;
+        }
         if event.hand == Hand::Main && event.key == mod_api::InteractionKey::Use && conveyor_hooks::use_key(host) {
             event.cancelled = true;
             return Flow::Cancel;
@@ -2181,6 +2228,7 @@ impl Hooks for CreateMod {
     fn screen_key_pressed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenKeyPressedPreEvent<'_>) -> Flow {
         let _in = dims::at(&*host);
         if frogport_screen::screen_key(host, event.key)
+            || gauge_screen::screen_key(host, event.key)
             || stock_screen::screen_key(host, event.key, event.modifiers) || gearshifts::screen_key(host, event.key) {
             return Flow::Cancel;
         }
@@ -2189,7 +2237,7 @@ impl Hooks for CreateMod {
 
     fn screen_char_typed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenCharTypedPreEvent<'_>) -> Flow {
         let _in = dims::at(&*host);
-        if frogport_screen::screen_char(host, event.c) || stock_screen::screen_char(host, event.c) {
+        if frogport_screen::screen_char(host, event.c) || gauge_screen::screen_char(host, event.c) || stock_screen::screen_char(host, event.c) {
             return Flow::Cancel;
         }
         jei::screen_char_typed_pre(host, event)
@@ -2198,6 +2246,7 @@ impl Hooks for CreateMod {
     fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
         let _in = dims::at(&*host);
         if frogport_screen::screen_pressed(host, event.screen, event.button, event.modifiers)
+            || gauge_screen::screen_pressed(host, event.screen, event.button, event.modifiers)
             || stock_screen::screen_pressed(host, event.screen, event.button, event.modifiers)
             || gearshifts::screen_pressed(host, event.screen, event.button)
         {
@@ -2271,6 +2320,7 @@ impl Hooks for CreateMod {
         stock_screen::client_tick(host);
         conveyor_hooks::client_tick(host);
         frogport_hooks::client_tick(host);
+        gauge_hooks::client_tick(host);
         let use_down = host
             .mapping("key.use")
             .ok()
@@ -2323,6 +2373,7 @@ impl Hooks for CreateMod {
             None
         };
 
+        let aimed_gauge = if in_world { gauge_hooks::aimed(host) } else { None };
         // The funnel whose filter slot is aimed at, for a click in progress.
         let aimed_filter = if in_world && !host.is_key_down("key.keyboard.left.shift") {
             aimed_filter_slot(host)
@@ -2333,6 +2384,7 @@ impl Hooks for CreateMod {
                 .or_else(|| windmills::aimed_slot(host).map(|(pos, ..)| pos))
                 .or_else(|| actuators::aimed_slot(host).map(|(pos, ..)| pos))
                 .or_else(|| steam_hooks::aimed_slot(host).map(|(pos, ..)| pos))
+                .or(aimed_gauge.map(|at| at.pos))
                 .or_else(|| match redstone::aimed(host)? {
                     redstone::Aimed::Interval(pos) => Some(pos),
                     redstone::Aimed::Tone(..) => None,
@@ -2462,7 +2514,8 @@ impl Hooks for CreateMod {
             } else if let Some((pos, held_ticks)) = st.value_ui.filter_hold {
                 // `ValueSettingsClient.tick`
                 st.value_ui.filter_hold = None;
-                if aimed_filter == Some(pos) {
+                let held_gauge = st.gauges.client.held.take().filter(|at| at.pos == pos);
+                if aimed_filter == Some(pos) && held_gauge == aimed_gauge {
                     // The board of a brass tunnel or a Mechanical Arm, and what it is set to.
                     let mode = st
                         .tunnels
@@ -2492,9 +2545,15 @@ impl Hooks for CreateMod {
                         .or_else(|| {
                             let (row, value) = redstone::redstone().diodes.get(&pos)?.setting();
                             Some((value_settings::Board::Interval, row, value))
+                        })
+                        .or_else(|| {
+                            let gauge = st.gauges.all.get(held_gauge?)?;
+                            Some((value_settings::Board::Gauge, i32::from(!gauge.up_to), gauge.count as i32))
                         });
                     if !use_down {
-                        if let Some((value_settings::Board::Interval, ..)) = mode {
+                        if held_gauge.is_some() {
+                            st.gauges.client.short = held_gauge;
+                        } else if let Some((value_settings::Board::Interval, ..)) = mode {
                             if let Some(player) = host.local_player() {
                                 redstone::redstone().clicked.push((pos, player.uuid()));
                             }
@@ -2508,7 +2567,9 @@ impl Hooks for CreateMod {
                         }
                     } else if held_ticks < 5 {
                         st.value_ui.filter_hold = Some((pos, held_ticks + 1));
+                        st.gauges.client.held = held_gauge;
                     } else if let Some((board, row, value)) = mode {
+                        st.gauges.client.held = held_gauge;
                         st.value_ui.panel = Some(Panel {
                             pos,
                             board,
@@ -2671,6 +2732,7 @@ impl Hooks for CreateMod {
         gearshifts::screen_render_post(host, event);
         stock_screen::screen_render_post(host, event);
         frogport_screen::screen_render_post(host, event);
+        gauge_screen::screen_render_post(host, event);
         if host.mod_screen() != Some("create") {
             return;
         }
@@ -2736,6 +2798,7 @@ impl Hooks for CreateMod {
         let control = host.is_key_down("key.keyboard.left.control");
         if stock_screen::screen_scrolled(host, event.screen, dy as f32, shift, control)
             || gearshifts::screen_scrolled(host, event.screen, dy > 0.0, shift)
+            || gauge_screen::screen_scrolled(host, event.screen, dy > 0.0, shift)
         {
             return Flow::Cancel;
         }
@@ -2751,6 +2814,7 @@ impl Hooks for CreateMod {
                     | value_settings::Board::Bearing
                     | value_settings::Board::Actuator
                     | value_settings::Board::Interval
+                    | value_settings::Board::Gauge
             ) {
                 panel.hovered = panel.board.scrolled(panel.hovered, dy > 0.0, shift);
                 panel.cursor_moved = false;
@@ -2783,6 +2847,7 @@ impl Hooks for CreateMod {
         gearshifts::screen_closing(host);
         stock_screen::screen_closing(host);
         frogport_screen::screen_closing(host);
+        gauge_screen::screen_closing(host);
         if host.mod_screen() == Some("create") {
             if let Ok(mut st) = state().lock() {
                 st.value_ui.panel = None;
@@ -2895,6 +2960,11 @@ impl Hooks for CreateMod {
                 let tip = if set { "Click with item to replace" } else { "Click with item to set" };
                 value_settings::draw_hover_tip(event.draw, &["Filter", tip]);
             }
+        }
+
+        if let Some(tip) = gauge_hooks::hover_tip(host) {
+            let tip: Vec<&str> = tip.iter().map(String::as_str).collect();
+            value_settings::draw_hover_tip(event.draw, &tip);
         }
 
         // `ScrollOptionBehaviour` of a Mechanical Arm.
@@ -3457,6 +3527,13 @@ impl Hooks for CreateMod {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
+                if let Some(click) = gauge_hooks::classify(
+                    &*client, event.click.pos, held_id.as_deref(), event.click.stack, sneaking, face, click_point,
+                ) {
+                    gauge_hooks::click_client(client, click, held_id.as_deref());
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
                 if state_str.starts_with("create:blaze_burner[")
                     && !(sneaking && held_id.is_some())
                     && stock_hooks::is_keeper(event.click.pos)
@@ -3669,6 +3746,13 @@ impl Hooks for CreateMod {
             let face = Dir::from_vector(event.click.hit.face);
             if let Some(click) = stock_hooks::classify(&state_str, held_id.as_deref(), sneaking, face) {
                 stock_hooks::click_server(server, level, pos, &state_str, event.click.player, click);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if let Some(click) = gauge_hooks::classify(
+                &*server, pos, held_id.as_deref(), event.click.stack, sneaking, face, click_point,
+            ) {
+                gauge_hooks::click_server(server, level, click, event.click.player);
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
@@ -4319,7 +4403,10 @@ impl Hooks for CreateMod {
 
     fn entity_place(&self, host: &mut dyn ServerHost, event: &mut mod_api::EntityPlaceEvent) -> Flow {
         let _in = dims::at(&*host);
-        if glue::block_placed(host, event) || conveyor_hooks::refuses(host, event) {
+        if glue::block_placed(host, event)
+            || conveyor_hooks::refuses(host, event)
+            || gauge_hooks::block_placed(host, event)
+        {
             return Flow::Cancel;
         }
         stock_hooks::block_placed(host, event);
@@ -4329,6 +4416,9 @@ impl Hooks for CreateMod {
 
     fn break_block(&self, host: &mut dyn ServerHost, event: &mut mod_api::BreakBlockEvent<'_>) -> Flow {
         let _in = dims::at(&*host);
+        if gauge_hooks::breaking(host, event.pos) {
+            return Flow::Cancel;
+        }
         conveyor_hooks::breaking(host, event.pos);
         Flow::Continue
     }
@@ -4390,6 +4480,7 @@ impl CreateMod {
         let mut packager_writes = packager_hooks::PackagerWrites::default();
         let mut stock_writes = stock_hooks::StockWrites::default();
         let mut frogport_writes = frogport_hooks::Writes::default();
+        let mut gauge_writes = gauge_hooks::Writes::default();
         let mut fan_writes = fan_hooks::FanWrites::default();
         let mut crusher_writes = crusher::CrusherWrites::default();
         let mut basin_writes = basin_hooks::BasinWrites::default();
@@ -4399,6 +4490,7 @@ impl CreateMod {
         package_entity::answer_clicks(host);
         conveyor_hooks::answer(host, overworld);
         frogport_hooks::answer(host, overworld);
+        gauge_hooks::answer(host, overworld);
         package_entity::spawn_dropped(host, overworld);
         let mut world_items: Vec<(mod_api::EntityRef, ItemStack, [f64; 3])> = overworld
             .item_entities(host)
@@ -4749,6 +4841,7 @@ impl CreateMod {
             packager_hooks::tick(host, overworld, &mut st, &mut packager_writes);
             stock_hooks::tick(host, overworld, &mut st, &mut stock_writes);
             frogport_hooks::tick(host, overworld, &mut st, &mut frogport_writes);
+            gauge_hooks::tick(host, overworld, &mut st, &mut gauge_writes);
             conveyor_hooks::tick(host, overworld, &mut st);
             vault_hooks::tick(&mut st, &mut vault_writes);
             pipe_hooks::tick(host, overworld, &mut st, &mut pipe_writes);
@@ -4837,6 +4930,7 @@ impl CreateMod {
         packager_hooks::apply_writes(host, overworld, packager_writes);
         stock_hooks::apply_writes(host, overworld, stock_writes);
         frogport_hooks::apply_writes(host, overworld, frogport_writes);
+        gauge_hooks::apply_writes(host, overworld, gauge_writes);
         fan_hooks::apply_writes(host, overworld, fan_writes);
         crusher::apply_writes(host, overworld, crusher_writes);
         basin_hooks::apply_writes(host, overworld, basin_writes);

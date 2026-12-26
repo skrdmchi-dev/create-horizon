@@ -139,10 +139,22 @@ pub fn unwrap(
     if items.is_empty() {
         return true;
     }
+    let pattern = packages::crafting(&*host, &package.payload);
     let Some(target) = Target::find(host, level, storage, belts, names, angle, pos, facing) else {
         return false;
     };
     let mut target = target.for_packages();
+    if let Some(pattern) = pattern.filter(|_| target.is_crafter()) {
+        let done = packager::lay_out(&mut target, items, &pattern, simulate);
+        target.finish();
+        if done && !simulate {
+            storage.crafters.start(crate::tunnels::add(pos, facing.vector()));
+            if let Some(packager) = storage.packagers.get_mut(&pos) {
+                packager.receive(Stack { count: 1, ..package.clone() });
+            }
+        }
+        return done;
+    }
     if simulate {
         return packager::fits(&mut target, items);
     }

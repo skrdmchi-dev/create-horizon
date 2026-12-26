@@ -71,6 +71,8 @@ pub struct CreateModels {
     /// The tube on a Stock Link, its glow, and the hat of a Stock Keeper.
     stock_parts: [Option<ModelRef>; 3],
     wifi: Vec<Option<ModelRef>>,
+    /// The parts of Factory Gauges, as in `gauge_model_ids`.
+    gauge_parts: Vec<Option<ModelRef>>,
     pub crafter_lid: Option<ModelRef>,
     pub crafter_arrow: Option<ModelRef>,
     pub crafter_belt_frame: Option<ModelRef>,
@@ -227,6 +229,7 @@ pub fn belt_model_ids() -> Vec<String> {
         ids.push(format!("create:block/belt/{part}"));
         ids.extend((0..BELT_SCROLL_FRAMES).map(|f| format!("create:block/belt_scroll/{part}/{f}")));
     }
+    ids.extend(gauge_model_ids());
     ids.extend(crate::pipe_hooks::model_ids());
     ids.extend(crate::hose_hooks::model_ids());
     ids.extend(crate::brackets::model_ids());
@@ -440,6 +443,7 @@ impl CreateModels {
         self.whistle_mouths = WHISTLE_MOUTHS.map(get);
         self.stock_parts = STOCK_PARTS.map(get);
         self.wifi = (0..crate::stock_hooks::WIFI_FRAMES).map(|n| get(&format!("create:block/wifi/{n}"))).collect();
+        self.gauge_parts = gauge_model_ids().map(|id| get(&id)).collect();
         self.steam_jets =
             (0..crate::steam_hooks::JET_FRAMES).map(|n| get(&format!("create:block/steam_jet/{n}"))).collect();
         self.sails = [get(WINDMILL_MODELS[3]), get(WINDMILL_MODELS[4])];
@@ -2164,6 +2168,186 @@ pub fn conveyor_model_ids() -> impl Iterator<Item = String> {
     blocks.chain(["12x12", "10x12", "10x8", "12x10"].map(|size| format!("create:item/package/rigging_{size}")))
 }
 
+/// The four panels, the two lights, then the pieces of connections: each kind, each way.
+fn gauge_model_ids() -> impl Iterator<Item = String> {
+    let parts = ["panel", "panel_with_bulb", "panel_restocker", "panel_restocker_with_bulb", "bulb_light", "bulb_red"];
+    let ways = GAUGE_PATHS.into_iter().flat_map(|kind| {
+        ["south", "west", "north", "east"].map(|way| format!("connections/{kind}_{way}"))
+    });
+    parts.map(str::to_owned).into_iter().chain(ways).map(|n| format!("create:block/factory_gauge/{n}"))
+}
+
+const GAUGE_PATHS: [&str; 5] = ["arrow", "line", "arrow_moving", "line_moving", "dotted"];
+
+/// The edges of a box, as `Outliner.showAABB` draws them.
+fn push_frame(quads: &mut Vec<WorldQuad>, frame: [f64; 6], width: f64, color: u32) {
+    for axis in 0..3 {
+        for corner in 0..4 {
+            let (b, c) = ((axis + 1) % 3, (axis + 2) % 3);
+            let mut from = [frame[0], frame[1], frame[2]];
+            from[b] = frame[b + 3 * (corner & 1)];
+            from[c] = frame[c + 3 * (corner >> 1)];
+            let mut to = from;
+            to[axis] = frame[axis + 3];
+            push_beam(quads, from, to, width, 0xFF00_0000 | color);
+        }
+    }
+}
+
+/// `FactoryPanelModel`, `FactoryPanelRenderer`, the items of the gauges and their amounts.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_gauges(
+    host: &dyn ClientHost,
+    models: &mut CreateModels,
+    names: &HashMap<mod_api::ItemKey, String>,
+    gauges: &crate::gauge_hooks::Gauging,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    use crate::gauges::{self as core, At, Slot};
+    let all = &gauges.all;
+    if all.0.is_empty() {
+        return;
+    }
+    let mut quads = Vec::new();
+    for &(frame, color, width) in &gauges.client.frames {
+        push_frame(&mut quads, frame, width, color);
+    }
+    let level = host.client_session().client_level();
+    let mut parts: Vec<Vec<ModelInstance>> = vec![Vec::new(); models.gauge_parts.len()];
+    let mut shine: [Vec<ModelInstance>; 2] = Default::default();
+    // Whether each link listens.
+    let links: HashMap<[i32; 3], bool> = {
+        let linked = all.0.values().flat_map(|b| b.active()).flat_map(|(_, g)| g.links.keys());
+        let known = crate::redstone::redstone();
+        linked.filter_map(|p| Some((*p, known.links.get(p)?.receiver))).collect()
+    };
+    let inside = |b: &[f64; 6], at: [f64; 3]| {
+        (0..3).all(|i| at[i] + 1.0 / 128.0 > b[i] && at[i] - 1.0 / 128.0 < b[i + 3])
+    };
+    let free = |at: [f64; 3]| {
+        let cell = at.map(|v| v.floor() as i32);
+        let local = std::array::from_fn(|i| at[i] - f64::from(cell[i]));
+        match all.0.get(&cell) {
+            Some(block) => !block.active().any(|(slot, _)| inside(&core::outline(block.layout, slot), local)),
+            None => !host.block_collision(cell).iter().any(|b| inside(b, local)),
+        }
+    };
+    let aimed = crate::gauge_hooks::aimed_block(host);
+    for (&pos, block) in &all.0 {
+        let away = (0..3).map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).sum::<f64>();
+        if away > 256.0 * 256.0 {
+            continue;
+        }
+        let light = sample_light(host, level, pos);
+        let [x_rot, y_rot] = core::angles(block.layout);
+        let base = Pose::IDENTITY
+            .translate([0.5; 3])
+            .rotate(Axis::Y, y_rot)
+            .rotate(Axis::X, x_rot + 90.0)
+            .rotate(Axis::Y, 180.0)
+            .translate([-0.5; 3]);
+        for (slot, gauge) in block.active() {
+            let at = At { pos, slot };
+            let [ox, oz] = slot.offset().map(|o| o as f32 * 0.5);
+            let pose = base.translate([ox, 0.0, oz]);
+            let panel = usize::from(gauge.count > 0) + 2 * usize::from(block.restocker);
+            parts[panel].push(make_instance(pos, pose.transform(), light));
+            if away > 64.0 * 64.0 {
+                continue;
+            }
+            let glow = gauge.bulb[0] + (gauge.bulb[1] - gauge.bulb[0]) * partial;
+            let missing = gauge.missing_address(block.restocker);
+            if gauge.count > 0 {
+                let red = usize::from(gauge.powered || missing);
+                let lit = if glow > 0.125 { LightCoords::FULL_BRIGHT } else { light };
+                parts[4 + red].push(make_instance(pos, pose.transform(), lit));
+                if glow >= 0.125 {
+                    let glow = (1.0 - 2.0 * (glow - 0.75).powi(2)).clamp(0.0, 1.0);
+                    let color = ((200.0 * glow) as u32) << 24 | 0xFF_FFFF;
+                    shine[red].push(make_instance(pos, pose.transform(), LightCoords::FULL_BRIGHT).with_color(color));
+                }
+            }
+
+            // `renderPath`
+            let mut way = |from: At, bend: i32, reversed: bool, kind: usize, (color, height): (u32, f32)| {
+                let path = core::path(block.layout, from, at, bend, &free);
+                let (mut cx, mut cz) = (0.0, 0.0);
+                for (i, &d) in path.iter().enumerate() {
+                    let step = d.vector().map(|v| v as f32 * 0.5);
+                    if !reversed {
+                        (cx, cz) = (cx + step[0], cz + step[2]);
+                    }
+                    let arrow = if reversed { i == path.len() - 1 } else { i == 0 };
+                    // `get2DDataValue`
+                    let index = |d: Dir| match d {
+                        Dir::South => 0,
+                        Dir::West => 1,
+                        Dir::North => 2,
+                        _ => 3,
+                    };
+                    let shown = index(if reversed { d } else { d.opposite() });
+                    let up = (height + (index(d) % 2) as f32 * 0.125) / 512.0;
+                    let pose = pose.translate([0.25 + cx, up, 0.25 + cz]);
+                    let copy = make_instance(pos, pose.transform(), light).with_color(0xFF00_0000 | color);
+                    parts[6 + 4 * (kind + usize::from(!arrow)) + shown].push(copy);
+                    if reversed {
+                        (cx, cz) = (cx + step[0], cz + step[2]);
+                    }
+                }
+            };
+            let moving = !(missing || gauge.waiting || gauge.satisfied || gauge.powered);
+            let state = (gauge.satisfied, gauge.promised_satisfied, gauge.powered, gauge.waiting);
+            for (from, connection) in &gauge.inputs {
+                let look = core::ingredient_look(gauge.color(block.restocker), state, connection.success, glow);
+                way(*from, connection.bend, false, if moving { 2 } else { 0 }, look);
+            }
+            for (link, (side, connection)) in &gauge.links {
+                let Some(listens) = links.get(link) else { continue };
+                let color = match (*listens, gauge.powered, gauge.count, gauge.satisfied) {
+                    (true, true, ..) | (false, _, 1.., true) => 0xEF0000,
+                    (false, _, 0, _) => 0x888898,
+                    _ => 0x580101,
+                };
+                way(At { pos: *link, slot: *side }, connection.bend, !listens, 0, (color, 0.5));
+            }
+
+            // `FilteringRenderer`
+            let centre = core::center(block.layout, slot).map(|v| v as f32);
+            let slot_at = slot_pose(crate::funnels::Slot { centre, y_rot: y_rot + 180.0, x_rot: -x_rot });
+            let item = gauge.filter.as_ref().and_then(|f| Some((f, names.get(&f.item())?)));
+            if let Some((stack, id)) = item {
+                match models.item_look(id) {
+                    Some(look) => {
+                        let copy = filter_copy(host, models, &look, (id, Some(stack)), pos, slot_at, light);
+                        if let Some(copy) = copy {
+                            let _ = draw.draw_model_instances(look.model, &[copy]);
+                        }
+                    }
+                    None => push_filter_box(&mut quads, pos, slot_at, id),
+                }
+            }
+            if let Some((_, hit)) = aimed.filter(|a| a.0 == pos) {
+                if hit == Some(slot) {
+                    push_slot_corners(&mut quads, pos, slot_at, gauge.filter.is_some());
+                }
+                let most = item.map_or(64, |(s, _)| host.max_stack_size(s.item()).unwrap_or(64));
+                push_slot_label(host, pos, slot_at, gauge.filter.as_ref(), &gauge.label(most), &mut quads);
+            }
+        }
+    }
+    for (model, instances) in models.gauge_parts.iter().zip(&parts) {
+        submit_parts(draw, *model, instances);
+    }
+    for (i, copies) in shine.iter().enumerate() {
+        submit_parts(draw, models.gauge_parts.get(4 + i).copied().flatten(), copies);
+    }
+    if !quads.is_empty() {
+        let _ = draw.quads(&quads);
+    }
+}
+
 const FROGPORT_PARTS: [&str; 4] = ["body", "head", "head_goggles", "tongue"];
 
 /// `ChainConveyorRenderer`, and what the two chain handlers outline.
@@ -3713,7 +3897,7 @@ pub fn draw_chutes(
             if chute.state.hits_slot(side, local) {
                 push_slot_corners(&mut quads, pos, pose, filter.is_some());
             }
-            push_slot_label(host, pos, pose, filter, &chute.count_label(), &mut quads);
+            push_slot_label(host, pos, pose, filter, &[(chute.count_label(), 0xEDEDED)], &mut quads);
         }
     }
     if !quads.is_empty() {
@@ -3957,7 +4141,7 @@ fn draw_targeted_slot(
         push_slot_corners(quads, pos, pose, funnel.filter.is_some());
     }
     let label = funnel.count_label(host, above_belt([pos[0], pos[1] - 1, pos[2]]));
-    push_slot_label(host, pos, pose, funnel.filter.as_ref(), &label, quads);
+    push_slot_label(host, pos, pose, funnel.filter.as_ref(), &[(label, 0xEDEDED)], quads);
 }
 
 /// The amount of `ValueBox.ItemValueBox`.
@@ -3966,14 +4150,15 @@ fn push_slot_label(
     pos: [i32; 3],
     pose: Pose,
     filter: Option<&ItemStack>,
-    label: &str,
+    label: &[(String, u32)],
     quads: &mut Vec<WorldQuad>,
 ) {
-    if label.is_empty() {
+    let count: usize = label.iter().map(|l| l.0.chars().count()).sum();
+    if count == 0 {
         return;
     }
-    let star = label == "*";
-    let width = if star { 4.0 } else { 6.0 * label.len() as f32 };
+    let star = label[0].0 == "*";
+    let width = if star { 4.0 } else { 6.0 * count as f32 };
     let block_item = filter.is_some_and(|f| host.item_block(f.item()).is_some());
     let (mut x, mut y, z, scale) = match (filter, block_item) {
         (None, _) => (17.5 - width - 15.0, -6.0, 7.0 - 2.75, 1.65),
@@ -3984,27 +4169,28 @@ fn push_slot_label(
         x -= 1.0;
         y += 3.0;
     }
-    let mut cells = std::collections::BTreeSet::new();
-    for (i, ch) in label.chars().enumerate() {
+    let mut cells = std::collections::BTreeMap::new();
+    let glyphs = label.iter().flat_map(|(text, color)| text.chars().map(move |c| (c, 0xFF00_0000 | color)));
+    for (i, (ch, color)) in glyphs.enumerate() {
         for (row, bits) in crate::value_settings::glyph_5x7(ch).into_iter().enumerate() {
             for bit in 0..5 {
                 if bits >> (4 - bit) & 1 == 1 {
-                    cells.insert((i as i32 * 6 + bit, row as i32));
+                    cells.insert((i as i32 * 6 + bit, row as i32), color);
                 }
             }
         }
     }
-    let mut outline = std::collections::BTreeSet::new();
-    for &(cx, cy) in &cells {
+    let mut outline = std::collections::BTreeMap::new();
+    for &(cx, cy) in cells.keys() {
         for dx in -1..=1 {
             for dy in -1..=1 {
-                outline.insert((cx + dx, cy + dy));
+                outline.insert((cx + dx, cy + dy), 0xFF33_3333);
             }
         }
     }
     let at = |origin: f32, v: i32| -(origin + v as f32 * scale) / 64.0;
-    for (set, lift, color) in [(&outline, 0.0, 0xFF33_3333), (&cells, 0.3, 0xFFED_EDED)] {
-        for &(cx, cy) in set {
+    for (set, lift) in [(&outline, 0.0), (&cells, 0.3)] {
+        for (&(cx, cy), &color) in set {
             let rect = [at(x, cx), at(y, cy), at(x, cx + 1), at(y, cy + 1)];
             push_slot_rect(quads, pos, pose, rect, -(z + lift) / 64.0, color);
         }

@@ -197,6 +197,8 @@ pub struct Link {
     pub changed: bool,
     /// In its network, which it leaves with its chunk.
     online: bool,
+    /// Powered by a Factory Gauge that has enough.
+    gauge: bool,
 }
 
 impl Link {
@@ -210,6 +212,7 @@ impl Link {
             received: 0,
             changed: false,
             online: false,
+            gauge: false,
         }
     }
 
@@ -328,6 +331,13 @@ impl Redstone {
         if let Some(link) = self.links.get_mut(&pos).filter(|l| l.online != online) {
             link.online = online;
             self.refresh(pos);
+        }
+    }
+
+    /// The caller lets the link tick after it.
+    pub fn set_gauge(&mut self, pos: Pos, powers: bool) {
+        if let Some(link) = self.links.get_mut(&pos) {
+            link.gauge = powers;
         }
     }
 
@@ -638,7 +648,10 @@ struct LinkPart;
 impl LinkPart {
     /// `RedstoneLinkBlock.updateTransmittedSignal`
     fn transmit(level: &mut dyn LevelWriteHost, pos: Pos, text: &str) {
-        let power = level.best_neighbor_signal(pos);
+        let mut power = level.best_neighbor_signal(pos);
+        if redstone().links.get(&pos).is_some_and(|l| l.gauge) {
+            power = 15;
+        }
         if flag(text, "powered") != (power > 0)
             && let Some(new) = level.block_state_id(&set(text, "powered", power > 0))
         {
