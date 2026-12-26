@@ -39,7 +39,7 @@ const TURNING: &[&str] = &[
 
 /// Blocks with `IWrenchable` that only Shift does something to.
 const STILL: &[&str] = &[
-    "large_water_wheel", "nozzle", "mechanical_harvester", "mechanical_plough", "mechanical_roller", "andesite_casing",
+    "large_water_wheel", "chain_conveyor", "nozzle", "mechanical_harvester", "mechanical_plough", "mechanical_roller", "andesite_casing",
     "brass_casing", "copper_casing", "shadow_steel_casing", "refined_radiance_casing", "railway_casing", "metal_girder",
 ];
 
