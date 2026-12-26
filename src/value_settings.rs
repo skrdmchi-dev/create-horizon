@@ -56,6 +56,9 @@ impl Setting {
         if board == Board::Actuator {
             return crate::actuators::MODES[self.value.clamp(0, 2) as usize].1.to_owned();
         }
+        if let Board::Chassis { .. } = board {
+            return (self.value + 1).to_string();
+        }
         if board == Board::Valve {
             return format!("{}°", self.value.max(1));
         }
@@ -113,6 +116,8 @@ pub enum Board {
     Interval,
     /// `ValveHandleScrollValueBehaviour.createBoard`
     Valve,
+    /// `ChassisScrollValueBehaviour.createBoard`, whose values start at one.
+    Chassis { radial: bool },
     /// `FactoryPanelBehaviour.createBoard`
     Gauge,
     /// `TableClothFilteringBehaviour.createBoard`
@@ -130,6 +135,7 @@ impl Board {
             Self::Bearing | Self::Actuator => "Movement Mode",
             Self::Interval => "Redstone Interval",
             Self::Valve => "Rotation when used",
+            Self::Chassis { radial } => crate::chassis::label(radial),
             Self::Gauge => "Target Amount in Storage",
             Self::Price => "Price per Order",
         }
@@ -141,6 +147,7 @@ impl Board {
             Self::Tunnel | Self::Arm | Self::Windmill | Self::Bearing | Self::Actuator => &["Select"],
             Self::Interval => &["Ticks", "Seconds", "Minutes"],
             Self::Valve => &["\u{27F3}", "\u{27F2}"],
+            Self::Chassis { .. } => &["Distance"],
             Self::Gauge => &["Items", "Stacks"],
             Self::Price => &["Amount"],
             _ => &["↺", "↻"],
@@ -161,6 +168,7 @@ impl Board {
             Self::Bearing | Self::Actuator => 2,
             Self::Interval => 60,
             Self::Valve => 180,
+            Self::Chassis { .. } => 15,
             Self::Gauge | Self::Price => 100,
             _ => 256,
         }
@@ -169,7 +177,7 @@ impl Board {
     pub fn milestone(self) -> i32 {
         match self {
             Self::Filter { .. } => 16,
-            Self::Tunnel | Self::Arm | Self::Windmill | Self::Bearing | Self::Actuator => 1,
+            Self::Tunnel | Self::Arm | Self::Windmill | Self::Bearing | Self::Actuator | Self::Chassis { .. } => 1,
             Self::Valve => 45,
             Self::Interval | Self::Gauge | Self::Price => 10,
             _ => 32,
@@ -190,7 +198,7 @@ impl Board {
 
     /// The lowest value the board can be left on.
     fn min(self) -> i32 {
-        i32::from(!self.icons() && self != Self::Gauge)
+        i32::from(!self.icons() && self != Self::Gauge && !matches!(self, Self::Chassis { .. }))
     }
 
     /// `ValueSettingsScreen.mouseScrolled` for the filter and tunnel boards.

@@ -308,6 +308,10 @@ pub fn click_client(host: &mut dyn ClientHost, key: InteractionKey) -> bool {
     let Some(player) = host.local_player().filter(|p| p.may_build(host).unwrap_or(false)) else {
         return false;
     };
+    // `useItemOn` of a chassis comes first.
+    if key == InteractionKey::Use && crate::chassis::takes_glue(host) {
+        return false;
+    }
     let target = looking_at(host);
     let sneaks = sneaking(host);
     let uuid = player.uuid();
@@ -365,7 +369,7 @@ pub fn click_client(host: &mut dyn ClientHost, key: InteractionKey) -> bool {
 }
 
 /// `SuperGlueItem.spawnParticles` for a full block.
-fn slime_crumbs(host: &mut dyn ClientHost, pos: Pos, side: Dir) {
+pub fn slime_crumbs(host: &mut dyn ClientHost, pos: Pos, side: Dir) {
     let Some(options) = crate::make_stack(host, "minecraft:slime_ball", 1)
         .and_then(|ball| host.item_particle_options(&ball))
     else {

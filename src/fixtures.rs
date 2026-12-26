@@ -472,7 +472,7 @@ fn turn_to(from: f32, to: f32) -> f32 {
     (to - from + 180.0).rem_euclid(360.0) - 180.0
 }
 
-fn play(host: &dyn ClientHost, pos: Pos, sound: &str, volume: f32, pitch: f32) {
+pub fn play(host: &dyn ClientHost, pos: Pos, sound: &str, volume: f32, pitch: f32) {
     let at = pos.map(|v| f64::from(v) + 0.5);
     let _ = host.play_local_sound(&SoundPlay::at(sound, SoundSource::Blocks, at).with_volume(volume).with_pitch(pitch), 0);
 }

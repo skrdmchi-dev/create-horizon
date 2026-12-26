@@ -228,7 +228,7 @@ const STOCK_PARTS: [&str; 3] =
 
 pub fn belt_model_ids() -> Vec<String> {
     let mut ids = vec!["create:block/belt_pulley".to_owned()];
-    ids.extend(ARM_PARTS.iter().chain(&ARM_MODES).chain(&PACKAGER_PARTS).chain(&WINDMILL_MODELS).chain(&STEAM_PARTS).chain(&ROPE_MODELS).chain(&WHISTLE_MOUTHS).chain(&STOCK_PARTS).chain(&crate::fixtures::MODELS).chain(&crate::sliding_doors::MODELS).chain(&[DIODE_INDICATOR]).map(|id| (*id).to_owned()));
+    ids.extend(ARM_PARTS.iter().chain(&ARM_MODES).chain(&PACKAGER_PARTS).chain(&WINDMILL_MODELS).chain(&STEAM_PARTS).chain(&ROPE_MODELS).chain(&WHISTLE_MOUTHS).chain(&STOCK_PARTS).chain(&crate::fixtures::MODELS).chain(&crate::sliding_doors::MODELS).chain(&[crate::sticker::MODEL]).chain(&[DIODE_INDICATOR]).map(|id| (*id).to_owned()));
     ids.extend(crate::bells::model_ids());
     ids.extend(crate::valves::model_ids());
     ids.push(crate::turntables::MODEL.to_owned());
@@ -465,6 +465,7 @@ impl CreateModels {
         crate::keepers::set_model(self.stock_parts[2]);
         crate::fixtures::resolve(get);
         crate::sliding_doors::resolve(get);
+        crate::sticker::resolve(get);
         crate::bells::resolve(get);
         self.valves = crate::valves::model_ids().iter().map(|id| get(id)).collect();
         self.turntable = get(crate::turntables::MODEL);
@@ -3703,6 +3704,13 @@ pub fn draw_redstone(
             && let Some((pos, diode)) = diodes.iter().find(|(p, _)| *p == [pos.x, pos.y, pos.z])
         {
             push_value_text(&mut quads, *pos, slot_pose(diode.slot()), &diode.label(), 0xFF59_2424);
+        }
+        for (i, (pos, side, label, aimed)) in crate::chassis::shown(host).into_iter().enumerate() {
+            let pose = slot_pose(crate::chassis::slot(side));
+            push_value_text(&mut quads, pos, pose, &label, 0xFFED_EDED);
+            if aimed && i == 0 {
+                push_slot_corners(&mut quads, pos, pose, true);
+            }
         }
         if let Some((pos, facing)) = crate::valves::shown(host) {
             let (pose, label) = (slot_pose(crate::valves::slot(facing)), crate::valves::get(pos).label());

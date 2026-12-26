@@ -13,6 +13,8 @@ pub enum Slot {
     Cluster,
     /// What a Display Link in hand points at.
     Link,
+    /// What a chassis takes along.
+    Chassis,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -11,8 +11,10 @@ mod belts;
 mod brackets;
 mod chute_hooks;
 mod chutes;
+mod chassis;
 mod copycats;
 mod sliding_doors;
+mod sticker;
 mod crafter_hooks;
 mod deployer_hooks;
 mod deployer_recipes;
@@ -280,6 +282,8 @@ impl CreateState {
         bells::forget_world();
         valves::forget_world();
         copycats::forget_world();
+        chassis::forget_world();
+        sticker::forget_world();
         sliding_doors::forget_world();
         self.placing_vaults.clear();
         self.landings.clear();
@@ -372,6 +376,8 @@ impl CreateState {
         } else if panel.board == value_settings::Board::Valve {
             let change = funnel_hooks::FilterChange::Valve(panel.hovered.row, panel.hovered.value);
             self.pending_filters.push((panel.pos, change));
+        } else if let value_settings::Board::Chassis { .. } = panel.board {
+            chassis::set(panel.pos, panel.hovered.value);
         } else if panel.board == value_settings::Board::Price {
             let change = funnel_hooks::FilterChange::Price(panel.hovered.value.max(1) as u32);
             self.pending_filters.push((panel.pos, change));
@@ -2012,6 +2018,8 @@ impl Hooks for CreateMod {
         bells::register(registrar);
         contacts::register(registrar);
         copycats::register(registrar);
+        chassis::register(registrar);
+        sticker::register(registrar);
         sliding_doors::register(registrar);
         seats::register(registrar);
         nixie::register(registrar);
@@ -2592,6 +2600,11 @@ impl Hooks for CreateMod {
         whistles::client_tick(host);
         belt_hooks::connector_preview(host);
         glue::client_tick(host);
+        let board = state().lock().ok().and_then(|st| {
+            let panel = st.value_ui.panel.as_ref()?;
+            matches!(panel.board, value_settings::Board::Chassis { .. }).then_some((panel.pos, panel.hovered.value))
+        });
+        chassis::client_tick(host, board);
         gearshifts::client_tick(host);
         threshold_screen::client_tick(host);
         link_screen::client_tick(host);
@@ -2673,6 +2686,7 @@ impl Hooks for CreateMod {
                 .or_else(|| steam_hooks::aimed_slot(host).map(|(pos, ..)| pos))
                 .or(aimed_gauge.map(|at| at.pos))
                 .or_else(|| valves::aimed(host))
+                .or_else(|| chassis::aimed(host))
                 .or_else(|| cloths::aimed(host))
                 .or_else(|| match redstone::aimed(host)? {
                     redstone::Aimed::Interval(pos) => Some(pos),
@@ -2687,6 +2701,9 @@ impl Hooks for CreateMod {
             None
         };
 
+        let aimed_chassis = aimed_filter
+            .and_then(|pos| chassis::setting(host, pos))
+            .map(|(radial, value)| (value_settings::Board::Chassis { radial }, 0, value));
         let mut open_screen = false;
         let mut close_screen = false;
         let mut flame_spawns: Vec<([f64; 3], [f64; 3], bool)> = Vec::new();
@@ -2847,7 +2864,8 @@ impl Hooks for CreateMod {
                         .or_else(|| {
                             let cloth = st.cloths.all.get(&pos).filter(|c| c.price.is_some())?;
                             Some((value_settings::Board::Price, 0, cloth.amount as i32))
-                        });
+                        })
+                        .or(aimed_chassis);
                     if !use_down {
                         if held_gauge.is_some() {
                             st.gauges.client.short = held_gauge;
@@ -3132,6 +3150,7 @@ impl Hooks for CreateMod {
                     | value_settings::Board::Interval
                     | value_settings::Board::Valve
                     | value_settings::Board::Gauge
+                    | value_settings::Board::Chassis { .. }
             ) {
                 panel.hovered = panel.board.scrolled(panel.hovered, dy > 0.0, shift);
                 panel.cursor_moved = false;
@@ -3334,6 +3353,9 @@ impl Hooks for CreateMod {
                 value_settings::draw_hover_tip(event.draw, &["Redstone Interval", "Click and hold to edit"]);
             }
             None => {}
+        }
+        if let Some((radial, _)) = chassis::aimed(host).and_then(|pos| chassis::setting(host, pos)) {
+            value_settings::draw_hover_tip(event.draw, &[chassis::label(radial), "Click and hold to edit"]);
         }
         if valves::aimed(host).is_some() {
             value_settings::draw_hover_tip(event.draw, &["Rotation when used", "Click and hold to edit"]);
@@ -4057,6 +4079,21 @@ impl Hooks for CreateMod {
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
+            if chassis::is(parsed.id) && let Some(level) = client.client_session().client_level() {
+                let aim = chassis::Aim { held: held_id.as_deref(), sneaking, side: click_face, hit: click_point };
+                if let Some(click) = chassis::classify(client, level, event.click.pos, &state_str, aim) {
+                    match click {
+                        chassis::Click::Slot => {
+                            if let Ok(mut st) = state().lock() {
+                                st.value_ui.filter_hold.get_or_insert((event.click.pos, 0));
+                            }
+                        }
+                        chassis::Click::Become(_) => actuators::show_slime(client, click_point),
+                    }
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
+            }
             if copycats::is(parsed.id) && let Some(level) = client.client_session().client_level() {
                 let aim = copycats::Aim {
                     sneaking,
@@ -4570,6 +4607,19 @@ impl Hooks for CreateMod {
             *event.cancellation_result = InteractionResult::Success;
             return Flow::Cancel;
         }
+        if chassis::is(&block_id) {
+            let aim = chassis::Aim {
+                held: held_id.as_deref(),
+                sneaking,
+                side: click_face,
+                hit: click_point,
+            };
+            if let Some(click) = chassis::classify(server, level, pos, &state_str, aim) {
+                chassis::click_server(server, level, pos, &state_str, event.click.player, click);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+        }
         if copycats::is(&block_id) {
             let rotation = server.player(event.click.player).and_then(|p| p.entity().rotation(server));
             let aim = copycats::Aim {
@@ -4961,6 +5011,8 @@ impl Hooks for CreateMod {
             bells::tick(host, event.level);
             contacts::tick(host, event.level);
             copycats::tick(host, event.level);
+            chassis::tick(host, event.level);
+            sticker::tick(host, event.level);
             valves::tick(host, event.level);
             turntables::tick(host, event.level);
             seats::tick(host, event.level);

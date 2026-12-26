@@ -494,6 +494,10 @@ impl<'a> View<'a> {
         Self { st: Some(st), ..Self::new(host, level, &st.storage.glue) }
     }
 
+    pub fn world(&self) -> (&'a dyn Host, LevelRef) {
+        (self.host, self.level)
+    }
+
     pub fn text(&self, pos: Pos) -> Option<String> {
         self.at(pos).map(|(_, text)| text)
     }
@@ -720,9 +724,19 @@ impl CaptureView for View<'_> {
         found.is_some()
     }
 
-    fn expand(&self, pos: Pos, _: Option<Dir>) -> Result<Vec<Pos>, CaptureError> {
-        Ok(self.text(pos).map(|text| self.taken_along(pos, &text)).unwrap_or_default())
+    fn expand(&self, pos: Pos, forced: Option<Dir>) -> Result<Vec<Pos>, CaptureError> {
+        let Some(text) = self.text(pos) else { return Ok(Vec::new()) };
+        if crate::chassis::is(id_of(&text)) {
+            return crate::chassis::taken_along(self, pos, &text, forced);
+        }
+        Ok(self.taken_along(pos, &text))
     }
+}
+
+/// `SuperGlueEntity.isValidFace`: whether something can hold on to that side of what is there.
+pub fn holds_on(view: &View, pos: Pos, side: Dir) -> bool {
+    let next = view.text(pos).unwrap_or_default();
+    attached(&next, side) || view.moves(pos) && !unsupported(&next, is_brittle(view.host, &next), side)
 }
 
 /// A structure ready to move.
@@ -1096,6 +1110,9 @@ fn land(host: &mut dyn ServerHost, level: LevelRef, mut landing: Landing) {
         let id = id_of(&text);
         if crate::sliding_doors::is(id) && prop(&text, "half") == Some("lower") {
             crate::sliding_doors::ask(pos);
+        }
+        if id == crate::sticker::ID {
+            crate::sticker::ask(pos);
         }
         if upended && (id.ends_with("_door") || matches!(id, "create:rope" | "create:pulley_magnet")) {
             let _ = level.destroy_block(host, pos, true, None, false);
@@ -1686,6 +1703,9 @@ pub fn draw_body(host: &dyn ClientHost, pos: Pos, body: &Body, partial: f32, dra
             crate::copycats::draw_held(host, cell, &held.state, held.data.as_ref(), draw);
         } else {
             draw.block(key, &properties);
+            if id_of(&held.state) == crate::sticker::ID {
+                crate::sticker::draw_held(&held.state, draw);
+            }
         }
         draw.pop();
     }
