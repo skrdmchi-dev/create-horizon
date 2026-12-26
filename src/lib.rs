@@ -12,6 +12,7 @@ mod brackets;
 mod chute_hooks;
 mod chutes;
 mod copycats;
+mod sliding_doors;
 mod crafter_hooks;
 mod deployer_hooks;
 mod deployer_recipes;
@@ -280,6 +281,7 @@ impl CreateState {
         bells::forget_world();
         valves::forget_world();
         copycats::forget_world();
+        sliding_doors::forget_world();
         self.placing_vaults.clear();
         self.landings.clear();
         self.ghosts.clear();
@@ -2012,6 +2014,7 @@ impl Hooks for CreateMod {
         bells::register(registrar);
         contacts::register(registrar);
         copycats::register(registrar);
+        sliding_doors::register(registrar);
         seats::register(registrar);
         nixie::register(registrar);
         boards::register(registrar);
@@ -4054,6 +4057,10 @@ impl Hooks for CreateMod {
                 }
             }
 
+            if sliding_doors::classify(&state_str, held_id.as_deref(), sneaking) {
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
             if copycats::is(parsed.id) && let Some(level) = client.client_session().client_level() {
                 let aim = copycats::Aim {
                     sneaking,
@@ -4562,6 +4569,11 @@ impl Hooks for CreateMod {
             }
         }
 
+        if sliding_doors::classify(&state_str, held_id.as_deref(), sneaking) {
+            sliding_doors::click_server(server, level, pos, &state_str);
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
+        }
         if copycats::is(&block_id) {
             let rotation = server.player(event.click.player).and_then(|p| p.entity().rotation(server));
             let aim = copycats::Aim {

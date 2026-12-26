@@ -228,7 +228,7 @@ const STOCK_PARTS: [&str; 3] =
 
 pub fn belt_model_ids() -> Vec<String> {
     let mut ids = vec!["create:block/belt_pulley".to_owned()];
-    ids.extend(ARM_PARTS.iter().chain(&ARM_MODES).chain(&PACKAGER_PARTS).chain(&WINDMILL_MODELS).chain(&STEAM_PARTS).chain(&ROPE_MODELS).chain(&WHISTLE_MOUTHS).chain(&STOCK_PARTS).chain(&crate::fixtures::MODELS).chain(&[DIODE_INDICATOR]).map(|id| (*id).to_owned()));
+    ids.extend(ARM_PARTS.iter().chain(&ARM_MODES).chain(&PACKAGER_PARTS).chain(&WINDMILL_MODELS).chain(&STEAM_PARTS).chain(&ROPE_MODELS).chain(&WHISTLE_MOUTHS).chain(&STOCK_PARTS).chain(&crate::fixtures::MODELS).chain(&crate::sliding_doors::MODELS).chain(&[DIODE_INDICATOR]).map(|id| (*id).to_owned()));
     ids.extend(crate::bells::model_ids());
     ids.extend(crate::valves::model_ids());
     ids.push(crate::turntables::MODEL.to_owned());
@@ -464,6 +464,7 @@ impl CreateModels {
         self.stock_parts = STOCK_PARTS.map(get);
         crate::keepers::set_model(self.stock_parts[2]);
         crate::fixtures::resolve(get);
+        crate::sliding_doors::resolve(get);
         crate::bells::resolve(get);
         self.valves = crate::valves::model_ids().iter().map(|id| get(id)).collect();
         self.turntable = get(crate::turntables::MODEL);

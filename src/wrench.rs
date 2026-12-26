@@ -83,7 +83,7 @@ pub fn classify(state: &str, held: Option<&str>, sneaking: bool, pickup: impl Fn
     let dyed = undyed(name).is_some_and(|n| matches!(n, "valve_handle" | "sail" | "postbox" | "table_cloth" | "nixie_tube"));
     let turning = dyed || TURNING.contains(&name);
     if !turning && !STILL.contains(&name) {
-        return (sneaking && pickup()).then_some(Click::PickUp);
+        return (sneaking && (crate::sliding_doors::is(crate::observers::id_of(state)) || pickup())).then_some(Click::PickUp);
     }
     Some(match (sneaking, turning) {
         (true, _) if name.contains("_encased_") => Click::Uncase,
