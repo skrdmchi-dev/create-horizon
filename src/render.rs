@@ -75,6 +75,7 @@ pub struct CreateModels {
     diode_indicator: Option<ModelRef>,
     steam_parts: [Option<ModelRef>; 6],
     steam_jets: Vec<Option<ModelRef>>,
+    whistle_mouths: [Option<ModelRef>; 3],
     pub crafter_lid: Option<ModelRef>,
     pub crafter_arrow: Option<ModelRef>,
     pub crafter_belt_frame: Option<ModelRef>,
@@ -181,6 +182,12 @@ const STEAM_PARTS: [&str; 6] = [
     "create:block/steam_engine/gauge_dial",
     "create:block/powered_shaft",
 ];
+/// In the order of `WhistleSize`.
+const WHISTLE_MOUTHS: [&str; 3] = [
+    "create:block/steam_whistle/small_mouth",
+    "create:block/steam_whistle/medium_mouth",
+    "create:block/steam_whistle/large_mouth",
+];
 const DIODE_INDICATOR: &str = "create:block/diodes/indicator";
 /// The tray, and the hatch when it is shut and open.
 const PACKAGER_PARTS: [&str; 3] =
@@ -194,7 +201,7 @@ const ARM_MODES: [&str; 3] = [
 /// Every belt model to register: the still originals, then the generated scroll steps.
 pub fn belt_model_ids() -> Vec<String> {
     let mut ids = vec!["create:block/belt_pulley".to_owned()];
-    ids.extend(ARM_PARTS.iter().chain(&ARM_MODES).chain(&PACKAGER_PARTS).chain(&WINDMILL_MODELS).chain(&STEAM_PARTS).chain(&[DIODE_INDICATOR]).map(|id| (*id).to_owned()));
+    ids.extend(ARM_PARTS.iter().chain(&ARM_MODES).chain(&PACKAGER_PARTS).chain(&WINDMILL_MODELS).chain(&STEAM_PARTS).chain(&WHISTLE_MOUTHS).chain(&[DIODE_INDICATOR]).map(|id| (*id).to_owned()));
     ids.extend((0..crate::steam_hooks::JET_FRAMES).map(|n| format!("create:block/steam_jet/{n}")));
     for part in BELT_PARTS {
         ids.push(format!("create:block/belt/{part}"));
@@ -456,6 +463,7 @@ impl CreateModels {
         self.glue_face = get(WINDMILL_MODELS[9]);
         self.diode_indicator = get(DIODE_INDICATOR);
         self.steam_parts = STEAM_PARTS.map(get);
+        self.whistle_mouths = WHISTLE_MOUTHS.map(get);
         self.steam_jets =
             (0..crate::steam_hooks::JET_FRAMES).map(|n| get(&format!("create:block/steam_jet/{n}"))).collect();
         self.sails = [get(WINDMILL_MODELS[3]), get(WINDMILL_MODELS[4])];
@@ -2594,6 +2602,17 @@ pub fn draw_steam(
         }
     }
     for (model, instances) in models.steam_parts.into_iter().zip(&parts) {
+        submit_parts(draw, model, instances);
+    }
+    let mut mouths: [Vec<ModelInstance>; 3] = Default::default();
+    for (&pos, whistle) in storage.steam.whistles.iter().filter(|(p, _)| near(**p)) {
+        let pose = Pose::IDENTITY
+            .translate([0.5; 3])
+            .rotate(Axis::Y, crate::funnels::horizontal_angle(whistle.layout.facing))
+            .translate([-0.5, -0.5 + whistle.lift(time, partial), -0.5]);
+        mouths[whistle.layout.size].push(make_instance(pos, pose.transform(), sample_light(host, level, pos)));
+    }
+    for (model, instances) in models.whistle_mouths.into_iter().zip(&mouths) {
         submit_parts(draw, model, instances);
     }
     for jet in &storage.steam.jets {

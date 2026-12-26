@@ -4,13 +4,13 @@
 param(
     [Parameter(Mandatory)][string]$Build,
     [string]$Tag = "after",
-    [ValidateSet("", "engine")][string]$Part = "",
+    [ValidateSet("", "engine", "whistle", "sound")][string]$Part = "",
     [string]$Version = "nightly-2026-12-20-c666da0"
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "steam-verify\$Tag"
-$parts = @("engine")
+$parts = @("engine", "whistle", "sound")
 if (-not $Part) {
     $children = foreach ($p in $parts) {
         Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $Build -Tag $Tag -Part $p"
@@ -185,9 +185,69 @@ try {
         Do-Ctl setblock 1 122 2 "create:cogwheel[axis=x]"; Do-Ctl setblock 0 122 2 "create:creative_motor[facing=east]"
         Do-Ctl wait 160; Shot "09_pump"; Do-Ctl wait 7; Shot "10_pump"; State "the pump" "facing=east" 1 121 2
     }
+
+    if ($Part -eq "whistle") {
+        # Whistles need heat, no water. One by hand on the side, one on top, and one of each size on a second tank.
+        Do-Ctl fill 2 121 2 3 122 3 create:fluid_tank; Do-Ctl fill 2 120 2 3 120 3 minecraft:magma_block
+        Do-Ctl fill 8 120 3 12 120 3 minecraft:magma_block; Do-Ctl fill 8 121 3 12 121 3 create:fluid_tank
+        Do-Ctl wait 20; Stand 3.5 121 6.5
+        Hold "create:steam_whistle" 3; Click 2.5 121.5 3.99; State "it is on the side" "steam_whistle\[facing=north,powered=false,size=medium,wall=true" 2 121 4
+        Stand 0.5 123 5.5; Do-Ctl look-at 3.5 123.0 2.5; Start-Sleep -Milliseconds 250; Do-Ctl mouse right click; Do-Ctl wait 3
+        State "one on top" "steam_whistle\[.*size=medium,wall=false" 3 123 2
+        foreach ($n in 1..3) { Click 3.5 123.5 2.5 }
+        State "three more make it longer" "shape=double_connected,size=medium" 3 124 2; State "by one and a half" "shape=single,size=medium" 3 125 2
+        Hold "create:wrench" 1; Click 3.5 123.5 2.5; State "the wrench makes it large" "size=large" 3 123 2; State "all of it" "size=large" 3 125 2
+        Do-Ctl select 9; Do-Ctl command "clear @s"; Do-Ctl command "item replace entity @s armor.head with create:goggles"
+        $n = 8; foreach ($size in "small", "medium", "large") { Do-Ctl setblock $n 122 3 "create:steam_whistle[facing=north,powered=false,size=$size,wall=false]"; $n += 2 }
+        Stand 6.5 121 7.5; Do-Ctl look-at 3.5 123.5 2.5; Do-Ctl wait 15; Quiet; Shot "01_quiet"
+        Do-Ctl setblock 3 123 1 minecraft:redstone_block; Do-Ctl setblock 1 121 4 minecraft:redstone_block
+        foreach ($x in 9, 11) { Do-Ctl setblock $x 122 3 minecraft:redstone_block }
+        Do-Ctl wait 3; State "redstone reaches it" "powered=true" 3 123 2
+        foreach ($n in 1..5) { Do-Ctl wait 3; Shot "02_blows_$n" }
+        Stand 10.5 121 7.5; Do-Ctl look-at 10.5 122.3 3.5; foreach ($n in 1..3) { Do-Ctl wait 3; Shot "03_sizes_$n" }
+        Stand 6.5 121 7.5; Do-Ctl look-at 3.5 123.5 2.5; Do-Ctl wait 10; Shot "04_goggles"
+        Do-Ctl look-at 3.98 121.7 3.6; Do-Ctl wait 10; Shot "05_boiler"
+        Do-Ctl setblock 3 123 1 minecraft:air; Do-Ctl wait 10; State "and off again" "powered=false" 3 123 2; Shot "06_off"
+        Restart; State "it is still there" "size=large" 3 123 2; Stand 6.5 121 7.5; Do-Ctl look-at 3.5 123.5 2.5; Do-Ctl wait 40; Shot "07_after_restart"
+        # What it sits on goes, and so does it, with its extensions.
+        Do-Ctl setblock 3 125 2 minecraft:air; Do-Ctl wait 3; State "shorter" "shape=double,size=large" 3 124 2
+        Do-Ctl setblock 3 122 2 minecraft:air; Do-Ctl wait 5; State "gone with its tank" "minecraft:air" 3 123 2; State "and the extension" "minecraft:air" 3 124 2
+        Do-Ctl setblock 3 121 4 "create:steam_engine[face=wall,facing=south]"; Do-Ctl wait 3; State "an engine" "steam_engine" 3 121 4
+        Do-Ctl setblock 3 121 3 minecraft:air; Do-Ctl wait 5; State "goes with its tank too" "minecraft:air" 3 121 4; Shot "08_gone"
+    }
+
+    if ($Part -eq "sound") {
+        # Muted in the Windows mixer, which the game's own recording does not notice. Only then is it turned up.
+        function Mixer { $id = (Get-CimInstance Win32_Process -Filter "Name='horizon-client.exe'" | Where-Object { $_.CommandLine -like "*$run*" }).ProcessId
+            powershell -ExecutionPolicy Bypass -File "$PSScriptRoot\mute_game.ps1" -Id $id @args }
+        $muted = Mixer; Note "mixer: $muted"
+        if ($muted -notmatch "^muted [1-9]") { throw "The game could not be muted, so its sound stays off" }
+        foreach ($group in "music", "ambient", "weather") { Do-Ctl options-set "soundCategory_$group" 0 }
+        Do-Ctl options-set soundCategory_master 1
+        Get-ChildItem $out -Filter *.wav | Remove-Item
+        function Record($name, [scriptblock]$what) { Do-Ctl audio record start (Join-Path $out "$name.wav"); & $what; Note ("recorded ${name}: " + (Ctl audio record stop).Trim()) }
+        Do-Ctl fill 2 121 2 3 122 3 create:fluid_tank; Do-Ctl fill 2 120 2 3 120 3 minecraft:magma_block
+        Do-Ctl wait 20; Stand 5.5 121 5.5
+        $x = "create:steam_whistle_extension"
+        # Size, extensions, and by how many semitones they lower it.
+        foreach ($t in @("small", @(), 0), @("medium", @(), 0), @("large", @(), 0), @("medium", @("single"), 1), @("medium", @("double_connected", "single"), 3)) {
+            Do-Ctl setblock 3 123 2 "create:steam_whistle[facing=north,powered=false,size=$($t[0]),wall=false]"
+            $y = 124; foreach ($shape in $t[1]) { Do-Ctl setblock 3 $y 2 "$x[shape=$shape,size=$($t[0])]"; $y++ }
+            Do-Ctl wait 10
+            # Longer than the 3 seconds after which it starts over.
+            Record "whistle_$($t[0])_$($t[2])" { Do-Ctl wait 10; Do-Ctl setblock 4 123 2 minecraft:redstone_block; Do-Ctl wait 80; Do-Ctl setblock 4 123 2 minecraft:air; Do-Ctl wait 25 }
+            Do-Ctl setblock 3 123 2 minecraft:air; Do-Ctl wait 10
+        }
+        Do-Ctl setblock 2 121 4 "create:steam_engine[face=wall,facing=south]"; Do-Ctl setblock 2 121 6 "create:shaft[axis=x]"; Do-Ctl wait 10
+        Hold "minecraft:water_bucket" 1; Stand 6.5 121 5.5
+        foreach ($n in 1..12) { Do-Ctl look-at 3.98 121.5 3.5; Do-Ctl mouse right click; Do-Ctl wait 6 }
+        Record "engine" { Do-Ctl wait 200 }; Shot "01_engine"
+        Do-Ctl options-set soundCategory_master 0; Do-Ctl wait 5; Note "mixer: $(Mixer -Undo)"
+    }
 }
 catch { Note "FAILED: $_" }
 finally {
+    if ($Part -eq "sound") { Do-Ctl options-set soundCategory_master 0; if ($muted) { Note "mixer: $(Mixer -Undo)" } }
     Do-Ctl quit
     Start-Sleep -Seconds 2
     Remove-Item -Recurse -Force "$run\saves\$world", "$env:HORIZON_HOME\saves\$world" -ErrorAction SilentlyContinue
