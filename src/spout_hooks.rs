@@ -7,6 +7,7 @@ use mod_api::{
     Overlay, ServerHost, SoundSource, SupportType, WorldDrawContext,
 };
 
+use crate::sequenced::{Next, fills};
 use crate::basin_hooks::{can_be_filled, emptied, filled};
 use crate::belt_hooks::{self, BeltRandom, block_string, to_stack};
 use crate::engine::placement::Direction as Dir;
@@ -138,21 +139,38 @@ enum Serve {
     Hold,
     Start,
     /// The item turned into this one.
-    Made(&'static str),
+    Made(Made),
 }
 
-/// `onItemReceived` and, once `holding`, `whenItemHeld`.
-fn serve(spout: &mut SpoutState, item: &HeldItem, holding: bool) -> Serve {
+enum Made {
+    Item(&'static str),
+    Step(Next),
+}
+
+impl Made {
+    fn item(self, host: &dyn Host, random: &mut BeltRandom) -> Option<HeldItem> {
+        match self {
+            Self::Item(id) => Some(HeldItem::new(id, 1)),
+            Self::Step(next) => next.made(host, random),
+        }
+    }
+}
+
+type Filling = (Next, &'static str, u32);
+
+/// `onItemReceived` and, once `holding`, `whenItemHeld`. `step` is the item's next one in an assembly.
+fn serve(spout: &mut SpoutState, item: &HeldItem, step: Option<Filling>, holding: bool) -> Serve {
     if holding && !matches!(spout.processing_ticks, -1 | 5) {
         return Serve::Hold;
     }
-    if !can_be_filled(&item.item_id) {
+    if !can_be_filled(&item.item_id) && step.is_none() {
         return Serve::Pass;
     }
     let Some((fluid, there)) = spout.tank.fluid.clone().filter(|f| f.1 > 0) else {
         return Serve::Hold;
     };
-    let Some((made, amount)) = filled(&item.item_id, &fluid) else {
+    let step = step.filter(|s| s.1 == fluid).map(|s| (Made::Step(s.0), s.2));
+    let Some((made, amount)) = step.or_else(|| filled(&item.item_id, &fluid).map(|f| (Made::Item(f.0), f.1))) else {
         return Serve::Pass;
     };
     if !holding || amount > there {
@@ -203,7 +221,7 @@ pub fn on_belt(
     holding: bool,
 ) -> Option<ProcessingUpdate<ItemStack>> {
     let held = HeldItem::of(host, &item.stack.payload).with_count(item.stack.count);
-    let made = match serve(storage.spouts.get_mut(&pos)?, &held, holding) {
+    let made = match serve(storage.spouts.get_mut(&pos)?, &held, fills(host, &held), holding) {
         Serve::Pass => return Some(ProcessingResult::Pass.into()),
         Serve::Hold => return Some(ProcessingResult::Hold.into()),
         Serve::Start => {
@@ -212,7 +230,7 @@ pub fn on_belt(
         }
         Serve::Made(made) => made,
     };
-    let stack = crate::make_stack(host, made, 1).and_then(|s| to_stack(host, &s));
+    let stack = made.item(host, random).and_then(|m| m.stack(host)).and_then(|s| to_stack(host, &s));
     let Some(stack) = stack else { return Some(ProcessingResult::Hold.into()) };
     item.clear_fan_processing();
     let mut output = item.source_copy();
@@ -299,17 +317,17 @@ fn tick_spout(host: &dyn Host, level: LevelRef, st: &mut CreateState, pos: Pos, 
     let ready = st.storage.depot_ready(under) && !blocked(host, level, add(under, [0, 1, 0]));
     let item = st.storage.depots.get(&under).filter(|h| ready && h.count > 0).cloned();
     let Some(spout) = st.storage.spouts.get_mut(&pos) else { return };
-    match item.map(|i| serve(spout, &i, spout.holds_depot)) {
+    match item.map(|i| serve(spout, &i, fills(host, &i), spout.holds_depot)) {
         None | Some(Serve::Pass) => spout.holds_depot = false,
         Some(Serve::Hold) => spout.holds_depot = true,
         Some(Serve::Start) => spouting_sound(&mut st.storage, &mut st.belt_random, pos),
-        Some(Serve::Made(made)) => {
-            let stack = crate::make_stack(host, made, 1);
+        Some(Serve::Made(made)) => if let Some(made) = made.item(host, &mut st.belt_random) {
+            let stack = crate::make_stack(host, &made.item_id, 1);
             let maximum = stack.and_then(|s| host.max_stack_size(s.item())).unwrap_or(64);
             let angle = st.storage.depot_slides.get(&under).map_or(180, |s| s.angle);
-            if st.storage.convert_one(under, HeldItem::new(made, 1), maximum, angle) > 0 {
+            if st.storage.convert_one(under, made.clone(), maximum, angle) > 0 {
                 let at = under.map(|v| f64::from(v) + 0.5);
-                writes.ejected.push((HeldItem::new(made, 1), [at[0], at[1] + 0.5, at[2]], [0.0; 3]));
+                writes.ejected.push((made, [at[0], at[1] + 0.5, at[2]], [0.0; 3]));
             }
         }
     }
@@ -619,20 +637,20 @@ mod tests {
     fn a_spout_holds_fills_and_lets_go() {
         let bucket = HeldItem::new("minecraft:bucket", 1);
         let mut s = spout("minecraft:water", 999);
-        assert!(matches!(serve(&mut s, &bucket, false), Serve::Hold));
-        assert!(matches!(serve(&mut s, &bucket, true), Serve::Hold));
+        assert!(matches!(serve(&mut s, &bucket, None, false), Serve::Hold));
+        assert!(matches!(serve(&mut s, &bucket, None, true), Serve::Hold));
         s.tank.fluid = Some(("minecraft:water".into(), 1000));
-        assert!(matches!(serve(&mut s, &bucket, true), Serve::Start));
+        assert!(matches!(serve(&mut s, &bucket, None, true), Serve::Start));
         for _ in 0..15 {
-            assert!(matches!(serve(&mut s, &bucket, true), Serve::Hold) || s.processing_ticks == 5);
+            assert!(matches!(serve(&mut s, &bucket, None, true), Serve::Hold) || s.processing_ticks == 5);
             s.processing_ticks -= 1;
         }
-        assert!(matches!(serve(&mut s, &bucket, true), Serve::Made("minecraft:water_bucket")));
+        assert!(matches!(serve(&mut s, &bucket, None, true), Serve::Made(Made::Item("minecraft:water_bucket"))));
         assert_eq!(s.tank.amount(), 0);
         let stone = HeldItem::new("minecraft:stone", 1);
-        assert!(matches!(serve(&mut spout("minecraft:water", 1000), &stone, false), Serve::Pass));
+        assert!(matches!(serve(&mut spout("minecraft:water", 1000), &stone, None, false), Serve::Pass));
         let bottle = HeldItem::new("minecraft:glass_bottle", 1);
-        assert!(matches!(serve(&mut spout("minecraft:lava", 1000), &bottle, false), Serve::Pass));
+        assert!(matches!(serve(&mut spout("minecraft:lava", 1000), &bottle, None, false), Serve::Pass));
     }
 
     #[test]

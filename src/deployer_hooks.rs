@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use crate::belt_hooks::{BeltRandom, block_string, to_stack};
+use crate::recipes::HeldItem;
 use crate::deployer_recipes::{DEPLOYING, DeployerRecipe, ITEM_APPLICATION};
 use crate::engine::deployer::{
     self, Aim, BeltAction, Held, Mode, Phase, PunchProgress, Stationary, Target, TickAction, Waiting,
@@ -512,12 +513,40 @@ pub(crate) fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateSt
 // Items on belts and Depots
 // ---------------------------------------------------------------------------------------------
 
-/// `DeployerBlockEntity.getRecipe`, without sequenced assembly.
 fn recipe(processed: &str, held: &str) -> Option<&'static DeployerRecipe> {
     [DEPLOYING, ITEM_APPLICATION].into_iter().find_map(|table| {
         let first = table.partition_point(|r| r.0 < processed);
         table[first..].iter().take_while(|r| r.0 == processed).find(|r| r.1.contains(&held))
     })
+}
+
+/// `DeployerBlockEntity.getRecipe`
+#[derive(Clone, Copy)]
+enum Job {
+    Assembly(crate::sequenced::Next),
+    Plain(&'static DeployerRecipe),
+}
+
+impl Job {
+    fn find(host: &dyn Host, processed: &HeldItem, held: &str) -> Option<Self> {
+        let assembly = crate::sequenced::deploys(host, processed, held).map(Self::Assembly);
+        assembly.or_else(|| recipe(&processed.item_id, held).map(Self::Plain))
+    }
+
+    fn made(self, host: &dyn Host, random: &mut BeltRandom) -> Option<HeldItem> {
+        match self {
+            Self::Assembly(next) => next.made(host, random),
+            Self::Plain(r) => Some(HeldItem::new(r.2, r.3)),
+        }
+    }
+
+    fn keeps_held(self) -> bool {
+        matches!(self, Self::Plain(r) if r.4)
+    }
+
+    fn polishes(self) -> bool {
+        matches!(self, Self::Plain(r) if r.1.contains(&"create:sand_paper"))
+    }
 }
 
 /// What an item does to a placed block (`ManualApplicationRecipe`).
@@ -539,11 +568,11 @@ fn spend(
     level: LevelRef,
     dep: &mut DeployerState,
     pos: Pos,
-    recipe: &DeployerRecipe,
+    recipe: Job,
     sounds: &mut Vec<(&'static str, [f64; 3], f32, f32)>,
 ) {
     let Some(hand) = dep.hand().cloned() else { return };
-    if !recipe.4 {
+    if !recipe.keeps_held() {
         let wears = host.max_damage(hand.item()).is_some_and(|d| d > 0);
         if wears {
             if let Ok(left) = hand.hurt_and_break(host, level, 1, None) {
@@ -564,7 +593,7 @@ fn spend(
         sounds.push(("minecraft:entity.item.break", at, 0.25, 1.0));
     }
     sounds.push(("minecraft:entity.item.pickup", at, 0.25, 0.75));
-    if recipe.1.contains(&"create:sand_paper") {
+    if recipe.polishes() {
         sounds.push(("create:sanding_short", at, 0.35, 1.0));
     }
 }
@@ -595,7 +624,7 @@ pub fn on_belt(
     };
     let id = names.get(&item.stack.payload.item());
     let hand = dep.hand().and_then(|h| names.get(&h.item()));
-    let found = id.zip(hand).and_then(|(id, hand)| recipe(id, hand));
+    let found = hand.and_then(|hand| Job::find(&*host, &HeldItem::of(&*host, &item.stack.payload), hand));
     match decide(dep, rpm, facing, holding, found.is_some()) {
         BeltAction::Pass => return ProcessingResult::Pass.into(),
         BeltAction::Hold => return ProcessingResult::Hold.into(),
@@ -606,7 +635,7 @@ pub fn on_belt(
         BeltAction::Apply => {}
     }
     let made = found
-        .and_then(|r| Some((r, make_stack(host, r.2, r.3)?)))
+        .and_then(|r| Some((r, r.made(&*host, random)?.stack(&*host)?)))
         .and_then(|(r, made)| Some((r, to_stack(host, &made)?)));
     let Some((found, made)) = made else {
         return ProcessingResult::Hold.into();
@@ -633,13 +662,13 @@ pub fn on_belt(
 fn tick_depot(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, pos: Pos, rpm: f32) {
     let depot = [pos[0], pos[1] - 2, pos[2]];
     let ready = st.storage.depot_ready(depot);
-    let item = st.storage.depots.get(&depot).filter(|h| ready && h.count > 0).map(|h| h.item_id.clone());
+    let item = st.storage.depots.get(&depot).filter(|h| ready && h.count > 0).cloned();
     let Some(dep) = st.storage.deployers.get_mut(&pos) else { return };
-    let Some(id) = item else {
+    let Some(item) = item else {
         dep.holds_depot = false;
         return;
     };
-    let found = dep.hand().and_then(|h| st.item_names.get(&h.item())).and_then(|h| recipe(&id, h));
+    let found = dep.hand().and_then(|h| st.item_names.get(&h.item())).and_then(|h| Job::find(&*host, &item, h));
     let action = decide(dep, rpm, Dir::Down, dep.holds_depot, found.is_some());
     dep.holds_depot = action != BeltAction::Pass;
     match (action, found) {
@@ -647,8 +676,10 @@ fn tick_depot(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, 
         (BeltAction::Apply, Some(found)) => {
             let spot = crumbs(pos, dep.machine.reach);
             spend(host, level, dep, pos, found, &mut st.storage.deployer_sounds);
-            st.pending_item_particles.push((spot, id, 20, false));
-            crate::convert_on_depot(host, st, depot, found.2, found.3);
+            st.pending_item_particles.push((spot, item.item_id, 20, false));
+            if let Some(made) = found.made(&*host, &mut st.belt_random) {
+                crate::convert_on_depot(host, st, depot, made);
+            }
         }
         _ => {}
     }

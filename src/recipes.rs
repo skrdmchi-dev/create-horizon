@@ -257,6 +257,18 @@ pub fn display_fluid_name(fluid_id: &str) -> &'static str {
     }
 }
 
+/// `MechanicalPressBlockEntity.getRecipe`
+pub fn can_be_pressed(host: &dyn Host, item: &HeldItem) -> bool {
+    pressing_result(&item.item_id).is_some() || crate::sequenced::presses(host, item).is_some()
+}
+
+pub fn pressed(host: &dyn Host, item: &HeldItem, random: &mut crate::belt_hooks::BeltRandom) -> Option<HeldItem> {
+    match crate::sequenced::presses(host, item) {
+        Some(next) => next.made(host, random),
+        None => pressing_result(&item.item_id).map(|(id, count)| HeldItem::new(id, count)),
+    }
+}
+
 /// The result of Create's pressing recipe for `input`, and how many.
 pub fn pressing_result(input: &str) -> Option<(&'static str, u32)> {
     let i = PRESSING.binary_search_by(|r| r.0.cmp(input)).ok()?;

@@ -602,14 +602,10 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
         if let Some(update) = self.deploy(processor, item, false) {
             return update;
         }
-        let recipe = self
-            .names
-            .get(&item.stack.payload.item())
-            .and_then(|id| recipes::pressing_result(id))
-            .is_some();
         let Some(press) = self.kinetics.nodes.get_mut(&processor) else {
             return ProcessingResult::Pass.into();
         };
+        let recipe = recipes::can_be_pressed(&*self.host, &recipes::HeldItem::of(&*self.host, &item.stack.payload));
         let entry = belt_received(&mut press.press_cycle, press.rpm, || recipe);
         if entry.started {
             press.press_mode = PressMode::Belt;
@@ -681,8 +677,8 @@ struct PressRecipes<'a> {
 impl BeltPressContext<ItemStack> for PressRecipes<'_> {
     fn process(&mut self, input: &Transported<ItemStack>) -> Option<Vec<Stack<ItemStack>>> {
         let id = self.names.get(&input.stack.payload.item())?;
-        let (out, count) = recipes::pressing_result(id)?;
-        let result = to_stack(self.host, &make_stack(self.host, out, count)?)?;
+        let made = recipes::pressed(self.host, &recipes::HeldItem::of(self.host, &input.stack.payload), self.random)?;
+        let result = to_stack(self.host, &made.stack(self.host)?)?;
         self.pressed = Some(id.clone());
         Some(vec![result])
     }
