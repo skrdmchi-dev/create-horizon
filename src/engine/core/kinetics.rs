@@ -83,6 +83,10 @@ pub enum Kind {
         impact: f32,
     },
     Gearbox,
+    /// A Chain Conveyor: a shaft along y, and the same speed for the conveyors its chains lead to.
+    ChainConveyor {
+        links: [Option<Pos>; crate::chain_conveyor::MAX_CONNECTIONS],
+    },
     /// Enclosed chains connect even when their shaft axes differ. An adjustable
     /// gearshift's signal only changes its ratio across a chain link.
     Chain {
@@ -172,8 +176,19 @@ impl Node {
             Kind::Millstone | Kind::Mixer | Kind::LinearActuator | Kind::Pump | Kind::VerticalSaw => 4.0,
             Kind::Consumer { impact, .. } => impact,
             Kind::Crafter | Kind::MechanicalArm => 2.0,
+            Kind::ChainConveyor { .. } => 1.0,
             _ => 0.0,
         }
+    }
+    /// Where this can pass rotation on to, from here.
+    fn reach(self) -> impl Iterator<Item = Pos> {
+        let near = (-1..=1).flat_map(|x| (-1..=1).flat_map(move |y| (-1..=1).map(move |z| [x, y, z])));
+        let links = match self.kind {
+            Kind::ChainConveyor { links } => links,
+            _ => Default::default(),
+        };
+        near.filter(|o: &Pos| (1..=2).contains(&o.iter().map(|n| n.abs()).sum::<i32>()))
+            .chain(links.into_iter().flatten())
     }
     fn cog(self) -> Option<bool> {
         match self.kind {
@@ -218,6 +233,9 @@ pub fn ratio(from: Node, to: Node) -> Option<f32> {
     let distance: i32 = delta.iter().map(|n| n.abs()).sum();
     if distance == 1 && from.shaft_port(delta) && to.shaft_port(delta.map(|v| -v)) {
         return Some(from.port_modifier(delta) / to.port_modifier(delta.map(|v| -v)));
+    }
+    if let (Kind::ChainConveyor { links: a }, Kind::ChainConveyor { links: b }) = (from.kind, to.kind) {
+        return (a.contains(&Some(delta)) && b.contains(&Some(delta.map(|v| -v)))).then_some(1.0);
     }
     match (from.kind, to.kind) {
         (
@@ -411,41 +429,35 @@ pub fn solve_half(start: Node, half: u8, mut read: impl FnMut(Pos) -> Option<Nod
     // 1. Discover the full stress-connected graph (including SpeedController <-> Top Large Cog links)
     let mut sc_links: Vec<((Pos, u8), (Pos, u8), f32)> = Vec::new();
     while let Some((key, from)) = queue.pop_front() {
-        for x in -1..=1 {
-            for y in -1..=1 {
-                for z in -1..=1 {
-                    let offset: Pos = [x, y, z];
-                    let distance: i32 = offset.iter().map(|n| n.abs()).sum();
-                    if !(1..=2).contains(&distance) || from.half(offset) != key.1 {
-                        continue;
-                    }
-                    let pos = std::array::from_fn(|i| from.pos[i] + offset[i]);
-                    let Some(to) = read(pos) else {
-                        continue;
-                    };
-                    let sc_target = speed_controller_link(from, to);
-                    let normal_r = if sc_target.is_none() {
-                        ratio(from, to)
-                    } else {
-                        None
-                    };
-                    if sc_target.is_none() && normal_r.is_none() {
-                        continue;
-                    }
-                    let target = (pos, to.half(offset.map(|v| -v)));
-                    if let Some(trpm) = sc_target {
-                        sc_links.push((key, target, trpm));
-                    }
-                    if !nodes.contains_key(&target) {
-                        if nodes.len() >= MAX_NODES {
-                            failure = Some(Status::TooLarge);
-                            queue.clear();
-                            break;
-                        }
-                        nodes.insert(target, to);
-                        queue.push_back((target, to));
-                    }
+        for offset in from.reach() {
+            if from.half(offset) != key.1 {
+                continue;
+            }
+            let pos = std::array::from_fn(|i| from.pos[i] + offset[i]);
+            let Some(to) = read(pos) else {
+                continue;
+            };
+            let sc_target = speed_controller_link(from, to);
+            let normal_r = if sc_target.is_none() {
+                ratio(from, to)
+            } else {
+                None
+            };
+            if sc_target.is_none() && normal_r.is_none() {
+                continue;
+            }
+            let target = (pos, to.half(offset.map(|v| -v)));
+            if let Some(trpm) = sc_target {
+                sc_links.push((key, target, trpm));
+            }
+            if !nodes.contains_key(&target) {
+                if nodes.len() >= MAX_NODES {
+                    failure = Some(Status::TooLarge);
+                    queue.clear();
+                    break;
                 }
+                nodes.insert(target, to);
+                queue.push_back((target, to));
             }
         }
     }
@@ -466,39 +478,33 @@ pub fn solve_half(start: Node, half: u8, mut read: impl FnMut(Pos) -> Option<Nod
         let mut q = VecDeque::from([seed]);
         while let Some(key) = q.pop_front() {
             let from = nodes[&key];
-            for x in -1..=1 {
-                for y in -1..=1 {
-                    for z in -1..=1 {
-                        let offset: Pos = [x, y, z];
-                        let distance: i32 = offset.iter().map(|n| n.abs()).sum();
-                        if !(1..=2).contains(&distance) || from.half(offset) != key.1 {
-                            continue;
-                        }
-                        let pos = std::array::from_fn(|i| from.pos[i] + offset[i]);
-                        let target_half_opt = [0u8, 1u8]
-                            .into_iter()
-                            .find_map(|h| nodes.get(&(pos, h)).map(|&n| ((pos, h), n)));
-                        let Some((_, to)) = target_half_opt else {
-                            continue;
-                        };
-                        let target = (pos, to.half(offset.map(|v| -v)));
-                        if !nodes.contains_key(&target) {
-                            continue;
-                        }
-                        let Some(r) = ratio(from, to) else {
-                            continue;
-                        };
-                        let factor = factors[&key] * r;
-                        if let Some(&old) = factors.get(&target) {
-                            if comp_of.get(&target) == Some(&cid) && !close(old, factor) {
-                                failure = Some(Status::InconsistentCycle);
-                            }
-                        } else {
-                            comp_of.insert(target, cid);
-                            factors.insert(target, factor);
-                            q.push_back(target);
-                        }
+            for offset in from.reach() {
+                if from.half(offset) != key.1 {
+                    continue;
+                }
+                let pos = std::array::from_fn(|i| from.pos[i] + offset[i]);
+                let target_half_opt = [0u8, 1u8]
+                    .into_iter()
+                    .find_map(|h| nodes.get(&(pos, h)).map(|&n| ((pos, h), n)));
+                let Some((_, to)) = target_half_opt else {
+                    continue;
+                };
+                let target = (pos, to.half(offset.map(|v| -v)));
+                if !nodes.contains_key(&target) {
+                    continue;
+                }
+                let Some(r) = ratio(from, to) else {
+                    continue;
+                };
+                let factor = factors[&key] * r;
+                if let Some(&old) = factors.get(&target) {
+                    if comp_of.get(&target) == Some(&cid) && !close(old, factor) {
+                        failure = Some(Status::InconsistentCycle);
                     }
+                } else {
+                    comp_of.insert(target, cid);
+                    factors.insert(target, factor);
+                    q.push_back(target);
                 }
             }
         }
@@ -636,6 +642,20 @@ pub fn solve_half(start: Node, half: u8, mut read: impl FnMut(Pos) -> Option<Nod
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chain_conveyors_pass_their_speed_along_their_chains() {
+        let link = |to: Pos| Kind::ChainConveyor { links: [Some(to), None, None, None] };
+        let up = Axis::Y;
+        let nodes = [
+            Node { pos: [0, -1, 0], axis: up, kind: Kind::Motor { facing: [0, 1, 0], rpm: 64.0, capacity: 16.0 } },
+            Node { pos: [0; 3], axis: up, kind: link([9, 3, 0]) },
+            Node { pos: [9, 3, 0], axis: up, kind: link([-9, -3, 0]) },
+            Node { pos: [9, 4, 0], axis: up, kind: Kind::Shaft },
+        ];
+        let net = solve(nodes[0], |p| nodes.iter().copied().find(|n| n.pos == p));
+        assert_eq!((net.speed([9, 4, 0]), net.stress), (64.0, 128.0));
+    }
 
     fn node(pos: Pos, kind: Kind) -> Node {
         Node {

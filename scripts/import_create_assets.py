@@ -729,6 +729,59 @@ def import_stock(source: str, create_assets: str) -> int:
     return len(copies) + len(frames) + 1
 
 
+def import_chains(source: str, create_assets: str) -> int:
+    """`--chains <Create source>`: the moving parts of a Chain Conveyor, and pieces of chain: Create
+    slides the chain's texture along one long sheet, here one-block pieces slide, cut at the ends."""
+    main = os.path.join(source, "src", "main", "resources", "assets", "create")
+    folder = os.path.join(create_assets, "models", "block", "chain_conveyor")
+    os.makedirs(folder, exist_ok=True)
+    files = [f"{n}.json" for n in ("guard", "shaft", "wheel", "textures")]
+    files += [f"conveyor_{n}.{e}" for n in ("ports", "shaft", "wheel") for e in ("obj", "mtl")]
+    for name in files:
+        shutil.copy(os.path.join(main, "models", "block", "chain_conveyor", name), os.path.join(folder, name))
+    textures = [f"{n}.png" for n in ("bullwheel", "conveyor_casing", "conveyor_port")]
+    for name in textures:
+        shutil.copy(os.path.join(main, "textures", "block", name), os.path.join(create_assets, "textures", "block", name))
+
+    def piece(name, low, high, v, radius=1.5, us=((0, 3), (3, 6))):
+        """Two crossed sheets from `low` to `high`, with the texture's rows `v`."""
+        (a, b), (c, d) = us
+        sheets = [
+            {"from": [8, low, 8 - radius], "to": [8, high, 8 + radius],
+             "faces": {"west": [a, v[0], b, v[1]], "east": [b, v[0], a, v[1]]}},
+            {"from": [8 - radius, low, 8], "to": [8 + radius, high, 8],
+             "faces": {"south": [c, v[0], d, v[1]], "north": [d, v[0], c, v[1]]}},
+        ]
+        for sheet in sheets:
+            sheet["shade"] = False
+            sheet["faces"] = {side: {"uv": uv, "texture": "#chain"} for side, uv in sheet["faces"].items()}
+        texture = "minecraft:block/iron_chain"
+        model = {"ambientocclusion": False, "render_type": "minecraft:cutout",
+                 "textures": {"chain": texture, "particle": texture}, "elements": sheets}
+        with open(os.path.join(folder, f"{name}.json"), "w") as f:
+            json.dump(model, f)
+
+    for k in range(1, 17):
+        piece(f"chain_bottom_{k}", 0, k, (16 - k, 16))
+        piece(f"chain_top_{k}", 16 - k, 16, (0, k))
+    piece("chain_far", 0, 16, (0, 1), 1, ((3, 4), (3, 4)))
+    return len(files) + len(textures) + 33
+
+
+def import_frogport(source: str, create_assets: str) -> int:
+    """`--frogport <Create source>`: the parts of a Package Frogport, its screen and its sounds."""
+    main = os.path.join(source, "src", "main", "resources", "assets", "create")
+    copies = [(f"models/block/package_frogport/{n}.json", None) for n in ("body", "head", "head_goggles", "tongue")]
+    copies += [(f"textures/block/{n}.png", None) for n in ("port", "port2", "froggles")]
+    copies += [(f"sounds/{n}.ogg", None) for n in ("frogport_close", "frogport_catch_1", "frogport_catch_2", "frogport_catch_3")]
+    copies.append(("textures/gui/frogport_and_mailbox.png", "textures/gui/sprites/gui/frogport_and_mailbox.png"))
+    for name, to in copies:
+        target = os.path.join(create_assets, *(to or name).split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copy(os.path.join(main, *name.split("/")), target)
+    return len(copies)
+
+
 def import_tunnels(jar_path: str, create_assets: str) -> int:
     """Copies the tunnel and belt casing files, and makes the models Create builds in code:
     cased belts, connected tunnel tops and distribution mode icons."""
@@ -1026,6 +1079,14 @@ def main():
     if "--stock" in sys.argv[1:]:
         n = import_stock(sys.argv[sys.argv.index("--stock") + 1], os.path.join(repo_root, "assets", "create"))
         print(f"Wrote {n} stock network files")
+        return
+    if "--chains" in sys.argv[1:]:
+        n = import_chains(sys.argv[sys.argv.index("--chains") + 1], os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote {n} Chain Conveyor files")
+        return
+    if "--frogport" in sys.argv[1:]:
+        n = import_frogport(sys.argv[sys.argv.index("--frogport") + 1], os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote {n} Frogport files")
         return
     if "--packages" in sys.argv[1:]:
         n = import_packages(sys.argv[sys.argv.index("--packages") + 1], os.path.join(repo_root, "assets", "create"))

@@ -642,6 +642,10 @@ fn gather(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, along: Dir, page
         Source::CountItems | Source::ListItems | Source::PackageAddress => {
             let Some(at) = watched(&*host, level, pos) else { return Found::Line(None) };
             let Some(watcher) = redstone().watchers.get(&pos).cloned() else { return Found::Line(None) };
+            if let Some(conveyor) = st.chains.all.get(&at).filter(|_| page.source == Source::PackageAddress) {
+                let package = conveyor.looping.iter().find(|p| watcher.passes(p.item.payload.item()));
+                return Found::Line(package.map(|p| p.address.clone()));
+            }
             let CreateState { storage, belts, item_names, .. } = st;
             let mut stacks: Vec<(i32, ItemStack)> = Vec::new();
             if let Some(mut items) = Inventory::whole(host, level, storage, Some(belts), item_names, at) {

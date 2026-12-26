@@ -82,6 +82,7 @@ pub fn is_kinetic_block(id: &str) -> bool {
             | "create:powered_shaft"
             | "create:windmill_bearing"
             | crate::boards::ID
+            | crate::conveyor_hooks::ID
     )
 }
 
@@ -148,11 +149,13 @@ pub struct Shift {
     pub output: i32,
     /// `sequenceContext`: how far whatever it drives may turn.
     pub context: Option<Context>,
+    /// Where the chains of a Chain Conveyor lead.
+    pub links: [Option<Pos>; crate::chain_conveyor::MAX_CONNECTIONS],
 }
 
 impl Default for Shift {
     fn default() -> Self {
-        Self { chain: None, signal: 0, signal_changed: true, modifier: 0, output: -1, context: None }
+        Self { chain: None, signal: 0, signal_changed: true, modifier: 0, output: -1, context: None, links: Default::default() }
     }
 }
 
@@ -318,6 +321,7 @@ impl KineticRecord {
                 Some(state) => Kind::Chain { state, signal: self.shift.signal },
                 None => Kind::Shaft,
             },
+            crate::conveyor_hooks::ID => Kind::ChainConveyor { links: self.shift.links },
             "create:mechanical_press" => Kind::Press,
             "create:mechanical_mixer" => Kind::Mixer,
             "create:millstone" => Kind::Millstone,
@@ -843,6 +847,13 @@ impl KineticWorld {
             && (rec.shift.modifier, rec.shift.context) != (modifier, context)
         {
             (rec.shift.modifier, rec.shift.context) = (modifier, context);
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_links(&mut self, pos: Pos, links: [Option<Pos>; crate::chain_conveyor::MAX_CONNECTIONS]) {
+        if let Some(rec) = self.nodes.get_mut(&pos).filter(|r| r.shift.links != links) {
+            rec.shift.links = links;
             self.dirty = true;
         }
     }

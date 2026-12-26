@@ -244,7 +244,7 @@ fn worth_watching(state: &str, smart: bool) -> bool {
             name,
             "belt" | "depot" | "weighted_ejector" | "basin" | "millstone" | "chute" | "smart_chute" | "deployer"
                 | "mechanical_crafter" | "item_vault" | "mechanical_saw" | "crushing_wheel_controller" | "item_drain"
-                | "packager" | "repackager" | "fluid_tank" | "creative_fluid_tank" | "spout" | "hose_pulley"
+                | "packager" | "repackager" | "package_frogport" | "fluid_tank" | "creative_fluid_tank" | "spout" | "hose_pulley"
                 | "portable_fluid_interface" | "portable_storage_interface" | "creative_crate" | "stock_ticker"
         ) || name.ends_with("_postbox")
             || name.ends_with("_toolbox")
@@ -455,6 +455,9 @@ fn seen(
         let flows = pipe.sides.iter().flatten().filter_map(|c| c.flow.as_ref());
         let mut here = flows.filter(|f| f.inbound && f.complete);
         return here.any(|f| lets_fluid(wanted, &f.fluid)).then_some(DELAY);
+    }
+    if let Some(conveyor) = st.chains.all.get(&pos) {
+        return conveyor.looping.iter().any(|p| watcher.passes(p.item.payload.item())).then_some(DELAY);
     }
     let fluids = tanks(st, pos).unwrap_or_default();
     if fluids.into_iter().any(|(f, _)| f.is_some_and(|f| f.1 > 0 && lets_fluid(wanted, &f.0))) {

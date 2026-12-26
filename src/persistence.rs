@@ -279,6 +279,122 @@ fn read_packager(items: &impl Items<ItemStack>, c: &Compound, packager: &mut cra
     packager.unwrapped = child(c, "InsertedBox").and_then(|s| read_stack(items, s));
 }
 
+/// `PackagePortBlockEntity.write` and `FrogportBlockEntity.write`
+fn write_frogport(items: &impl Items<ItemStack>, port: &crate::frogport_hooks::Frogport) -> Compound {
+    let mut c = Compound::new();
+    if let Some(target) = &port.target {
+        let mut t = Compound::new();
+        put(&mut t, "relative_pos", Tag::IntArray(target.offset.to_vec()));
+        put_float(&mut t, "chain_pos", target.at);
+        if let Some(connection) = target.connection {
+            put(&mut t, "connection", Tag::IntArray(connection.to_vec()));
+        }
+        put_bool(&mut t, "flipped", target.flipped);
+        put(&mut c, "Target", Tag::Compound(t));
+    }
+    put_text(&mut c, "AddressFilter", &port.filter);
+    put_bool(&mut c, "AcceptsPackages", port.accepts);
+    let slots = port.slots.iter().enumerate().filter_map(|(i, s)| {
+        let mut saved = write_stack(items, s.as_ref()?)?;
+        put_int(&mut saved, "Slot", i as i32);
+        Some(saved)
+    });
+    put(&mut c, "Inventory", list(slots));
+    put_float(&mut c, "PlacedYaw", port.yaw);
+    put_bool(&mut c, "FailedLastExport", port.failed);
+    put_bool(&mut c, "Goggles", port.goggles);
+    if let Some((moving, item)) = port.moving.as_ref().and_then(|m| Some((m, m.item.as_ref()?)))
+        && let Some(saved) = write_stack(items, item)
+    {
+        put(&mut c, "AnimatedPackage", Tag::Compound(saved));
+        put_bool(&mut c, "Deposit", moving.deposit);
+    }
+    c
+}
+
+fn read_frogport(items: &impl Items<ItemStack>, c: &Compound) -> crate::frogport_hooks::Frogport {
+    let offset = |c: &Compound, key: &str| match get(c, key) {
+        Some(Tag::IntArray(v)) => <Pos>::try_from(v.to_vec()).ok(),
+        _ => None,
+    };
+    let target = child(c, "Target").and_then(|t| {
+        Some(crate::frogports::Target {
+            offset: offset(t, "relative_pos")?,
+            connection: offset(t, "connection"),
+            at: float(t, "chain_pos")?,
+            flipped: flag(t, "flipped"),
+        })
+    });
+    let mut port = crate::frogport_hooks::Frogport::default();
+    port.target = target;
+    port.filter = text(c, "AddressFilter").unwrap_or_default();
+    port.accepts = flag(c, "AcceptsPackages");
+    port.yaw = float(c, "PlacedYaw").unwrap_or(0.0);
+    port.failed = flag(c, "FailedLastExport");
+    port.goggles = flag(c, "Goggles");
+    for saved in children(c, "Inventory") {
+        let slot = int(saved, "Slot").and_then(|i| port.slots.get_mut(usize::try_from(i).ok()?));
+        if let Some(slot) = slot {
+            *slot = read_stack(items, saved);
+        }
+    }
+    if let Some(item) = child(c, "AnimatedPackage").and_then(|s| read_stack(items, s)) {
+        port.start(item, flag(c, "Deposit"));
+    }
+    port
+}
+
+type Conveyor = crate::chain_conveyor::Conveyor<Stack<ItemStack>>;
+
+/// `ChainConveyorBlockEntity.write`
+fn write_conveyor(items: &impl Items<ItemStack>, conveyor: &Conveyor) -> Compound {
+    let packages = |all: &[crate::chain_conveyor::Package<Stack<ItemStack>>]| {
+        list(all.iter().filter_map(|p| {
+            let mut c = Compound::new();
+            put_float(&mut c, "Position", p.at);
+            put_text(&mut c, "Address", &p.address);
+            put(&mut c, "Item", Tag::Compound(write_stack(items, &p.item)?));
+            Some(c)
+        }))
+    };
+    let mut c = Compound::new();
+    let connections: Vec<[i32; 3]> = conveyor.connections.iter().copied().collect();
+    put(&mut c, "Connections", Tag::IntArray(connections.concat()));
+    put_bool(&mut c, "Reversed", conveyor.reversed);
+    put(&mut c, "LoopingPackages", packages(&conveyor.looping));
+    put(&mut c, "TravellingPackages", list(conveyor.travelling.iter().map(|(target, all)| {
+        let mut c = Compound::new();
+        put(&mut c, "Target", Tag::IntArray(target.to_vec()));
+        put(&mut c, "Packages", packages(all));
+        c
+    })));
+    c
+}
+
+fn read_conveyor(items: &impl Items<ItemStack>, c: &Compound) -> Conveyor {
+    let offsets = |c: &Compound, key: &str| -> Vec<Pos> {
+        let Some(Tag::IntArray(all)) = get(c, key) else { return Vec::new() };
+        all.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect()
+    };
+    let packages = |c: &Compound, key: &str| -> Vec<_> {
+        let one = |c: &Compound| {
+            let item = read_stack(items, child(c, "Item")?)?;
+            let address = text(c, "Address").unwrap_or_default();
+            Some(crate::chain_conveyor::Package::new(float(c, "Position")?, item, address))
+        };
+        children(c, key).filter_map(one).collect()
+    };
+    let mut conveyor = Conveyor { reversed: flag(c, "Reversed"), ..Conveyor::default() };
+    conveyor.connections.extend(offsets(c, "Connections"));
+    conveyor.looping = packages(c, "LoopingPackages");
+    for chain in children(c, "TravellingPackages") {
+        if let Some(&target) = offsets(chain, "Target").first().filter(|t| conveyor.connections.contains(*t)) {
+            conveyor.travelling.insert(target, packages(chain, "Packages"));
+        }
+    }
+    conveyor
+}
+
 /// `ItemVaultBlockEntity.write`
 fn write_vault<T>(items: &impl Items<T>, pos: Pos, part: &Part<T>) -> Compound {
     let mut c = Compound::new();
@@ -1597,6 +1713,14 @@ fn machines(host: &dyn Host, st: &CreateState) -> (BTreeMap<Pos, Compound>, Hash
         put_bool(&mut c, "Locked", network.locked);
         add(pos, "StockLink", c);
     }
+    for (&pos, port) in &storage.frogports.0 {
+        blocks.insert(pos);
+        add(pos, "PackagePort", write_frogport(&host, port));
+    }
+    for (&pos, conveyor) in &st.chains.all {
+        blocks.insert(pos);
+        add(pos, "ChainConveyor", write_conveyor(&host, conveyor));
+    }
     for (&pos, requester) in &st.stock.requesters {
         blocks.insert(pos);
         let mut c = crate::requester::write_order(host, &requester.order);
@@ -2005,6 +2129,18 @@ pub fn restore_ghost(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, 
             if let (Some(saved), Some(ticker)) = (child(c, "StockTicker"), st.stock.tickers.get_mut(&pos)) {
                 ticker.freq = read_id(saved, "Freq").unwrap_or(ticker.freq);
                 ticker.address = text(saved, "PreviousAddress").unwrap_or_default();
+            }
+        }
+        crate::frogport_hooks::ID => {
+            if let Some(saved) = child(c, "PackagePort") {
+                let port = read_frogport(&host, saved);
+                st.storage.frogports.0.insert(pos, port);
+            }
+        }
+        crate::conveyor_hooks::ID => {
+            if let Some(saved) = child(c, "ChainConveyor") {
+                let conveyor = read_conveyor(&host, saved);
+                crate::conveyor_hooks::restore(st, pos, conveyor);
             }
         }
         crate::packager::ID => {

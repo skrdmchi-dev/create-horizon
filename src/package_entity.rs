@@ -306,6 +306,11 @@ pub fn left(entity: u32) {
     with(|p| p.live.remove(&entity));
 }
 
+/// Lets a package fall from `at`.
+pub fn drop_at(at: Vec3, package: ItemStack) {
+    with(|p| p.dropped.push((at, [0.0; 3], package)));
+}
+
 /// Turns the dropped ones into entities.
 pub fn spawn_dropped(host: &mut dyn ServerHost, level: LevelRef) {
     for (at, velocity, stack) in with(|p| std::mem::take(&mut p.dropped)) {
