@@ -11,6 +11,7 @@ use crate::engine::deployer::{
 use crate::engine::kinetics::{Axis, Pos};
 use crate::engine::placement::Direction as Dir;
 use crate::engine::transport::{ProcessingResult, ProcessingUpdate, Stack, Transported, TransportedResult};
+use crate::filters;
 use crate::funnels::{Slot, horizontal_angle};
 use crate::{CreateState, make_stack, parse_state_str, state};
 use mod_api::*;
@@ -49,8 +50,8 @@ impl DeployerState {
         self.items.iter().skip(1).flatten()
     }
 
-    pub fn passes(&self, stack: &ItemStack) -> bool {
-        self.filter.as_ref().is_none_or(|f| f.item() == stack.item())
+    pub fn passes(&self, host: &dyn Host, stack: &ItemStack) -> bool {
+        filters::test(host, self.filter.as_ref(), stack)
     }
 
     /// `Inventory.placeItemBackInInventory`: matching stacks first, then the first free slot.
@@ -83,18 +84,18 @@ impl DeployerState {
     }
 
     /// `tryDisposeOfExcess` on a moving structure: all but a held stack that passes the filter.
-    pub fn take_excess(&mut self) -> Vec<ItemStack> {
-        let filter = self.filter.as_ref().map(ItemStack::item);
+    pub fn take_excess(&mut self, host: &dyn Host) -> Vec<ItemStack> {
+        let filter = self.filter.as_ref();
         let mut excess = Vec::new();
-        let fits = |s: &ItemStack| filter.is_none_or(|f| f == s.item());
+        let fits = |s: &ItemStack| filters::test(host, filter, s);
         deployer::drain_moving(&mut [], &mut [], &mut self.items, 0, fits, |s| excess.push(s));
         excess
     }
 
-    fn drain(&mut self) -> bool {
-        let filter = self.filter.as_ref().map(ItemStack::item);
+    fn drain(&mut self, host: &dyn Host) -> bool {
+        let filter = self.filter.as_ref();
         deployer::drain_stationary(&mut self.items, 0, &mut self.overflow, |s| {
-            filter.is_none_or(|f| f == s.item())
+            filters::test(host, filter, s)
         })
     }
 
@@ -110,9 +111,9 @@ impl DeployerState {
         self.overflow.get(slot).or_else(|| self.hand().filter(|_| slot == self.overflow.len()))
     }
 
-    pub fn extract(&mut self, slot: usize, amount: u32, simulate: bool) -> u32 {
+    pub fn extract(&mut self, host: &dyn Host, slot: usize, amount: u32, simulate: bool) -> u32 {
         let Some(stack) = self.slot(slot).cloned() else { return 0 };
-        let locked = self.filter.is_some() && self.passes(&stack);
+        let locked = self.filter.is_some() && self.passes(host, &stack);
         let n = deployer::extract_count(slot, self.overflow.len(), stack.count(), amount, locked);
         if !simulate && n > 0 {
             let left = stack.shrink(n);
@@ -127,11 +128,11 @@ impl DeployerState {
         n
     }
 
-    pub fn insert(&mut self, slot: usize, stack: &Stack<ItemStack>, simulate: bool) -> u32 {
+    pub fn insert(&mut self, host: &dyn Host, slot: usize, stack: &Stack<ItemStack>, simulate: bool) -> u32 {
         let held = self.hand();
         let same = held.is_none_or(|h| h.is_stackable_with(&stack.payload));
         let have = held.map_or(0, ItemStack::count);
-        let (over, fits) = (self.overflow.len(), self.passes(&stack.payload));
+        let (over, fits) = (self.overflow.len(), self.passes(host, &stack.payload));
         let n = deployer::insert_count(slot, over, stack.count, have, stack.maximum, fits, same);
         if !simulate && n > 0 {
             let mut new = stack.payload.clone();
@@ -452,7 +453,7 @@ pub(crate) fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateSt
         let clicked = std::array::from_fn(|i| pos[i] + facing.vector()[i] * 2);
         let mut machine = dep.machine;
         let action = machine.tick(rpm, |mode| {
-            if !dep.overflow.is_empty() || dep.drain() {
+            if !dep.overflow.is_empty() || dep.drain(&*host) {
                 return Waiting::Retry;
             }
             let id = dep.hand().and_then(|h| st.item_names.get(&h.item()));

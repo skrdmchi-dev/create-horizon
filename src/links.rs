@@ -695,14 +695,14 @@ fn gather(
             let Some(at) = watched(&*host, level, pos) else { return Found::Line(None) };
             let Some(watcher) = redstone().watchers.get(&pos).cloned() else { return Found::Line(None) };
             if let Some(conveyor) = st.chains.all.get(&at).filter(|_| page.source == Source::PackageAddress) {
-                let package = conveyor.looping.iter().find(|p| watcher.passes(p.item.payload.item()));
+                let package = conveyor.looping.iter().find(|p| watcher.passes(&*host, &p.item.payload));
                 return Found::Line(package.map(|p| p.address.clone()));
             }
             let CreateState { storage, belts, item_names, .. } = st;
             let mut stacks: Vec<(i32, ItemStack)> = Vec::new();
             if let Some(mut items) = Inventory::whole(host, level, storage, Some(belts), item_names, at) {
                 for slot in 0..items.slots() {
-                    let stack = items.stack(slot).filter(|s| s.count > 0 && watcher.passes(s.payload.item()));
+                    let stack = items.stack(slot).filter(|s| s.count > 0 && watcher.passes(items.host(), &s.payload));
                     stacks.extend(stack.map(|s| (s.count as i32, s.payload)));
                 }
             }
@@ -742,7 +742,6 @@ fn gather(
         }
         Source::CountFluids | Source::ListFluids => {
             let filter = redstone().watchers.get(&pos).and_then(|w| w.filter.clone());
-            let wanted = filter.map(|f| resolve_name(&st.item_names, &f).unwrap_or_default().to_owned());
             let tanks = watched(&*host, level, pos).and_then(|at| observers::tanks(st, at));
             let list = page.source == Source::ListFluids;
             let Some(tanks) = tanks else {
@@ -750,7 +749,7 @@ fn gather(
             };
             let mut fluids: BTreeMap<String, i32> = BTreeMap::new();
             for (id, n) in tanks.into_iter().filter_map(|t| t.0).filter(|f| f.1 > 0) {
-                if observers::lets_fluid(wanted.as_deref(), &id) {
+                if crate::filters::test_fluid(&*host, filter.as_ref(), &id) {
                     *fluids.entry(id).or_default() += n;
                 }
             }

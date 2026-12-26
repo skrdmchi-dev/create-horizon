@@ -6,7 +6,7 @@ use mod_api::{
     PlacementSource, ServerHost, SoundSource, StateForPlacementEvent, SupportType, UpdateShapeEvent, WorldDrawContext,
 };
 
-use crate::basin_hooks::emptied;
+use crate::recipes::HeldItem;
 use crate::belt_hooks::block_string;
 use crate::engine::basin::{Fluid, FluidRequest};
 use crate::engine::kinetics::Axis;
@@ -392,7 +392,7 @@ struct Around<'a> {
     level: LevelRef,
     storage: &'a mut MachineStorage,
     kinetics: &'a KineticWorld,
-    filters: std::collections::HashMap<Pos, String>,
+    filters: std::collections::HashMap<Pos, HeldItem>,
     writes: &'a mut PipeWrites,
     time: u64,
 }
@@ -519,7 +519,7 @@ impl Access for Around<'_> {
 
     fn filter(&self, pos: Pos, fluid: &str) -> bool {
         // `FilterItemStack.test`: only what empties into a fluid lets that one through.
-        self.filters.get(&pos).is_none_or(|item| emptied(item).is_some_and(|e| e.2 == fluid))
+        crate::filters::passes_fluid(self.host, self.filters.get(&pos), fluid)
     }
 
     fn set_state(&mut self, pos: Pos, state: String) {

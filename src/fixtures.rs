@@ -183,7 +183,7 @@ fn deposit(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, text: &str, pla
         let wanted = if all { (9..36).contains(&slot) } else { slot == hand };
         let id = crate::package_entity::item_id(&*host, stack.item()).unwrap_or_default();
         // `canFitInsideContainerItems`
-        if !wanted || id.ends_with("shulker_box") || !watcher.passes(stack.item()) {
+        if !wanted || id.ends_with("shulker_box") || !watcher.passes(&*host, &stack) {
             continue;
         }
         let Some(stack) = crate::belt_hooks::to_stack(&*host, &stack) else { continue };

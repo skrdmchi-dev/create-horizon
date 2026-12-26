@@ -2,6 +2,7 @@
 //! `FluidPropagator`, `OpenEndedPipe` and `PumpBlockEntity`.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+use crate::recipes::HeldItem;
 use crate::engine::kinetics::Axis;
 use crate::engine::placement::Direction as Dir;
 
@@ -328,7 +329,7 @@ pub struct Pipe {
     /// Of a valve: how far its pointer has turned, now and a tick ago.
     pub pointer: [f32; 2],
     /// Of a Smart Fluid Pipe.
-    pub filter: Option<String>,
+    pub filter: Option<HeldItem>,
     pub rims: [Rim; 6],
 }
 
@@ -455,7 +456,7 @@ impl Pipes {
 
     /// Follows the block at `pos`. A pipe that turns into another kind keeps its flows. Returns the
     /// filter of a Smart Fluid Pipe that is gone.
-    pub fn set_state(&mut self, pos: Pos, shape: Option<Shape>) -> Option<String> {
+    pub fn set_state(&mut self, pos: Pos, shape: Option<Shape>) -> Option<HeldItem> {
         let old = self.pipes.get(&pos).map(|p| p.shape);
         if old == shape {
             return None;
@@ -1542,7 +1543,7 @@ mod tests {
 
         for (filter, passes) in [("minecraft:water", true), ("minecraft:lava", false)] {
             let (mut w, mut p) = line("minecraft:water");
-            w.filter = Some(filter.into());
+            w.filter = Some(HeldItem::new(filter, 1));
             w.put(&mut p, [1, 0, 0], "create:smart_fluid_pipe[face=floor,facing=east]");
             w.tank_at([4, 0, 0], None);
             w.run(&mut p, 80);

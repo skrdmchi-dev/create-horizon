@@ -716,6 +716,9 @@ def import_stock(source: str, create_assets: str) -> int:
     copies = [
         ("textures/gui/stock_keeper.png", "textures/gui/sprites/gui/stock_keeper.png"),
         ("textures/gui/requester.png", "textures/gui/sprites/gui/requester.png"),
+        ("textures/gui/filters.png", "textures/gui/sprites/gui/filters.png"),
+        ("textures/gui/filters_2.png", "textures/gui/sprites/gui/filters_2.png"),
+        ("textures/gui/stock_keeper_categories.png", "textures/gui/sprites/gui/stock_keeper_categories.png"),
         ("textures/gui/player_inventory.png", "textures/gui/sprites/gui/player_inventory.png"),
         ("textures/entity/logistics_hat.png", "textures/block/logistics_hat.png"),
         ("textures/block/link_details.png", None),

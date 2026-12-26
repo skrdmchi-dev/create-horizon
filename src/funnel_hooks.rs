@@ -17,6 +17,7 @@ use crate::belts::BeltWorld;
 use crate::engine::kinetics::{Axis, Pos};
 use crate::engine::placement::Direction as Dir;
 use crate::engine::transport::{Stack, Transported};
+use crate::filters;
 use crate::funnels::{
     self, Flap, FunnelState, Mode, Slots, Support, extract, insert_stacked, take_from_belt,
 };
@@ -61,9 +62,9 @@ impl Funnel {
         }
     }
 
-    /// `FilteringBehaviour.test` for a plain item: components are ignored.
-    pub fn passes(&self, item: ItemKey) -> bool {
-        !self.state.brass || self.filter.as_ref().is_none_or(|f| f.item() == item)
+    /// `FilteringBehaviour.test`
+    pub fn passes(&self, host: &dyn Host, stack: &ItemStack) -> bool {
+        !self.state.brass || filters::test(host, self.filter.as_ref(), stack)
     }
 
     /// `FilteringBehaviour.getMaxStackSize`.
@@ -370,6 +371,10 @@ pub struct Target<'a> {
 }
 
 impl<'a> Target<'a> {
+    pub fn host(&self) -> &dyn Host {
+        &*self.host
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn find(
         host: &'a mut dyn ServerHost,
@@ -609,7 +614,7 @@ impl Slots<ItemStack> for Target<'_> {
                 .storage
                 .deployers
                 .get_mut(&self.pos)
-                .map_or(0, |d| d.extract(slot, amount, simulate)),
+                .map_or(0, |d| d.extract(&*self.host, slot, amount, simulate)),
             // `MillstoneInventoryHandler`: nothing comes out of the input.
             Place::Millstone if slot == 0 => 0,
             Place::Saw | Place::Crusher | Place::Crafters(_) => 0,
@@ -675,12 +680,12 @@ impl Slots<ItemStack> for Target<'_> {
                 .storage
                 .chutes
                 .get_mut(self.pos)
-                .map_or(0, |c| c.insert(stack, simulate)),
+                .map_or(0, |c| c.insert(stack, simulate, &filters::lets(&*self.host))),
             Place::Deployer => self
                 .storage
                 .deployers
                 .get_mut(&self.pos)
-                .map_or(0, |d| d.insert(slot, stack, simulate)),
+                .map_or(0, |d| d.insert(&*self.host, slot, stack, simulate)),
             Place::Vault(all) => {
                 let (block, slot) = split_slot(slot);
                 all.get(block).map_or(0, |&p| self.storage.vaults.insert(p, slot, stack, simulate))
@@ -753,7 +758,7 @@ impl Slots<ItemStack> for Target<'_> {
                     return 0;
                 }
                 if !simulate {
-                    saw.insert(held);
+                    saw.insert(held, &filters::lets_id(&*self.host));
                 }
                 1
             }
@@ -811,7 +816,7 @@ pub fn feed_from_belt(
     stack: &Stack<ItemStack>,
 ) -> Option<Stack<ItemStack>> {
     let funnel = funnels.0.get_mut(&pos)?;
-    if !funnel.passes(stack.payload.item()) {
+    if !funnel.passes(&*host, &stack.payload) {
         return None;
     }
     let (amount, exact) = funnel.state.amount(true, funnel.count, funnel.up_to);
@@ -820,7 +825,7 @@ pub fn feed_from_belt(
     let left = take_from_belt(&mut target, stack, amount, exact);
     target.finish();
     if left.is_some() {
-        crate::redstone::redstone().passed.push((pos, stack.payload.item()));
+        crate::redstone::redstone().passed.push((pos, stack.payload.clone()));
         funnel.flap.swing(true);
         sounds.push(pos);
     }
@@ -840,7 +845,7 @@ pub fn feed_from_belt_end(
     simulate: bool,
 ) -> Stack<ItemStack> {
     let open = funnels.get(pos).filter(|f| {
-        f.state.accepts_items() && f.state.facing == Dir::Up && f.passes(stack.payload.item())
+        f.state.accepts_items() && f.state.facing == Dir::Up && f.passes(&*host, &stack.payload)
     });
     if open.is_none() {
         return stack.clone();
@@ -867,6 +872,45 @@ pub struct FunnelWrites {
     entities: Vec<(EntityRef, Option<ItemStack>)>,
     filter_sounds: Vec<Pos>,
     amount_sounds: Vec<Pos>,
+    trades: Vec<Trade>,
+}
+
+/// What a player gets for the filter item they put into a slot: `onShortInteract`.
+struct Trade {
+    player: u128,
+    /// The filter item that was there.
+    back: Option<ItemStack>,
+    /// The one from their hand.
+    used: Option<ItemStack>,
+    /// The slot doesn't take it.
+    refused: bool,
+}
+
+/// `Inventory.placeItemBackInInventory` and the hand.
+fn trade(host: &mut dyn ServerHost, level: LevelRef, trade: Trade) {
+    let Some(who) = host.player(trade.player) else { return };
+    if trade.refused {
+        let text = mod_api::Text::translate_with_fallback("create.logistics.filter.invalid_item", "Cannot use this item here.", Vec::new());
+        let _ = who.action_bar(host, text);
+        if let Some(at) = who.entity().position(&*host) {
+            let _ = level.play_sound(host, "create:deny", at, SoundSource::Players, 1.0, 1.0);
+        }
+        return;
+    }
+    let creative = who.is_creative(&*host).unwrap_or(false);
+    let same = |a: &ItemStack, b: &ItemStack| a.item() == b.item() && a.same_components(b);
+    if let Some(back) = trade.back {
+        let inventory = who.inventory_slots(&*host).unwrap_or_default();
+        if !creative || !inventory.iter().any(|(_, s)| same(s, &back)) {
+            let _ = who.give_stack(host, back);
+        }
+    }
+    if let Some(used) = trade.used.filter(|_| !creative)
+        && let Some((slot, held)) = crate::stock_hooks::hand_stack(&*host, who)
+        && same(&held, &used)
+    {
+        let _ = who.set_inventory_slot(host, slot, held.shrink(1));
+    }
 }
 
 /// `FunnelBlockEntity.tick`, `FunnelBlock.entityInside` and `DepotBehaviour.handleBeltFunnelOutput`.
@@ -1022,7 +1066,7 @@ fn try_insert(
     let Some(funnel) = funnels
         .0
         .get_mut(&pos)
-        .filter(|f| f.passes(stack.payload.item()))
+        .filter(|f| f.passes(&*host, &stack.payload))
     else {
         return stack.clone();
     };
@@ -1036,7 +1080,7 @@ fn try_insert(
     let left = insert_stacked(&mut target, stack, simulate);
     target.finish();
     if !simulate && left.count != stack.count {
-        crate::redstone::redstone().passed.push((pos, stack.payload.item()));
+        crate::redstone::redstone().passed.push((pos, stack.payload.clone()));
     }
     if !simulate && left.count != stack.count && funnel.state.has_flap() {
         funnel.flap.swing(true);
@@ -1174,8 +1218,8 @@ fn push_to_belt(
     };
     let stack = extract(
         &mut target,
-        |s| {
-            funnel.passes(s.payload.item())
+        |t, s| {
+            funnel.passes(t.host(), &s.payload)
                 // A saw holds one item, and a funnel only gives what fits whole.
                 && (!on_saw || s.count.min(amount) == 1)
                 && (!on_drain || s.count.min(amount) == 1 || !empties(&s.payload))
@@ -1186,13 +1230,13 @@ fn push_to_belt(
     );
     target.finish();
     let Some(stack) = stack else { return false };
-    crate::redstone::redstone().passed.push((pos, stack.payload.item()));
+    crate::redstone::redstone().passed.push((pos, stack.payload.clone()));
     if on_belt {
         belts.insert_direct(under, &probe(&stack), facing, false);
     } else {
         let held = HeldItem::of(host, &stack.payload).with_count(stack.count);
         if on_saw {
-            return storage.saws.entry(under).or_default().insert(held);
+            return storage.saws.entry(under).or_default().insert(held, &filters::lets_id(&*host));
         }
         if on_drain {
             let offset = (angle - 180) as f32 / 1080.0;
@@ -1244,7 +1288,7 @@ fn drop_item(
             Target::find(host, level, storage, Some(belts), names, angle, pos, facing)?;
         let stack = extract(
             &mut target,
-            |s| funnel.passes(s.payload.item()),
+            |t, s| funnel.passes(t.host(), &s.payload),
             exact,
             amount,
             simulate,
@@ -1267,7 +1311,7 @@ fn drop_item(
     let Some(stack) = run(host, false).and_then(|s| to_item(&s)) else {
         return false;
     };
-    crate::redstone::redstone().passed.push((pos, stack.item()));
+    crate::redstone::redstone().passed.push((pos, stack.clone()));
     let vertical = facing.axis() == Axis::Y;
     let up = facing == Dir::Up;
     let reach = match (vertical, up) {
@@ -1310,6 +1354,9 @@ pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: FunnelWr
     }
     for pos in writes.sounds {
         play_flap(host, level, pos);
+    }
+    for change in writes.trades {
+        trade(host, level, change);
     }
     let item_frame = "minecraft:entity.item_frame.add_item";
     let xylophone = "minecraft:block.note_block.iron_xylophone";
@@ -1475,6 +1522,120 @@ pub enum FilterChange {
     Price(u32),
 }
 
+fn one_of(mut stack: ItemStack) -> Option<ItemStack> {
+    stack.set_count(1).is_ok().then_some(stack)
+}
+
+/// The List, Attribute or Package Filter in the slot at `pos`.
+fn filter_item_at(st: &CreateState, pos: Pos, side: Option<Dir>) -> Option<ItemStack> {
+    let there = filter_items(st, pos).into_iter().find(|(at, _)| *at == side);
+    there.and_then(|(_, item)| item.data).map(|item| *item)
+}
+
+/// Every filter item in the block at `pos`, with the side of a tunnel it is on. They drop when
+/// the block goes; plain items were never taken.
+pub fn filter_items(st: &CreateState, pos: Pos) -> Vec<(Option<Dir>, HeldItem)> {
+    let mut all = Vec::new();
+    let mut add = |side: Option<Dir>, item: Option<&ItemStack>| {
+        if let Some(item) = item
+            && let Some(id) = st.item_names.get(&item.item()).filter(|id| filters::is_filter(id))
+        {
+            all.push((side, HeldItem { item_id: id.clone(), count: 1, data: Some(Box::new(item.clone())) }));
+        }
+    };
+    if let Some(watcher) = crate::redstone::redstone().watchers.get(&pos) {
+        add(None, watcher.filter.as_ref());
+    }
+    add(None, st.funnels.get(pos).and_then(|f| f.filter.as_ref()));
+    add(None, st.storage.chutes.get(pos).and_then(|c| c.filter.item.as_ref()));
+    add(None, st.storage.deployers.get(&pos).and_then(|d| d.filter.as_ref()));
+    for (side, item) in st.tunnels.get(pos).into_iter().flat_map(|t| &t.filters) {
+        add(Some(*side), Some(item));
+    }
+    let held = [
+        st.storage.basins.get(&pos).and_then(|b| b.filter.as_ref()),
+        st.storage.saws.get(&pos).and_then(|s| s.filter.as_ref()),
+        st.storage.pipes.get(pos).and_then(|p| p.filter.as_ref()),
+    ];
+    for item in held.into_iter().flatten().filter(|h| filters::is_filter(&h.item_id)) {
+        all.push((None, item.clone()));
+    }
+    all
+}
+
+/// `FilteringBehaviour.setFilter` for whatever is at `pos`: whether it takes the item, or None when
+/// nothing there has a filter.
+fn set_filter(
+    host: &dyn Host,
+    st: &mut CreateState,
+    pos: Pos,
+    side: Option<Dir>,
+    held: Option<ItemStack>,
+    id: Option<&str>,
+) -> Option<bool> {
+    if let Some(watcher) = crate::redstone::redstone().watchers.get_mut(&pos) {
+        watcher.filter = held;
+        watcher.look_again();
+        return Some(true);
+    }
+    if let Some(side) = side {
+        let tunnel = st.tunnels.get_mut(pos).filter(|t| t.has_side(side))?;
+        tunnel.filters.retain(|(d, _)| *d != side);
+        tunnel.filters.extend(held.map(|f| (side, f)));
+        return Some(true);
+    }
+    if let Some(chute) = st.storage.chutes.get_mut(pos).filter(|c| c.state.smart) {
+        let filter = &mut chute.filter;
+        filter.max = crate::chute_hooks::max_count(host, held.as_ref());
+        filter.item = held;
+        if !filter.up_to && filter.item.is_some() {
+            filter.count = filter.count.min(filter.max);
+        }
+        return Some(true);
+    }
+    if let Some(cloth) = st.cloths.all.get_mut(&pos).filter(|c| c.is_shop()) {
+        if id.is_some_and(|id| id == crate::cloths::LIST || filters::is_filter(id)) {
+            return Some(false);
+        }
+        cloth.price = held.and_then(|s| to_stack(host, &s)).map(|s| s.payload);
+        return Some(true);
+    }
+    // These also test recipes and fluids.
+    let named = held.as_ref().map(|s| {
+        // A filter item keeps its data, or a new one couldn't be told apart when it drops.
+        let mut named = HeldItem::of(host, s).with_count(1);
+        if filters::is_filter(&named.item_id) {
+            named.data = Some(Box::new(s.clone()));
+        }
+        named
+    });
+    if st.known_basins.contains(&pos) {
+        let basin = st.storage.basin(pos);
+        basin.filter = named;
+        basin.changed = true;
+        return Some(true);
+    }
+    if let Some(deployer) = st.storage.deployers.get_mut(&pos) {
+        deployer.filter = held;
+        return Some(true);
+    }
+    if let Some(pipe) = st.storage.pipes.get_mut(pos).filter(|p| p.shape.kind == crate::pipes::Kind::Smart) {
+        pipe.filter = named;
+        st.storage.pipes.propagate(pos);
+        return Some(true);
+    }
+    if st.kinetics.nodes.get(&pos).is_some_and(|n| n.block_id == crate::saw::ID) {
+        st.storage.saws.entry(pos).or_default().filter = named;
+        return Some(true);
+    }
+    let funnel = st.funnels.0.get_mut(&pos)?;
+    funnel.filter = held;
+    if !funnel.up_to && funnel.filter.is_some() {
+        funnel.count = funnel.count.min(funnel.max_count(host));
+    }
+    Some(true)
+}
+
 fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut FunnelWrites) {
     for (pos, change) in std::mem::take(&mut st.pending_filters) {
         match change {
@@ -1485,86 +1646,27 @@ fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut Funne
                     Some(slots.into_iter().find(|(i, _)| *i == slot).map(|(_, s)| s))
                 });
                 let Some(held) = held else { continue };
-                let id = held
-                    .as_ref()
-                    .and_then(|s| crate::resolve_item_with_state(host, st, s.item()));
-                // Filter items carry lists that aren't ported, so they must not pass as items.
-                if matches!(
-                    id.as_deref(),
-                    Some(
-                        "create:wrench"
-                            | "create:mechanical_arm"
-                            | "create:filter"
-                            | "create:attribute_filter"
-                            | "create:package_filter"
-                    )
-                ) {
+                let id = held.as_ref().and_then(|s| crate::resolve_item_with_state(host, st, s.item()));
+                // `canShortInteract`
+                if matches!(id.as_deref(), Some("create:wrench" | "create:mechanical_arm")) {
                     continue;
                 }
-                if let Some(watcher) = crate::redstone::redstone().watchers.get_mut(&pos) {
-                    watcher.filter = held;
-                    watcher.look_again();
-                    writes.filter_sounds.push(pos);
-                    continue;
-                }
-                if let FilterChange::TunnelItem { side, .. } = change {
-                    if let Some(tunnel) = st.tunnels.get_mut(pos).filter(|t| t.has_side(side)) {
-                        tunnel.filters.retain(|(d, _)| *d != side);
-                        tunnel.filters.extend(held.map(|f| (side, f)));
-                        writes.filter_sounds.push(pos);
-                    }
-                    continue;
-                }
-                if let Some(chute) = st.storage.chutes.get_mut(pos).filter(|c| c.state.smart) {
-                    let filter = &mut chute.filter;
-                    filter.max = crate::chute_hooks::max_count(host, held.as_ref());
-                    filter.item = held;
-                    if !filter.up_to && filter.item.is_some() {
-                        filter.count = filter.count.min(filter.max);
-                    }
-                    writes.filter_sounds.push(pos);
-                    continue;
-                }
-                if st.known_basins.contains(&pos) && (held.is_none() || id.is_some()) {
-                    let basin = st.storage.basin(pos);
-                    basin.filter = id;
-                    basin.changed = true;
-                    writes.filter_sounds.push(pos);
-                    continue;
-                }
-                if let Some(cloth) = st.cloths.all.get_mut(&pos).filter(|c| c.is_shop()) {
-                    if id.as_deref() != Some(crate::cloths::LIST) {
-                        cloth.price = held.and_then(|s| to_stack(host, &s)).map(|s| s.payload);
-                        writes.filter_sounds.push(pos);
-                    }
-                    continue;
-                }
-                if let Some(deployer) = st.storage.deployers.get_mut(&pos) {
-                    deployer.filter = held;
-                    writes.filter_sounds.push(pos);
-                    continue;
-                }
-                let smart_pipe = st.storage.pipes.get_mut(pos).filter(|p| p.shape.kind == crate::pipes::Kind::Smart);
-                if let Some(pipe) = smart_pipe.filter(|_| held.is_none() || id.is_some()) {
-                    pipe.filter = id;
-                    st.storage.pipes.propagate(pos);
-                    writes.filter_sounds.push(pos);
-                    continue;
-                }
-                let is_saw = st.kinetics.nodes.get(&pos).is_some_and(|n| n.block_id == crate::saw::ID);
-                if is_saw && (held.is_none() || id.is_some()) {
-                    st.storage.saws.entry(pos).or_default().filter = id;
-                    writes.filter_sounds.push(pos);
-                    continue;
-                }
-                let Some(funnel) = st.funnels.0.get_mut(&pos) else {
-                    continue;
+                let side = match change {
+                    FilterChange::TunnelItem { side, .. } => Some(side),
+                    _ => None,
                 };
-                funnel.filter = held;
-                if !funnel.up_to && funnel.filter.is_some() {
-                    funnel.count = funnel.count.min(funnel.max_count(host));
+                let special = id.as_deref().is_some_and(filters::is_filter);
+                let held = held.and_then(|h| if special { one_of(h) } else { Some(h) });
+                let back = filter_item_at(st, pos, side);
+                let used = held.clone().filter(|_| special);
+                match set_filter(host, st, pos, side, held, id.as_deref()) {
+                    Some(true) => {
+                        writes.filter_sounds.push(pos);
+                        writes.trades.push(Trade { player, back, used, refused: false });
+                    }
+                    Some(false) => writes.trades.push(Trade { player, back: None, used: None, refused: true }),
+                    None => {}
                 }
-                writes.filter_sounds.push(pos);
             }
             FilterChange::TunnelMode(mode) => {
                 if st.tunnels.get(pos).is_some_and(|t| t.mode != mode) {

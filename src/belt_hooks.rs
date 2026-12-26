@@ -454,8 +454,12 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
         Some(self.tunnels)
     }
 
+    fn lets(&self, filter: &ItemStack, item: &ItemStack) -> bool {
+        crate::filters::test(&*self.host, Some(filter), item)
+    }
+
     fn neighbour_passes(&self, pos: Pos, item: &ItemStack) -> bool {
-        self.funnels.get(pos).is_none_or(|f| f.passes(item.item()))
+        self.funnels.get(pos).is_none_or(|f| f.passes(&*self.host, item))
     }
 
     fn random(&mut self, bound: u32) -> u32 {
@@ -491,7 +495,7 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
         let mut left = item.stack.clone();
         if let Some(chute) = self.storage.chutes.get_mut(pos) {
             if chute.open_to_input {
-                left.count -= chute.insert(&item.stack, simulate);
+                left.count -= chute.insert(&item.stack, simulate, &crate::filters::lets(&*self.host));
             }
             return left;
         }
@@ -522,7 +526,7 @@ impl BeltAccess<ItemStack> for ServerAccess<'_> {
             crate::saw::ID if block.contains("facing=up") => {
                 if self.storage.saws.get(&pos).is_none_or(|s| s.is_empty()) {
                     if !simulate {
-                        self.storage.saws.entry(pos).or_default().insert(held);
+                        self.storage.saws.entry(pos).or_default().insert(held, &crate::filters::lets_id(&*self.host));
                     }
                     left.count -= 1;
                 }

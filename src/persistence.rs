@@ -600,8 +600,23 @@ fn read_vault<T>(items: &impl Items<T>, c: &Compound, axis: crate::kinetics::Axi
     part
 }
 
+/// A filter that tests more than items: only its name, unless it has data.
+fn write_filter(items: &impl Items<ItemStack>, c: &mut Compound, filter: Option<&HeldItem>) {
+    if let Some(filter) = filter {
+        match filter.data {
+            Some(_) => put(c, "Filter", Tag::Compound(write_held(items, filter))),
+            None => put_text(c, "Filter", &filter.item_id),
+        }
+    }
+}
+
+fn read_filter(items: &impl Items<ItemStack>, c: &Compound) -> Option<HeldItem> {
+    let plain = text(c, "Filter").map(|id| HeldItem::new(id, 1));
+    plain.or_else(|| read_held(items, child(c, "Filter")?))
+}
+
 /// `PipeConnection.serializeNBT` of every side, a valve's pointer and a filter.
-fn write_pipe(pipe: &crate::pipes::Pipe) -> Compound {
+fn write_pipe(items: &impl Items<ItemStack>, pipe: &crate::pipes::Pipe) -> Compound {
     let mut c = Compound::new();
     for (side, connection) in Dir::ALL.into_iter().zip(&pipe.sides) {
         let Some(connection) = connection else { continue };
@@ -626,13 +641,11 @@ fn write_pipe(pipe: &crate::pipes::Pipe) -> Compound {
     if matches!(pipe.shape.kind, crate::pipes::Kind::Valve { .. }) {
         put_float(&mut c, "Pointer", pipe.pointer[1]);
     }
-    if let Some(filter) = &pipe.filter {
-        put_text(&mut c, "Filter", filter);
-    }
+    write_filter(items, &mut c, pipe.filter.as_ref());
     c
 }
 
-fn read_pipe(c: &Compound, shape: crate::pipes::Shape) -> crate::pipes::Pipe {
+fn read_pipe(items: &impl Items<ItemStack>, c: &Compound, shape: crate::pipes::Shape) -> crate::pipes::Pipe {
     let mut pipe = crate::pipes::Pipe::new(shape);
     for side in Dir::ALL {
         let Some(s) = child(c, side.name()) else { continue };
@@ -653,7 +666,7 @@ fn read_pipe(c: &Compound, shape: crate::pipes::Shape) -> crate::pipes::Pipe {
     if let Some(pointer) = float(c, "Pointer") {
         pipe.pointer = [pointer; 2];
     }
-    pipe.filter = text(c, "Filter");
+    pipe.filter = read_filter(items, c);
     pipe
 }
 
@@ -833,9 +846,7 @@ fn write_basin(items: &impl Items<ItemStack>, basin: &BasinState) -> Option<Comp
     put(&mut c, "OutputTanks", list(core.output_fluids.iter().flatten().map(fluid)));
     put(&mut c, "Overflow", list(core.overflow.iter().map(item)));
     put(&mut c, "FluidOverflow", list(core.fluid_overflow.iter().map(fluid)));
-    if let Some(filter) = &basin.filter {
-        put_text(&mut c, "Filter", filter);
-    }
+    write_filter(items, &mut c, basin.filter.as_ref());
     if let Some(side) = basin.preferred {
         put_int(&mut c, "PreferredSpoutput", side as i32);
     }
@@ -877,7 +888,7 @@ fn read_basin(stacks: &impl Items<ItemStack>, c: &Compound) -> BasinState {
     }
     basin.core.overflow = items("Overflow");
     basin.core.fluid_overflow = fluids("FluidOverflow");
-    basin.filter = text(c, "Filter");
+    basin.filter = read_filter(stacks, c);
     basin.preferred = side(c, "PreferredSpoutput");
     basin.disabled = children(c, "DisabledSpoutput").filter_map(|d| side(d, "Side")).collect();
     basin
@@ -1554,9 +1565,7 @@ fn write_saw(items: &impl Items<ItemStack>, saw: &SawState) -> Option<Compound> 
     put_float(&mut c, "RecipeTime", saw.cycle.duration);
     put_bool(&mut c, "AppliedRecipe", saw.cycle.applied);
     put_int(&mut c, "RecipeIndex", saw.cycle.recipe_index as i32);
-    if let Some(filter) = &saw.filter {
-        put_text(&mut c, "Filter", filter);
-    }
+    write_filter(items, &mut c, saw.filter.as_ref());
     Some(c)
 }
 
@@ -1564,7 +1573,7 @@ fn read_saw(items: &impl Items<ItemStack>, c: &Compound) -> SawState {
     let mut saw = SawState {
         input: child(c, "Input").and_then(|i| read_held(items, i)),
         outputs: children(c, "Outputs").filter_map(|i| read_held(items, i)).collect(),
-        filter: text(c, "Filter"),
+        filter: read_filter(items, c),
         ..SawState::default()
     };
     saw.cycle.remaining = float(c, "ProcessingTime").unwrap_or(-1.0);
@@ -1830,7 +1839,7 @@ fn machines(host: &dyn Host, st: &CreateState) -> (BTreeMap<Pos, Compound>, Hash
     }
     for (pos, pipe) in storage.pipes.iter() {
         blocks.insert(pos);
-        add(pos, "Pipe", write_pipe(pipe));
+        add(pos, "Pipe", write_pipe(&host, pipe));
     }
     for (&pos, bracket) in &storage.brackets {
         let mut c = Compound::new();
@@ -2260,7 +2269,7 @@ pub fn restore_ghost(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, 
         }
         pipe if crate::pipes::BLOCKS.contains(&pipe) => {
             if let (Some(c), Some(old)) = (child(c, "Pipe"), st.storage.pipes.get(pos)) {
-                let pipe = read_pipe(c, old.shape);
+                let pipe = read_pipe(&host, c, old.shape);
                 st.storage.pipes.restore(pos, pipe);
             }
         }

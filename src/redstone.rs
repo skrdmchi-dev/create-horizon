@@ -274,7 +274,7 @@ pub struct Redstone {
     /// Threshold Switches and Smart Observers.
     pub watchers: BTreeMap<Pos, Watcher>,
     /// What went through a funnel this tick.
-    pub passed: Vec<(Pos, ItemKey)>,
+    pub passed: Vec<(Pos, ItemStack)>,
     /// Levers, bells and placards.
     pub fixtures: crate::fixtures::Fixtures,
     /// What the Threshold Switch's window sent.

@@ -68,6 +68,8 @@ mod boards;
 mod links;
 mod link_screen;
 mod nixie;
+mod filter_screen;
+mod filters;
 mod fixtures;
 mod nozzles;
 mod observers;
@@ -209,6 +211,8 @@ struct CreateState {
     sequencer_ui: Option<gearshifts::Ui>,
     threshold_ui: Option<threshold_screen::Ui>,
     link_ui: Option<link_screen::Ui>,
+    filter_ui: Option<filter_screen::Ui>,
+    filter_edits: Vec<filter_screen::Edit>,
     links: links::Links,
     fixtures: fixtures::Client,
     boards: HashMap<engine::kinetics::Pos, boards::Shown>,
@@ -275,6 +279,9 @@ impl CreateState {
         self.sequencer_ui = None;
         self.threshold_ui = None;
         self.link_ui = None;
+        self.filter_ui = None;
+        self.filter_edits.clear();
+        filters::forget_world();
         self.links = links::Links::default();
         self.fixtures = fixtures::Client::default();
         self.boards.clear();
@@ -670,6 +677,19 @@ fn throws_list_away(host: &HostSide, player: u128, stack: Option<&ItemStack>) ->
         HostSide::Server(server) => {
             cloths::is_list(&**server, stack)
                 && server.player(player).and_then(|p| p.is_secondary_use_active(&**server)).unwrap_or(false)
+        }
+    }
+}
+
+/// `FilterItem.use`: whether the click opens the filter's window.
+fn opens_filter(host: &HostSide, player: u128, stack: &ItemStack) -> bool {
+    match host {
+        HostSide::Client(client) => {
+            !client.is_key_down("key.keyboard.left.shift") && filters::is_filter(&stack.item().id(&**client).to_string())
+        }
+        HostSide::Server(server) => {
+            filters::is_filter(&stack.item().id(&**server).to_string())
+                && !server.player(player).and_then(|p| p.is_secondary_use_active(&**server)).unwrap_or(false)
         }
     }
 }
@@ -1528,6 +1548,7 @@ fn apply_block_change(
     let blaze = new.property(meta, "blaze").ok().flatten();
     let axis_along_first = new.property(meta, "axis_along_first").ok().flatten();
     let old_id = meta.name(old.block()).ok();
+    let filters = state().lock().map(|st| funnel_hooks::filter_items(&st, pos)).unwrap_or_default();
     if redstone::follows(id) || old_id.is_some_and(redstone::follows) {
         let receiver = new.property(meta, "receiver").ok().flatten() == Some("true");
         let text = format!("{id}[facing={},receiver={receiver}]", facing.unwrap_or("north"));
@@ -1560,9 +1581,7 @@ fn apply_block_change(
         hose_hooks::set_state(&mut st, pos, id == hoses::ID);
         brackets::follow(&mut st, pos, id, |key| new.property(meta, key).ok().flatten());
         let shape = pipes::Shape::from_props(id, |key| new.property(meta, key).ok().flatten());
-        if let Some(filter) = st.storage.pipes.set_state(pos, shape) {
-            st.dropped_items.push((pos, HeldItem::new(filter, 1)));
-        }
+        let _ = st.storage.pipes.set_state(pos, shape);
         // Tanks tell nobody when only their look changes.
         if old_id != Some(id) || tanks::kind(id).is_none() {
             let loggable = new.property(meta, "waterlogged").ok().flatten().is_some();
@@ -1677,6 +1696,12 @@ fn apply_block_change(
             sync_burner_record(&mut st, pos, blaze, facing, above_basin);
         } else {
             st.burners.remove(&pos);
+        }
+        // `FilteringBehaviour.destroy`
+        if !filters.is_empty() {
+            let left = funnel_hooks::filter_items(&st, pos);
+            let gone = filters.into_iter().filter(|(side, _)| left.iter().all(|(there, _)| there != side));
+            st.dropped_items.extend(gone.map(|(_, item)| (pos, item)));
         }
     }
 }
@@ -2363,6 +2388,7 @@ impl Hooks for CreateMod {
             || stock_screen::screen_key(host, event.key, event.modifiers) || gearshifts::screen_key(host, event.key)
             || threshold_screen::screen_key(host, event.key)
             || link_screen::screen_key(host, event.key)
+            || filter_screen::screen_key(host, event.key)
         {
             return Flow::Cancel;
         }
@@ -2373,6 +2399,7 @@ impl Hooks for CreateMod {
         let _in = dims::at(&*host);
         if gauge_screen::screen_char(host, event.c) || frogport_screen::screen_char(host, event.c) || stock_screen::screen_char(host, event.c)
             || link_screen::screen_char(host, event.c)
+            || filter_screen::screen_char(host, event.c)
         {
             return Flow::Cancel;
         }
@@ -2387,6 +2414,7 @@ impl Hooks for CreateMod {
             || gearshifts::screen_pressed(host, event.screen, event.button)
             || threshold_screen::screen_pressed(host, event.screen, event.button)
             || link_screen::screen_pressed(host, event.screen, event.button)
+            || filter_screen::screen_pressed(host, event.screen, event.button, event.modifiers)
         {
             return Flow::Cancel;
         }
@@ -2435,12 +2463,14 @@ impl Hooks for CreateMod {
 
     fn component_types(&self, _context: &RegistrationContext, event: &mut mod_api::ComponentTypesEvent<'_>) {
         event.types.extend([packages::CONTENTS, packages::ADDRESS, packages::ORDER].map(str::to_owned));
+        event.types.extend(filters::COMPONENTS.map(str::to_owned));
     }
 
     fn item_tooltip(&self, host: &dyn ClientHost, event: &mut mod_api::ItemTooltipEvent<'_>) {
         let _in = dims::at(&*host);
         stock_hooks::item_tooltip(host, event);
         cloths::item_tooltip(host, event);
+        filters::item_tooltip(host, event);
         jei::item_tooltip(host, event);
     }
 
@@ -2959,6 +2989,7 @@ impl Hooks for CreateMod {
             || gauge_screen::screen_scrolled(host, event.screen, dy > 0.0, shift)
             || threshold_screen::screen_scrolled(host, event.screen, dy > 0.0, shift)
             || link_screen::screen_scrolled(host, event.screen, dy > 0.0, shift)
+            || filter_screen::screen_scrolled(host, event.screen, dy > 0.0, shift)
         {
             return Flow::Cancel;
         }
@@ -4587,6 +4618,13 @@ impl Hooks for CreateMod {
             *event.cancellation_result = InteractionResult::Success;
             return Flow::Cancel;
         }
+        if event.click.hand == Hand::Main && opens_filter(&host, event.click.player, event.click.stack) {
+            if let HostSide::Client(client) = &host {
+                filter_screen::open(&**client, event.click.stack);
+            }
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
+        }
         let held_id = match host {
             HostSide::Client(client) => {
                 let looking_at_fluid_block = matches!(
@@ -5287,6 +5325,8 @@ impl CreateMod {
         packager_hooks::apply_writes(host, overworld, packager_writes);
         observers::apply_writes(host, overworld, watcher_writes);
         stock_hooks::apply_writes(host, overworld, stock_writes);
+        let edits = state().lock().map(|mut st| std::mem::take(&mut st.filter_edits)).unwrap_or_default();
+        filter_screen::apply(host, edits);
         frogport_hooks::apply_writes(host, overworld, frogport_writes);
         gauge_hooks::apply_writes(host, overworld, gauge_writes);
         fan_hooks::apply_writes(host, overworld, fan_writes);

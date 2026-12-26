@@ -117,12 +117,13 @@ fn machines_keep_what_they_hold() {
     basin.insert("minecraft:sand", 3, 64, false);
     basin.fill("minecraft:water", 250);
     basin.fill("minecraft:lava", 100);
-    basin.filter = Some("minecraft:andesite".into());
+    basin.filter = Some(HeldItem::new("minecraft:andesite", 1));
     basin.preferred = Some(Dir::East);
     basin.disabled = vec![Dir::North];
     let again = read_basin(&Plain, &write_basin(&Plain, &basin).unwrap());
     assert_eq!(again.core, basin.core);
-    assert_eq!((again.filter, again.preferred, again.disabled), (basin.filter, basin.preferred, basin.disabled));
+    assert_eq!(again.filter.unwrap().item_id, "minecraft:andesite");
+    assert_eq!((again.preferred, again.disabled), (basin.preferred, basin.disabled));
 
     let mill = MillstoneState {
         input: Some(held("minecraft:wheat", 9)),
@@ -169,13 +170,13 @@ fn a_chute_keeps_its_item_and_filter() {
 #[test]
 fn a_saw_goes_on_where_it_stopped() {
     let mut saw = SawState::default();
-    assert!(saw.insert(HeldItem::new("minecraft:oak_log", 1)));
+    assert!(saw.insert(HeldItem::new("minecraft:oak_log", 1), &|_, _| true));
     saw.cycle.remaining = 12.5;
     saw.cycle.recipe_index = 3;
-    saw.filter = Some("minecraft:oak_planks".to_owned());
+    saw.filter = Some(HeldItem::new("minecraft:oak_planks", 1));
     let read = read_saw(&Plain, &write_saw(&Plain, &saw).unwrap());
     assert_eq!(read.input.unwrap().item_id, "minecraft:oak_log");
-    assert_eq!((read.cycle, read.filter), (saw.cycle, saw.filter));
+    assert_eq!((read.cycle, read.filter.unwrap().item_id.as_str()), (saw.cycle, "minecraft:oak_planks"));
     assert!(write_saw(&Plain, &SawState::default()).is_none());
 
     let mut crusher = Crusher::default();

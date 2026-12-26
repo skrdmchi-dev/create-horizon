@@ -9,6 +9,7 @@ use crate::engine::placement::Direction as Dir;
 use crate::engine::saw_processing::{
     Action, CuttingCycle, item_motion, source_recipe_order, stonecutting_source_id,
 };
+use crate::filters::lets_id;
 use crate::funnel_hooks::{self, FunnelWrites};
 use crate::funnels::Slot;
 use crate::recipes::HeldItem;
@@ -25,8 +26,11 @@ pub struct SawState {
     pub outputs: Vec<HeldItem>,
     pub cycle: CuttingCycle,
     /// The recipe filter: only recipes with this result are cut.
-    pub filter: Option<String>,
+    pub filter: Option<HeldItem>,
 }
+
+/// Whether a filter lets a new item with this name through.
+pub type LetsId<'a> = &'a dyn Fn(Option<&HeldItem>, &str) -> bool;
 
 struct Recipe {
     output: &'static str,
@@ -35,12 +39,12 @@ struct Recipe {
 }
 
 /// Every recipe for `item` whose result passes the filter, in the order Create finds them.
-fn recipes(item: &str, filter: Option<&str>) -> Vec<Recipe> {
+fn recipes(item: &str, filter: Option<&HeldItem>, lets: LetsId) -> Vec<Recipe> {
     let first = SAW_RECIPES.partition_point(|r| r.0 < item);
     let mut found: Vec<_> = SAW_RECIPES[first..]
         .iter()
         .take_while(|r| r.0 == item)
-        .filter(|r| filter.is_none_or(|f| f == r.2))
+        .filter(|r| lets(filter, r.2))
         .filter_map(|r| Some((stonecutting_source_id(r.1)?, r)))
         .collect();
     found.sort_by_key(|(id, _)| source_recipe_order(id));
@@ -60,25 +64,25 @@ impl SawState {
     }
 
     /// Takes one item, the slot limit while `bulkCutting` is off, and starts cutting it.
-    pub fn insert(&mut self, item: HeldItem) -> bool {
+    pub fn insert(&mut self, item: HeldItem, lets: LetsId) -> bool {
         if !self.is_empty() {
             return false;
         }
         self.input = Some(HeldItem { count: 1, ..item });
-        self.start();
+        self.start(lets);
         true
     }
 
-    fn start(&mut self) {
+    fn start(&mut self, lets: LetsId) {
         let Some(input) = &self.input else { return };
-        let durations: Vec<u32> = recipes(&input.item_id, self.filter.as_deref()).iter().map(|r| r.duration).collect();
+        let durations: Vec<u32> = recipes(&input.item_id, self.filter.as_ref(), lets).iter().map(|r| r.duration).collect();
         self.cycle.start(input.count, &durations);
     }
 
     /// `applyRecipe`: an item without a recipe stays as it is and leaves again.
-    fn apply(&mut self) {
+    fn apply(&mut self, lets: LetsId) {
         if let Some(input) = self.input.clone() {
-            let found = recipes(&input.item_id, self.filter.as_deref());
+            let found = recipes(&input.item_id, self.filter.as_ref(), lets);
             if let Some(i) = self.cycle.select_current(found.len()) {
                 self.input = None;
                 self.outputs = vec![HeldItem::new(found[i].output, found[i].count * input.count)];
@@ -182,7 +186,7 @@ pub(crate) fn tick(
             if let Some((i, (entity, stack, _))) = lying
             {
                 let mut rest = stack.clone();
-                if st.storage.saws.entry(pos).or_default().insert(HeldItem::of(host, stack)) {
+                if st.storage.saws.entry(pos).or_default().insert(HeldItem::of(host, stack), &lets_id(&*host)) {
                     taken.insert(i);
                     if stack.count() > 1 && rest.set_count(stack.count() - 1).is_ok() {
                         writes.shrinks.push((*entity, rest));
@@ -200,7 +204,7 @@ pub(crate) fn tick(
         let top = [at[0] + 0.5, at[1] + 0.95, at[2] + 0.5];
         match saw.cycle.tick(rpm, saw.input.is_some()) {
             Action::Idle => {}
-            Action::Start => saw.start(),
+            Action::Start => saw.start(&lets_id(&*host)),
             Action::Advance => {
                 let shown = saw.input.as_ref().or(saw.outputs.first());
                 if let Some(item) = shown {
@@ -223,7 +227,7 @@ pub(crate) fn tick(
                         saw.outputs = items.map(|s| HeldItem::of(&*host, &s)).collect();
                         saw.cycle.finish_application();
                     }
-                    None => saw.apply(),
+                    None => saw.apply(&lets_id(&*host)),
                 }
                 if let Some(id) = cut {
                     // `SAW_ACTIVATE_WOOD` / `SAW_ACTIVATE_STONE`, played at volume 3.
@@ -443,6 +447,8 @@ pub fn fell(
 mod tests {
     use super::*;
 
+    const PLAIN: fn(Option<&HeldItem>, &str) -> bool = |filter, id| filter.is_none_or(|f| f.item_id == id);
+
     #[test]
     fn logs_become_stripped_logs_then_six_planks() {
         for (input, output, count) in [
@@ -450,7 +456,7 @@ mod tests {
             ("minecraft:stripped_oak_log", "minecraft:oak_planks", 6),
             ("create:andesite_alloy", "create:shaft", 6),
         ] {
-            let found = recipes(input, None);
+            let found = recipes(input, None, &PLAIN);
             assert!(found.iter().any(|r| r.output == output && r.count == count), "{input}");
         }
         assert!(SAW_RECIPES.is_sorted_by_key(|r| r.0));
@@ -459,17 +465,17 @@ mod tests {
     #[test]
     fn the_filter_picks_the_result() {
         let mut saw = SawState {
-            filter: Some("minecraft:oak_slab".into()),
+            filter: Some(HeldItem::new("minecraft:oak_slab", 1)),
             ..SawState::default()
         };
         for _ in 0..2 {
-            saw.insert(HeldItem::new("minecraft:oak_planks", 1));
-            saw.apply();
+            saw.insert(HeldItem::new("minecraft:oak_planks", 1), &PLAIN);
+            saw.apply(&PLAIN);
             let out = saw.take_all();
             assert_eq!((out[0].item_id.as_str(), out[0].count), ("minecraft:oak_slab", 2));
         }
         // Nothing makes slabs out of logs, so the log passes through.
-        saw.insert(HeldItem::new("minecraft:oak_log", 1));
+        saw.insert(HeldItem::new("minecraft:oak_log", 1), &PLAIN);
         assert_eq!(saw.cycle.duration, 10.0);
     }
 
@@ -489,7 +495,7 @@ mod tests {
         assert!(saw.insert(HeldItem::new("minecraft:diamond", 1)));
         assert!(!saw.insert(HeldItem::new("minecraft:diamond", 1)));
         assert_eq!(saw.cycle.duration, 10.0);
-        saw.apply();
+        saw.apply(&PLAIN);
         assert_eq!(saw.take_all()[0].item_id, "minecraft:diamond");
         assert!(saw.is_empty());
     }

@@ -356,11 +356,6 @@ impl<T: SameItem> Tunnel<T> {
         self.filters.iter().find(|(d, _)| *d == side).map(|(_, f)| f)
     }
 
-    /// `SidedFilteringBehaviour.test`.
-    fn passes(&self, side: Dir, item: &T) -> bool {
-        self.filter(side).is_none_or(|f| f.same_item(item))
-    }
-
     pub fn has_distribution(&self) -> bool {
         self.state.brass
             && !self.flaps.is_empty()
@@ -368,8 +363,9 @@ impl<T: SameItem> Tunnel<T> {
                 || self.flaps.iter().any(|(d, _)| d.axis() != self.state.axis))
     }
 
-    pub fn can_insert(&self, side: Dir, item: &T) -> bool {
-        self.passes(side, item) && (!self.has_distribution() || self.stack.is_none())
+    /// `canInsert`, for what passes the filter.
+    pub fn has_room(&self) -> bool {
+        !self.has_distribution() || self.stack.is_none()
     }
 
     pub fn can_take_items(&self) -> bool {
@@ -427,11 +423,13 @@ impl<T: SameItem + Clone> Tunnels<T> {
     }
 
     /// `updateTunnelConnections` for every tunnel. `funnel` is the belt funnel at a position.
-    pub fn connect(&mut self, funnel: impl Fn(Pos) -> Option<FunnelState>) {
+    /// Returns the filters of sides that closed.
+    pub fn connect(&mut self, funnel: impl Fn(Pos) -> Option<FunnelState>) -> Vec<(Pos, T)> {
+        let mut gone = Vec::new();
         let positions: BTreeSet<Pos> = self.0.keys().copied().collect();
         for (pos, tunnel) in &mut self.0 {
             let open: Vec<Dir> = tunnel.state.sides().collect();
-            tunnel.filters.retain(|(d, _)| open.contains(d));
+            gone.extend(tunnel.filters.extract_if(.., |(d, _)| !open.contains(d)).map(|(_, f)| (*pos, f)));
             let hidden = |d: Dir| {
                 let next = add(*pos, d.vector());
                 positions.contains(&next)
@@ -473,6 +471,7 @@ impl<T: SameItem + Clone> Tunnels<T> {
         for (pos, mode) in modes {
             self.set_mode(pos, mode);
         }
+        gone
     }
 
     /// `getAdjacent`: the next brass tunnel along the row, connected or not.
@@ -558,6 +557,12 @@ pub fn tick<T: Clone + PartialEq + SameItem>(
 
 fn tunnel_at<T: SameItem + Clone>(access: &mut impl BeltAccess<T>, pos: Pos) -> Option<&mut Tunnel<T>> {
     access.tunnels()?.get_mut(pos)
+}
+
+/// `SidedFilteringBehaviour.test`.
+pub fn passes<T: SameItem + Clone>(access: &mut impl BeltAccess<T>, pos: Pos, side: Dir, item: &T) -> bool {
+    let filter = access.tunnels().and_then(|t| t.get(pos)?.filter(side).cloned());
+    filter.is_none_or(|f| access.lets(&f, item))
 }
 
 fn tick_one<T: Clone + PartialEq + SameItem>(
@@ -723,7 +728,7 @@ fn insert<T: Clone + PartialEq + SameItem>(
         return Some(0);
     }
     // Outputs are always open sides, so the filter is the tunnel's own.
-    if !tunnel_at(access, pos)?.passes(side, &stack.payload) {
+    if !passes(access, pos, side, &stack.payload) {
         return None;
     }
     let belt = below(pos);

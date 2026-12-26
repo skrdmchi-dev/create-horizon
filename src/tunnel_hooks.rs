@@ -12,6 +12,7 @@ use crate::belts::{BeltSegment, Casing};
 use crate::engine::kinetics::Pos;
 use crate::engine::placement::Direction as Dir;
 use crate::engine::transport::Slope;
+use crate::filters;
 use crate::funnel_hooks::{self, FilterChange};
 use crate::tunnels::{self, HORIZONTAL, MODE_SLOT, SameItem, TunnelState, add, above, below};
 use crate::{CreateState, state};
@@ -157,7 +158,11 @@ pub(crate) fn update_blocks(
     let CreateState {
         tunnels, funnels, ..
     } = st;
-    tunnels.connect(|pos| funnels.get(pos).map(|f| f.state));
+    for (pos, filter) in tunnels.connect(|pos| funnels.get(pos).map(|f| f.state)) {
+        if filters::is_filter(&filter.item().id(host)) {
+            writes.drops.push((pos, filter));
+        }
+    }
 }
 
 pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: TunnelWrites) {

@@ -454,6 +454,7 @@ fn finish(st: &mut CreateState) {
 
 pub fn client_tick(host: &mut dyn ClientHost) {
     requester::client_tick(host);
+    crate::filter_screen::client_tick(host);
     let shown = host.mod_screen() == Some("create");
     let stage = {
         let Ok(mut st) = state().lock() else { return };
@@ -497,6 +498,7 @@ pub fn client_tick(host: &mut dyn ClientHost) {
 
 pub fn screen_closing(host: &dyn ClientHost) {
     requester::screen_closing(host);
+    crate::filter_screen::screen_closing(host);
     if let Ok(mut st) = state().lock()
         && is_open(host, &st)
     {
@@ -552,7 +554,7 @@ fn draw_entry(draw: &mut dyn DrawContext, stack: &Stack<ItemStack>, count: u32, 
     }
 }
 
-fn wrap(draw: &dyn DrawContext, text: &str, width: f32) -> Vec<String> {
+pub fn wrap(draw: &dyn DrawContext, text: &str, width: f32) -> Vec<String> {
     let mut lines = vec![String::new()];
     for word in text.split(' ') {
         let last = lines.len() - 1;
@@ -575,6 +577,7 @@ pub fn line(text: String, color: &str, italic: bool) -> Text {
 
 pub fn screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
     requester::screen_render_post(host, event);
+    crate::filter_screen::screen_render_post(host, event);
     let Ok(st) = state().lock() else { return };
     if !is_open(host, &st) {
         return;
