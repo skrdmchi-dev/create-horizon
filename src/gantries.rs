@@ -283,7 +283,7 @@ fn move_on(host: &dyn Host, level: LevelRef, st: &mut CreateState, id: u32, gant
     let mut on = gantry.on;
     let action = gantry.motion.tick(
         gantry.age,
-        false,
+        contraptions::is_stalled(st, owner),
         |at| {
             let shaft = st.storage.gantries.shaft(&st.kinetics, at)?;
             on = at;
@@ -293,8 +293,11 @@ fn move_on(host: &dyn Host, level: LevelRef, st: &mut CreateState, id: u32, gant
     );
     gantry.on = on;
     match action {
-        Action::Active { .. } => {
+        Action::Active { stop_actors, .. } => {
             if let Some(body) = st.storage.bodies.get_mut(&owner) {
+                if stop_actors {
+                    body.tools.stop();
+                }
                 body.now = Place { at: gantry.motion.anchor(), axis: Axis::Y, angle: 0.0 };
             }
         }

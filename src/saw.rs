@@ -399,7 +399,14 @@ pub fn is_sawable(state: &str) -> bool {
 }
 
 /// The rest of the tree, after the block at `cut` broke (`TreeCutter.findTree`, `destroyBlocks`).
-pub fn fell(host: &mut dyn ServerHost, level: LevelRef, saw: Pos, cut: Pos, broken: &str) {
+/// `drop` gets what falls, and where from.
+pub fn fell(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    cut: Pos,
+    broken: &str,
+    drop: &mut dyn FnMut(&mut dyn ServerHost, Pos, ItemStack),
+) {
     let tree = find_tree(cut, tree_block(broken), 384, 65_536, |p| {
         Some(block_string(host, level, p).map_or_else(TreeBlock::default, |s| tree_block(&s)))
     });
@@ -426,11 +433,8 @@ pub fn fell(host: &mut dyn ServerHost, level: LevelRef, saw: Pos, cut: Pos, brok
                 BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
             );
         }
-        let distance = (0..3).map(|i| f64::from(pos[i] - cut[i]).powi(2)).sum::<f64>().sqrt();
-        let velocity = std::array::from_fn(|i| f64::from(cut[i] - saw[i]) * distance / 20.0);
-        let [x, y, z] = pos.map(|v| f64::from(v) + 0.5);
         for stack in drops {
-            let _ = level.spawn_item_with_motion(host, x, y, z, stack, velocity, 10);
+            drop(host, pos, stack);
         }
     }
 }

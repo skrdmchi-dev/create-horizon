@@ -255,6 +255,25 @@ fn read_held(items: &impl Items<ItemStack>, c: &Compound) -> Option<HeldItem> {
     })
 }
 
+/// `DepotMountedStorage.insertItem` on a depot as it is saved. What is left over of `amount`.
+pub(crate) fn fill_depot(host: &dyn Host, machine: &mut Compound, one: &ItemStack, amount: u32, limit: u32) -> u32 {
+    let held = child(machine, "Depot").and_then(|c| read_held(&host, c));
+    let new = HeldItem::of(host, one);
+    let has = match &held {
+        Some(held) if !held.same(&new) => return amount,
+        held => held.as_ref().map_or(0, |h| h.count),
+    };
+    let more = amount.min(limit.saturating_sub(has));
+    if more > 0 {
+        if let Some(Tag::Compound(depot)) = get_mut(machine, "Depot") {
+            put_int(depot, "count", (has + more) as i32);
+        } else {
+            put(machine, "Depot", Tag::Compound(write_held(&host, &new.with_count(more))));
+        }
+    }
+    amount - more
+}
+
 /// `PackagerBlockEntity.write`
 fn write_packager(items: &impl Items<ItemStack>, packager: &crate::packager_hooks::Packager) -> Compound {
     let mut c = Compound::new();
@@ -984,6 +1003,15 @@ fn write_body(c: &mut Compound, body: &Body) {
         b
     });
     put(c, "Blocks", list(blocks));
+    if let Some(actors) = body.tools.write() {
+        put(c, "Actors", actors);
+    }
+}
+
+/// What its tools were doing.
+fn with_tools(mut body: Body, c: &Compound) -> Body {
+    body.tools.restore(children(c, "Actors"));
+    body
 }
 
 fn read_body(c: &Compound) -> (Vec<Held>, Vec<Volume>) {
@@ -1015,7 +1043,7 @@ fn read_windmill(c: &Compound, pos: Pos, bearing: &mut Bearing) -> Option<Body> 
     bearing.restore(true, float(c, "Angle").unwrap_or(0.0));
     bearing.resume_sequence(float(c, "SequencedAngleLimit").map(f64::from));
     let (blocks, glue) = read_body(c);
-    Some(Body::loaded(blocks, glue, bearing.place(pos)))
+    Some(with_tools(Body::loaded(blocks, glue, bearing.place(pos)), c))
 }
 
 const KINDS: [(&str, Kind); 5] = [
@@ -1254,7 +1282,7 @@ fn read_actuator(c: &Compound, pos: Pos, actuator: &mut Actuator) -> Option<Body
         payload,
     });
     let (blocks, glue) = read_body(c);
-    payload.then(|| Body::loaded(blocks, glue, actuator.kind.place(pos, offset)).on(actuator.base(pos)))
+    payload.then(|| with_tools(Body::loaded(blocks, glue, actuator.kind.place(pos, offset)), c).on(actuator.base(pos)))
 }
 
 /// What the carriages on a Gantry Shaft carry. They stay behind when the shaft itself is moved.
@@ -1286,7 +1314,7 @@ fn read_gantry(c: &Compound, on: Pos) -> Option<(Gantry, Body)> {
     let motion = GantryMotion::resume(facing, at, float(c, "AxisMotion").unwrap_or(0.0), left)?;
     let (blocks, glue) = read_body(c);
     let place = Place { at, axis: crate::kinetics::Axis::Y, angle: 0.0 };
-    Some((Gantry::new(facing, motion, on), Body::loaded(blocks, glue, place)))
+    Some((Gantry::new(facing, motion, on), with_tools(Body::loaded(blocks, glue, place), c)))
 }
 
 /// A piston saved by the first version of this mod.

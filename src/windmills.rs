@@ -183,14 +183,16 @@ impl Bearing {
         self.turned = (0.0, 0.0);
     }
 
-    fn advance(&mut self, network_rpm: f32) {
-        self.mill.speed_changed(self.last_rpm, network_rpm, false);
+    /// True when it turns the other way from now on.
+    fn advance(&mut self, network_rpm: f32, stalled: bool) -> bool {
+        let reversed = self.mill.speed_changed(self.last_rpm, network_rpm, stalled);
         self.last_rpm = network_rpm;
         let before = self.mill.angle();
         let rpm = self.mill.last_generated_rpm();
-        self.mill.finish_tick(rpm, network_rpm, false);
-        let step = if self.mill.running() && network_rpm != 0.0 { rpm * 0.3 } else { 0.0 };
+        self.mill.finish_tick(rpm, network_rpm, stalled);
+        let step = if self.mill.running() && network_rpm != 0.0 && !stalled { rpm * 0.3 } else { 0.0 };
         self.turned = (before, step);
+        reversed
     }
 
 }
@@ -290,6 +292,7 @@ fn tick_one(
 ) -> Option<QuarterTurn> {
     let owner = Owner::Bearing(pos);
     let start = Place { angle: 0.0, ..bearing.place(pos) };
+    let stalled = contraptions::is_stalled(st, owner);
     if let Some(mech) = &mut bearing.mech {
         let node = st.kinetics.nodes.get(&pos);
         let (theoretical, rpm) = node.map_or((0.0, 0.0), |n| (n.theoretical, n.rpm));
@@ -303,13 +306,15 @@ fn tick_one(
         }
         if mech.seen != (theoretical, rpm) {
             let angle = context.filter(|c| c.kind == crate::sequenced_gearshift::Kind::TurnAngle);
-            mech.core.speed_changed(mech.seen.1, rpm, false, angle.map(|c| c.effective(theoretical)));
+            if mech.core.speed_changed(mech.seen.1, rpm, stalled, angle.map(|c| c.effective(theoretical))) {
+                contraptions::stop_tools(st, owner);
+            }
             mech.seen = (theoretical, rpm);
         }
         let before = if mech.core.running() { mech.core.angle() } else { 0.0 };
         let mut found = Ok(None);
         let facing = bearing.facing;
-        let action = mech.core.tick(theoretical, rpm, mech.mode, false, || {
+        let action = mech.core.tick(theoretical, rpm, mech.mode, stalled, || {
             found = assemble(host, level, st, pos, facing, false);
             matches!(found, Ok(Some(_)))
         });
@@ -351,7 +356,9 @@ fn tick_one(
     }
     let kinetics = &mut st.kinetics;
     kinetics.set_windmill_rpm(pos, if bearing.mill.running() { bearing.mill.last_generated_rpm() } else { 0.0 });
-    bearing.advance(kinetics.nodes.get(&pos).map_or(0.0, |n| n.rpm));
+    if bearing.advance(kinetics.nodes.get(&pos).map_or(0.0, |n| n.rpm), stalled) {
+        contraptions::stop_tools(st, owner);
+    }
     None
 }
 
@@ -540,11 +547,11 @@ mod tests {
         assert!(b.mill.take_assembly_request());
         b.start(24);
         assert_eq!(b.mill.last_generated_rpm(), 3.0);
-        b.advance(3.0);
-        b.advance(3.0);
+        b.advance(3.0, false);
+        b.advance(3.0, false);
         assert!((b.angle(0.5) - 1.35).abs() < 1e-4);
         // An overstressed network holds it.
-        b.advance(0.0);
+        b.advance(0.0, false);
         assert_eq!(b.angle(0.0), b.angle(1.0));
         assert!(b.set_direction(1));
         assert_eq!(b.mill.last_generated_rpm(), -3.0);

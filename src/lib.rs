@@ -73,6 +73,7 @@ mod observers;
 mod seats;
 mod threshold_screen;
 mod windmills;
+mod carried_tools;
 mod contraptions;
 mod turning;
 mod gearshifts;
@@ -870,6 +871,8 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     "create:pink_sail",
     "create:gray_sail",
     "create:light_gray_sail",
+    carried_tools::HARVESTER,
+    carried_tools::PLOUGH,
     "create:cyan_sail",
     "create:purple_sail",
     "create:blue_sail",
@@ -1328,6 +1331,39 @@ impl BlockPart for CreatePlacementPart {
                     }
                 }
             }
+            carried_tools::HARVESTER | carried_tools::PLOUGH => {
+                // `AttachedActorBlock.getStateForPlacement`
+                let text = |at: [i32; 3]| level.state_string(level.block_state(at)?);
+                let clicked = text(tunnels::add(dest, face.opposite().vector())).unwrap_or_default();
+                let facing = if face.axis() == Axis::Y {
+                    horiz.opposite()
+                } else if clicked.starts_with(carried_tools::HARVESTER) || clicked.starts_with(carried_tools::PLOUGH) {
+                    contraptions::facing_of(&clicked).unwrap_or(face)
+                } else {
+                    face
+                };
+                // `canSurvive`: only on a solid side.
+                let behind = tunnels::add(dest, facing.opposite().vector());
+                let side = match facing {
+                    Dir::Down => mod_api::BlockFace::Down,
+                    Dir::Up => mod_api::BlockFace::Up,
+                    Dir::North => mod_api::BlockFace::North,
+                    Dir::South => mod_api::BlockFace::South,
+                    Dir::West => mod_api::BlockFace::West,
+                    Dir::East => mod_api::BlockFace::East,
+                };
+                let holds = level.face_sturdy(behind, side, mod_api::SupportType::Full) == Some(true)
+                    && !text(behind).is_some_and(|t| contraptions::id_of(&t).ends_with("_leaves"));
+                if !holds {
+                    return Some(None);
+                }
+                let wet = text(dest).is_some_and(|s| s.starts_with("minecraft:water[level=0"));
+                for (key, value) in [("facing", facing.name()), ("waterlogged", if wet { "true" } else { "false" })] {
+                    if let Ok(ns) = s.with(&meta, key, value) {
+                        s = ns;
+                    }
+                }
+            }
             whistles::ID => {
                 let (facing, wall) = whistles::placement(face, horiz);
                 let on = tunnels::add(dest, if wall { facing } else { Dir::Down }.vector());
@@ -1476,6 +1512,10 @@ fn apply_block_change(
         let part = new.property(meta, "part").ok().flatten();
         let gantry = gantries::of(id, facing.map(dir_from_str), part, powered == Some("true"));
         gantries::set_state(&mut st, pos, gantry, true);
+        match carried_tools::harvester_facing(id, facing) {
+            Some(facing) => drop(st.storage.harvesters.insert(pos, facing)),
+            None => drop(st.storage.harvesters.remove(&pos)),
+        }
         let actuator = actuators::Kind::of(id, facing.map(dir_from_str), axis.map(axis_from_str));
         actuators::set_state(&mut st, pos, actuator);
         if let Some(facing) = facing.filter(|_| id == actuators::POLE) {
@@ -1769,6 +1809,9 @@ fn adopt_ghost(st: &mut CreateState, pos: [i32; 3], s: &str, above_basin: bool) 
     }
     actuators::set_state(st, pos, actuators::Kind::of_state(s));
     gantries::set_state(st, pos, gantries::of_state(s), false);
+    if let Some(facing) = carried_tools::harvester_facing(p.id, p.facing) {
+        st.storage.harvesters.insert(pos, facing);
+    }
     steam_hooks::set_state(st, pos, p.id, steam_hooks::layout_of(s));
     whistles::set_state(st, pos, whistles::layout_of(s));
     st.stock.set_state(pos, stock_hooks::layout_of(s));
@@ -4564,6 +4607,7 @@ impl CreateMod {
         let mut shift_writes = gearshifts::Writes::default();
         let mut moving_writes = contraptions::Writes::default();
         let mut rope_writes = actuators::Writes::default();
+        let mut tool_writes = carried_tools::Writes::default();
         let mut glue_requests = Vec::new();
         let mut steam_writes = steam_hooks::Writes::default();
         let mut packager_writes = packager_hooks::PackagerWrites::default();
@@ -4933,6 +4977,8 @@ impl CreateMod {
             vault_hooks::tick(&mut st, &mut vault_writes);
             pipe_hooks::tick(host, overworld, &mut st, &mut pipe_writes);
             tank_hooks::tick(&mut st, &mut tank_writes);
+            // Entities tick before the machines that move them.
+            carried_tools::tick(host, overworld, &mut st, &mut tool_writes);
             contraptions::begin_tick(&mut st);
             windmills::tick(host, overworld, &mut st, &mut moving_writes);
             actuators::tick(host, overworld, &mut st, &mut moving_writes, &mut rope_writes);
@@ -5008,6 +5054,7 @@ impl CreateMod {
         arm_hooks::apply_writes(host, overworld, arm_writes);
         vault_hooks::apply_writes(host, overworld, vault_writes);
         tank_hooks::apply_writes(host, overworld, tank_writes);
+        carried_tools::apply_writes(host, overworld, tool_writes);
         contraptions::apply_writes(host, overworld, moving_writes);
         actuators::apply_writes(host, overworld, rope_writes);
         pipe_hooks::apply_writes(host, overworld, pipe_writes);
