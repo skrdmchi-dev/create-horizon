@@ -40,6 +40,7 @@ mod packager;
 mod packager_hooks;
 mod packages;
 mod persistence;
+mod pillars;
 mod placement_helpers;
 mod hopper_hooks;
 mod item_models;
@@ -88,6 +89,7 @@ mod sequenced;
 mod threshold_screen;
 mod windmills;
 mod carried_tools;
+mod connected;
 mod contacts;
 mod contraptions;
 mod turning;
@@ -2021,6 +2023,7 @@ impl Hooks for CreateMod {
         contacts::register(registrar);
         copycats::register(registrar);
         chassis::register(registrar);
+        pillars::register(registrar);
         sticker::register(registrar);
         sliding_doors::register(registrar);
         seats::register(registrar);
@@ -2101,6 +2104,10 @@ impl Hooks for CreateMod {
         event
             .providers
             .register("create:air_flow".to_owned(), Arc::new(fan_hooks::AirFlowProvider));
+    }
+
+    fn modify_baking_result(&self, _: &RegistrationContext, event: &mut mod_api::ModifyBakingResultEvent<'_, '_>) {
+        connected::keep(event.models);
     }
 
     fn standalone_models(

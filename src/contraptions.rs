@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 use mod_api::*;
 
 use crate::carried_tools::{self, Tools};
+use crate::connected;
 use crate::engine::contraption::actors::Tool;
 use crate::engine::contraption::collider::{self, Bounds, Place, Touched};
 use crate::engine::contraption::glue::Volume;
@@ -90,6 +91,8 @@ pub struct Body {
     /// Where this client last had it.
     seen: Option<Place>,
     pub tools: Tools,
+    /// The joined faces of its blocks, once it was drawn.
+    joined: OnceLock<Vec<Option<Vec<connected::Drawn>>>>,
 }
 
 pub type Bodies = BTreeMap<Owner, Body>;
@@ -1689,7 +1692,8 @@ pub fn draw_body(host: &dyn ClientHost, pos: Pos, body: &Body, partial: f32, dra
     draw.push();
     draw.translate(std::array::from_fn(|i| (place.at[i] - f64::from(pos[i])) as f32));
     draw.rotate_about(axis, place.angle, [0.5; 3]);
-    for held in body.blocks.iter().filter(|b| drawn_whole(id_of(&b.state))) {
+    let joined = body.joined.get_or_init(|| connected::faces_of(&body.blocks));
+    for (i, held) in body.blocks.iter().enumerate().filter(|(_, b)| drawn_whole(id_of(&b.state))) {
         let Some(key) = host.block_key(id_of(&held.state)) else { continue };
         // The light where the block is now.
         let cell = place.to_world(corner(held.at).map(|v| v + 0.5)).map(|v| v.floor() as i32);
@@ -1701,6 +1705,8 @@ pub fn draw_body(host: &dyn ClientHost, pos: Pos, body: &Body, partial: f32, dra
         draw.set_light(light);
         if crate::copycats::is(id_of(&held.state)) {
             crate::copycats::draw_held(host, cell, &held.state, held.data.as_ref(), draw);
+        } else if let Some(faces) = joined.get(i).and_then(Option::as_ref) {
+            connected::draw(faces, draw);
         } else {
             draw.block(key, &properties);
             if id_of(&held.state) == crate::sticker::ID {
