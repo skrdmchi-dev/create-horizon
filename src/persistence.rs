@@ -2307,7 +2307,7 @@ pub fn restore_ghost(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, 
                 crate::conveyor_hooks::restore(st, pos, conveyor);
             }
         }
-        crate::packager::ID => {
+        crate::packager::ID | crate::repackager::ID => {
             if let (Some(saved), Some(packager)) = (child(c, "Packager"), st.storage.packagers.get_mut(&pos)) {
                 read_packager(&host, saved, packager);
             }

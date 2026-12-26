@@ -394,7 +394,7 @@ impl<'a> Target<'a> {
             crate::saw::ID if state.contains("facing=up") && facing != Dir::Down => Place::Saw,
             crate::crusher::ID => Place::Crusher,
             crate::spout_hooks::DRAIN if facing.axis() != Axis::Y => Place::Drain(facing.opposite()),
-            crate::packager::ID => Place::Packager,
+            crate::packager::ID | crate::repackager::ID => Place::Packager,
             crate::frogport_hooks::ID => Place::Frogport,
             "create:belt" => {
                 belts.as_ref()?;

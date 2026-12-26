@@ -615,7 +615,7 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, wr
         block.lazy += 1;
         if block.lazy >= LAZY_TICKS {
             block.lazy = 0;
-            block.restocker = st.storage.packagers.contains_key(&packager);
+            block.restocker = st.storage.packagers.get(&packager).is_some_and(|p| !p.merges);
             if block.active().count() == 0 {
                 writes.empty.push(pos);
                 continue;

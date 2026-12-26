@@ -18,6 +18,8 @@ pub struct Packager<T> {
     /// Away from the inventory it works on.
     pub facing: Dir,
     pub powered: bool,
+    /// A Re-Packager: `RepackagerBlockEntity`.
+    pub merges: bool,
     /// `redstonePowered`: still packing because of a signal.
     pub active: bool,
     pub held: Option<Stack<T>>,
@@ -45,6 +47,7 @@ impl<T: Clone> Packager<T> {
         Self {
             facing,
             powered,
+            merges: false,
             active: powered,
             held: None,
             queue: VecDeque::new(),

@@ -126,7 +126,7 @@ impl PointKind {
                 Self::Funnel
             }
             "create:millstone" => Self::Millstone,
-            "create:packager" => Self::Packager,
+            "create:packager" | "create:repackager" => Self::Packager,
             "create:mechanical_saw" if prop(state, "facing") == Some("up") => Self::Saw,
             "minecraft:campfire" | "minecraft:soul_campfire" => Self::Campfire,
             "minecraft:composter" => Self::Composter,

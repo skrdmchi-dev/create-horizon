@@ -526,7 +526,7 @@ pub fn available(
     st: &mut CreateState,
     pos: Pos,
 ) -> Option<(Summary<ItemStack>, Option<Pos>)> {
-    let facing = st.storage.packagers.get(&pos)?.facing;
+    let facing = st.storage.packagers.get(&pos).filter(|p| !p.merges)?.facing;
     let CreateState { storage, belts, item_names, .. } = st;
     let mut summary = Summary::default();
     let Some(mut target) =

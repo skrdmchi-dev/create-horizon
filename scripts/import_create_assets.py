@@ -672,6 +672,7 @@ def import_packages(source: str, create_assets: str) -> int:
                for p in glob.glob(os.path.join(main, "models", "item", "package", "*.json"))]
     copies.append((main, "models/item/package_transforms.json"))
     copies += [(main, f"models/block/packager/{n}.json") for n in ("tray", "hatch_open", "hatch_closed")]
+    copies.append((main, "models/block/repackager/tray.json"))
     copies += [(main, f"textures/block/{os.path.basename(p)}")
                for p in glob.glob(os.path.join(main, "textures", "block", "packager_*.png"))]
     items = [os.path.basename(p)[:-5] for p in glob.glob(os.path.join(made, "models", "item", "*_package*.json"))]

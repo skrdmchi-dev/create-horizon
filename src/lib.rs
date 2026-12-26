@@ -53,6 +53,7 @@ mod tank_hooks;
 mod tanks;
 mod vault_hooks;
 mod steam_hooks;
+mod repackager;
 mod requester;
 mod chain_conveyor;
 mod conveyor_hooks;
@@ -882,6 +883,7 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     "create:red_sail",
     "create:black_sail",
     packager::ID,
+    repackager::ID,
     stock_hooks::LINK,
     stock_hooks::TICKER,
     requester::ID,
@@ -1262,7 +1264,7 @@ impl BlockPart for CreatePlacementPart {
                     s = ns;
                 }
             }
-            packager::ID => {
+            packager::ID | repackager::ID => {
                 let looks = match ctx.source {
                     PlacementSource::Player { yaw, pitch, .. } => packager_hooks::ordered_by_nearest(yaw, pitch),
                     _ => [look, horiz, Dir::Down, Dir::Up, horiz.opposite(), look.opposite()],
@@ -1550,8 +1552,10 @@ fn apply_block_change(
         if let Some(held) = st.storage.chutes.set_state(pos, chute) {
             st.dropped_stacks.push((pos, held));
         }
-        let packager = (id == packager::ID)
-            .then(|| (dir_from_str(facing.as_deref().unwrap_or("up")), powered.as_deref() == Some("true")));
+        let packager = packager_hooks::is(&id).then(|| {
+            let facing = dir_from_str(facing.as_deref().unwrap_or("up"));
+            (facing, powered.as_deref() == Some("true"), id == repackager::ID)
+        });
         let held = packager_hooks::set_state(&mut st.storage, pos, packager);
         st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
         st.stock.set_state(pos, on_network);
@@ -1925,8 +1929,10 @@ impl Hooks for CreateMod {
             let key = registrar.block_key(id);
             registrar.block_part(key, tank_hooks::TankPart);
         }
-        let packager = registrar.block_key(packager::ID);
-        registrar.block_part(packager, packager_hooks::PackagerPart);
+        for id in [packager::ID, repackager::ID] {
+            let packager = registrar.block_key(id);
+            registrar.block_part(packager, packager_hooks::PackagerPart);
+        }
         let requester = registrar.block_key(requester::ID);
         registrar.block_part(requester, requester::RequesterPart);
         let frogport = registrar.block_key(frogport_hooks::ID);

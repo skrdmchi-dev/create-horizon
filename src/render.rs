@@ -49,7 +49,7 @@ pub struct CreateModels {
     pub crafter_casings: Vec<Vec<Option<ModelRef>>>,
     /// The cog, base, lower and upper body, claw, claw with goggles, upper and lower grip.
     pub arm_parts: [Option<ModelRef>; 8],
-    pub packager_parts: [Option<ModelRef>; 3],
+    pub packager_parts: [Option<ModelRef>; 4],
     /// In `SelectionMode::ALL` order.
     pub arm_modes: [Option<ModelRef>; 3],
     rotation_modes: [Option<ModelRef>; 2],
@@ -204,9 +204,13 @@ const WHISTLE_MOUTHS: [&str; 3] = [
 ];
 const GANTRY_COGS: &str = "create:block/gantry_carriage/wheels";
 const DIODE_INDICATOR: &str = "create:block/diodes/indicator";
-/// The tray, and the hatch when it is shut and open.
-const PACKAGER_PARTS: [&str; 3] =
-    ["create:block/packager/tray", "create:block/packager/hatch_closed", "create:block/packager/hatch_open"];
+/// The tray, the hatch when it is shut and open, and the Re-Packager's tray.
+const PACKAGER_PARTS: [&str; 4] = [
+    "create:block/packager/tray",
+    "create:block/packager/hatch_closed",
+    "create:block/packager/hatch_open",
+    "create:block/repackager/tray",
+];
 const ARM_MODES: [&str; 3] = [
     "create:block/arm_mode/round_robin",
     "create:block/arm_mode/forced_round_robin",
@@ -2245,7 +2249,7 @@ pub fn draw_gauges(
     partial: f32,
     draw: &mut dyn WorldDrawContext,
 ) {
-    use crate::gauges::{self as core, At, Slot};
+    use crate::gauges::{self as core, At};
     let all = &gauges.all;
     if all.0.is_empty() {
         return;
@@ -2724,7 +2728,7 @@ pub fn draw_packagers(
     draw: &mut dyn WorldDrawContext,
 ) {
     let level = host.client_session().client_level();
-    let mut parts: [Vec<ModelInstance>; 3] = Default::default();
+    let mut parts: [Vec<ModelInstance>; 4] = Default::default();
     for (&pos, packager) in &storage.packagers {
         let away: f64 = (0..3).map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).sum();
         if away > 96.0 * 96.0 {
@@ -2754,7 +2758,7 @@ pub fn draw_packagers(
             _ => 270.0,
         };
         let tray = middle.translate(toward(packager.tray(partial))).rotate(Axis::Y, turn);
-        parts[0].push(make_instance(pos, tray.translate([-0.5; 3]).transform(), light));
+        parts[if packager.merges { 3 } else { 0 }].push(make_instance(pos, tray.translate([-0.5; 3]).transform(), light));
         if let Some(look) =
             packager.shown().and_then(|s| names.get(&s.payload.item())).and_then(|id| models.item_look(id))
         {

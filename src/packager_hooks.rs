@@ -15,7 +15,9 @@ use crate::engine::placement::Direction as Dir;
 use crate::engine::transport::Stack;
 use crate::funnel_hooks::Target;
 use crate::packager::{self, ID, Kind, Packed, Sound};
+use crate::funnels::Slots;
 use crate::packages;
+use crate::repackager::{self, Fragment};
 use crate::recipes::MachineStorage;
 use crate::stock::{self, Request};
 use crate::tunnels::add;
@@ -49,23 +51,31 @@ impl BlockPart for PackagerPart {
     }
 }
 
-/// Its facing and whether it is powered.
-pub fn layout(state: &str) -> Option<(Dir, bool)> {
-    let props = state.strip_prefix(ID)?.strip_prefix('[')?;
+/// Its facing, whether it is powered and whether it is a Re-Packager.
+pub fn layout(state: &str) -> Option<(Dir, bool, bool)> {
+    let (id, props) = state.split_once('[')?;
+    if !is(id) {
+        return None;
+    }
     let facing = props.split("facing=").nth(1)?.split([',', ']']).next()?;
     let facing = Dir::ALL.into_iter().find(|d| d.name() == facing)?;
-    Some((facing, props.contains("powered=true")))
+    Some((facing, props.contains("powered=true"), id == repackager::ID))
+}
+
+pub fn is(id: &str) -> bool {
+    id == ID || id == repackager::ID
 }
 
 /// Follows the block at `pos`: what it held when it is gone.
-pub fn set_state(storage: &mut MachineStorage, pos: Pos, now: Option<(Dir, bool)>) -> Vec<Stack<ItemStack>> {
-    let Some((facing, powered)) = now else {
+pub fn set_state(storage: &mut MachineStorage, pos: Pos, now: Option<(Dir, bool, bool)>) -> Vec<Stack<ItemStack>> {
+    let Some((facing, powered, merges)) = now else {
         let gone = storage.packagers.remove(&pos);
         return gone.into_iter().flat_map(|p| p.held.into_iter().chain(p.queue)).collect();
     };
     let packager = storage.packagers.entry(pos).or_insert_with(|| Packager::new(facing, powered));
     packager.facing = facing;
     packager.powered = powered;
+    packager.merges = merges;
     Vec::new()
 }
 
@@ -132,9 +142,20 @@ pub fn unwrap(
     package: &Stack<ItemStack>,
     simulate: bool,
 ) -> bool {
-    let Some(facing) = storage.packagers.get(&pos).filter(|p| p.ticks == 0).map(|p| p.facing) else {
-        return false;
-    };
+    let Some(packager) = storage.packagers.get(&pos).filter(|p| p.ticks == 0) else { return false };
+    let (facing, merges) = (packager.facing, packager.merges);
+    if merges {
+        // `RepackagerBlockEntity.unwrapBox`: the package goes in as it is.
+        let target = Target::find(host, level, storage, belts, names, angle, pos, facing);
+        let Some(mut target) = target.filter(|t| !t.is_packager()) else { return false };
+        let one = Stack { count: 1, ..package.clone() };
+        let done = (0..target.slots()).any(|slot| target.put(slot, &one, simulate) > 0);
+        target.finish();
+        if done && !simulate && let Some(packager) = storage.packagers.get_mut(&pos) {
+            packager.receive(one);
+        }
+        return done;
+    }
     let items = packages::contents(&*host, &package.payload);
     if items.is_empty() {
         return true;
@@ -227,7 +248,14 @@ pub fn send_request(
 
 /// `attemptToSend(null)`
 fn send(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, pos: Pos) {
-    let Some(facing) = st.storage.packagers.get(&pos).filter(|p| p.idle()).map(|p| p.facing) else { return };
+    let Some(packager) = st.storage.packagers.get(&pos).filter(|p| p.idle()) else { return };
+    let facing = packager.facing;
+    if packager.merges {
+        if packager.queue.is_empty() {
+            merge(host, level, st, pos, facing);
+        }
+        return;
+    }
     let address = sign_address(&*host, level, pos);
     let CreateState { storage, belts, item_names, belt_random, .. } = st;
     let Some(mut target) =
@@ -255,6 +283,80 @@ fn send(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, pos: P
     }
 }
 
+/// `attemptToRepackage`
+fn merge(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, pos: Pos, facing: Dir) {
+    let address = sign_address(&*host, level, pos);
+    let CreateState { storage, belts, item_names, belt_random, .. } = st;
+    let target = Target::find(host, level, storage, Some(belts), item_names, 0, pos, facing);
+    let Some(mut target) = target.filter(|t| !t.is_packager()) else { return };
+    let mut orders: HashMap<i32, Vec<Fragment<ItemStack>>> = HashMap::new();
+    let mut found = None;
+    let mut whole = None;
+    // Where a finished order comes from and goes to.
+    let mut sent_to = String::new();
+    let mut boxes = Vec::new();
+    for slot in 0..target.slots() {
+        let stack = target.stack(slot).filter(|s| kind(item_names, s) == Kind::Package);
+        if let Some(stack) = stack.filter(|_| target.take(slot, 1, true) > 0) {
+            boxes.push((slot, Stack { count: 1, ..stack }));
+        }
+    }
+    let mut seen = Vec::new();
+    for (slot, stack) in boxes {
+        let Some(data) = packages::order(&*host, &stack.payload) else {
+            if found.is_none() && whole.is_none() {
+                whole = Some((slot, stack));
+            }
+            continue;
+        };
+        let order = data.order;
+        seen.push((slot, order));
+        if order == -1 || found.is_some() || whole.is_some() {
+            continue;
+        }
+        let parts = orders.entry(order).or_default();
+        parts.push(Fragment { items: packages::contents(&*host, &stack.payload), data });
+        if repackager::complete(parts) {
+            sent_to = packages::address(&*host, &stack.payload).unwrap_or_default();
+            found = Some(order);
+        }
+    }
+    if let Some((slot, stack)) = whole {
+        // One that belongs to no order goes on as it is.
+        target.take(slot, 1, false);
+        target.finish();
+        let stack = match address.trim().is_empty() {
+            true => Some(stack),
+            false => packages::addressed(&*host, &stack.payload, &address).and_then(|p| to_stack(&*host, &p)),
+        };
+        if let (Some(stack), Some(packager)) = (stack, storage.packagers.get_mut(&pos)) {
+            packager.send(stack);
+        }
+        return;
+    }
+    let Some(order) = found else { return target.finish() };
+    let merged = repackager::repack(&orders[&order], order, || crate::stock_hooks::random_id() as i32);
+    let mut out = Vec::new();
+    for merged in merged {
+        let made = packages::containing(&*host, packages::random_style(|n| belt_random.next(n)), &merged.items)
+            .and_then(|p| packages::addressed(&*host, &p, &sent_to))
+            .and_then(|p| packages::ordered(&*host, &p, &merged.data))
+            .and_then(|p| to_stack(&*host, &p));
+        let Some(made) = made else {
+            eprintln!("[create] the Re-Packager at {pos:?} could not make a package");
+            return target.finish();
+        };
+        out.extend(std::iter::repeat_n(made, merged.count as usize));
+    }
+    for (slot, _) in seen.into_iter().filter(|s| s.1 == order) {
+        target.take(slot, 1, false);
+    }
+    target.finish();
+    if let Some(packager) = storage.packagers.get_mut(&pos) {
+        packager.queue.extend(out);
+    }
+}
+
 #[derive(Default)]
 pub struct PackagerWrites {
     /// Its state's property, and what that becomes.
@@ -274,6 +376,7 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, wr
         // `recheckIfLinksPresent`
         let linked = st.stock.link_on(pos).is_some();
         let Some(packager) = st.storage.packagers.get_mut(&pos) else { continue };
+        let linked = linked && !packager.merges;
         if std::mem::replace(&mut packager.linked, linked) != linked {
             writes.states.push((pos, "linked", linked));
         }
@@ -311,7 +414,7 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, wr
 
 pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: PackagerWrites) {
     for (pos, key, on) in writes.states {
-        if let Some(state) = block_string(host, level, pos).filter(|s| s.starts_with(ID)) {
+        if let Some(state) = block_string(host, level, pos).filter(|s| layout(s).is_some()) {
             let new = crate::replace_prop_in_state_str(&state, key, if on { "true" } else { "false" });
             crate::belt_hooks::set_state(host, level, pos, &new);
         }
@@ -352,7 +455,7 @@ pub fn classify(state: &str, held: Option<&str>, sneaking: bool, face: Option<Di
         Some("create:wrench") if sneaking => Some(PackagerClick::Dismantle),
         Some("create:wrench") => face.map(PackagerClick::Turn),
         Some("create:factory_gauge" | "create:package_frogport") => None,
-        Some("create:stock_link") if !state.contains("linked=true") => None,
+        Some("create:stock_link") if state.contains("linked=false") => None,
         Some(_) if sneaking => None,
         _ => Some(PackagerClick::Use),
     }
@@ -370,7 +473,7 @@ pub fn click_server(
     match click {
         PackagerClick::Dismantle => crate::funnel_hooks::dismantle(host, level, pos, player),
         PackagerClick::Turn(face) => {
-            let Some((facing, _)) = layout(state_string).filter(|(f, _)| f.axis() != face.axis()) else { return };
+            let Some((facing, ..)) = layout(state_string).filter(|l| l.0.axis() != face.axis()) else { return };
             let new = facing.clockwise(face.axis());
             let new = crate::replace_prop_in_state_str(state_string, "facing", new.name());
             crate::belt_hooks::set_state(host, level, pos, &new);
@@ -440,9 +543,9 @@ mod tests {
 
     #[test]
     fn reads_its_block_state() {
-        assert_eq!(layout(STATE), Some((Dir::West, true)));
+        assert_eq!(layout(STATE), Some((Dir::West, true, false)));
         assert_eq!(layout("create:packager_x[facing=west]"), None);
-        assert_eq!(layout("create:repackager[facing=west]"), None);
+        assert_eq!(layout("create:repackager[facing=west]"), Some((Dir::West, false, true)));
     }
 
     #[test]

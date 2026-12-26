@@ -5,13 +5,13 @@
 param(
     [Parameter(Mandatory)][string]$Build,
     [string]$Tag = "after",
-    [ValidateSet("", "order", "links", "request", "restock", "recipe")][string]$Part = "",
+    [ValidateSet("", "order", "links", "request", "restock", "recipe", "merge")][string]$Part = "",
     [string]$Version = "nightly-2026-12-20-c666da0"
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "stock-verify\$Tag"
-$parts = "order", "links", "request", "restock", "recipe"
+$parts = "order", "links", "request", "restock", "recipe", "merge"
 if (-not $Part) {
     $children = foreach ($p in $parts) {
         Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $Build -Tag $Tag -Part $p"
@@ -280,6 +280,30 @@ try {
         # Moved to another place on the wall.
         Click 12.25 122.75 3.1; Do-Ctl wait 6; Press 160 40 76; Do-Ctl wait 3; Do-Ctl look-at 11.25 123.75 3.0; Do-Ctl wait 4; Shot "13_moving"; Do-Ctl mouse right click; Do-Ctl wait 6; State "it moved" "factory_gauge" 11 123 3; Shot "14_moved"
         Has "the advancement" "entity @s[advancements={create:factory_gauge=true}]"
+    }
+    if ($Part -eq "merge") {
+        # An order from two barrels comes in two packages: a Re-Packager makes one of them.
+        Store 2 2 @("minecraft:wheat 64"); Store 5 2 @("minecraft:iron_ingot 40")
+        Do-Ctl setblock 11 120 2 "minecraft:barrel[facing=up]"
+        Hold "create:repackager" 1; Stand 11.5 121 5.0; Aim 11 120 2 up; State "it turns its back to the barrel" "repackager\[facing=up" 11 121 2
+        Hold "create:stock_link" 1; Aim 11 121 2 south; State "it takes no Stock Link" "air" 11 121 3
+        Stand 4.0 121 5.0; Aim 2 121 2 south; Aim 2 121 3 south; Aim 5 121 2 south
+        Hold "create:stock_ticker" 1; Aim 2 121 3 south; Stand 7.0 120 5.5; Aim 8 119 3 up; Do-Ctl setblock 9 120 3 "create:blaze_burner[blaze=smouldering,facing=south]"; Do-Ctl wait 10
+        Do-Ctl command "clear @s"; Do-Ctl select 1; Stand 8.5 120 6.5; Click 9.5 120.5 3.9; Do-Ctl wait 45; Shot "00_size"; Screen-Size
+        $rest = ($h - 10 - 116) % 20; $tall = [math]::Min($h - 10 - $rest, 456); $x = [math]::Floor(($w - 226) / 2); $y = [math]::Floor(($h - $tall) / 2)
+        foreach ($n in 0, 1, 1) { Do-Ctl click-at ($x + 24 + 20 * $n + 9) ($y + 46) }
+        Do-Ctl click-at ($x + 40) ($y + $tall - 31); Do-Ctl type "Main Base"; Do-Ctl wait 3; Shot "01_order"; Do-Ctl click-at ($x + 180) ($y + $tall - 30); Do-Ctl wait 40; Do-Ctl key esc tap; Do-Ctl wait 5
+        Stand 4.0 122 4.5; Click 2.5 122.0 2.5; Do-Ctl wait 4; Stand 11.5 121 5.0; Click 11.5 122.0 2.5; Do-Ctl wait 8; Shot "02_taken_in"; Do-Ctl wait 25; Holds "the first package went in whole" "_package" 11 120 2
+        Do-Ctl setblock 12 121 2 minecraft:redstone_block; Do-Ctl wait 40; Holds "it waits for the other" "_package" 11 120 2; Do-Ctl setblock 12 121 2 minecraft:air
+        Stand 4.0 122 4.5; Click 5.5 122.0 2.5; Do-Ctl wait 4; Stand 11.5 121 5.0; Click 11.5 122.0 2.5; Do-Ctl wait 60; Shot "03_both"
+        Do-Ctl setblock 12 121 2 minecraft:redstone_block; Do-Ctl wait 14; Shot "04_merging"; Do-Ctl wait 40; Holds "both were taken out" "^(?!.*_package)" 11 120 2; Shot "05_merged"
+        Click 11.5 122.0 2.5; Do-Ctl wait 4; $held = (Ctl inventory).Trim(); Add-Content $log $held
+        Note ("{0} one package has everything" -f $(if ($held -match 'package_address[^,}]*Main Base' -and $held -match 'count:1,id:\\"minecraft:wheat' -and $held -match 'count:2,id:\\"minecraft:iron_ingot') { "PASS" } else { "FAIL" }))
+        # One without an order goes on, with the address of the sign.
+        Do-Ctl command "clear @s"; Do-Ctl setblock 12 121 2 minecraft:air; Do-Ctl command "setblock 11 121 3 minecraft:oak_wall_sign[facing=south]{front_text:{messages:['Depot','','','']}}"
+        Do-Ctl command "item replace block 11 120 2 container.0 with create:cardboard_package_12x12[create:package_contents=[{slot:0,item:{id:'minecraft:apple',count:3}}]]"; Do-Ctl wait 45
+        Do-Ctl setblock 12 121 2 minecraft:redstone_block; Do-Ctl wait 40; Restart; Do-Ctl select 1; Stand 11.5 121 5.0; Do-Ctl wait 40; Shot "06_after_restart"; Click 11.5 122.0 2.5; Do-Ctl wait 4; $held = (Ctl inventory).Trim(); Add-Content $log $held
+        Note ("{0} a package without an order gets the address of the sign, and stays over a restart" -f $(if ($held -match 'package_address[^,}]*Depot' -and $held -match 'minecraft:apple') { "PASS" } else { "FAIL" }))
     }
 }
 catch { Note "FAILED: $_" }

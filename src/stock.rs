@@ -56,8 +56,14 @@ impl<T: Clone + PartialEq> Summary<T> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Context<T> {
     pub items: Vec<Stack<T>>,
-    /// What goes into each crafter of a grid, or nothing.
-    pub craft: Vec<Option<T>>,
+    pub crafts: Vec<Craft<T>>,
+}
+
+/// `PackageOrderWithCrafts.CraftingEntry`: what goes into each crafter of a grid, and how often.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Craft<T> {
+    pub pattern: Vec<Option<T>>,
+    pub count: u32,
 }
 
 /// `PackagingRequest`
@@ -106,7 +112,8 @@ pub fn plan<P: Copy + PartialEq, T: Clone + PartialEq>(
     let mut looks: Vec<usize> = Vec::new();
     let mut tracker = None;
     let mut used: Vec<usize> = Vec::new();
-    let mut context = Some(Context { items: order.to_vec(), craft: craft.to_vec() });
+    let crafts = (!craft.is_empty()).then(|| Craft { pattern: craft.to_vec(), count: 1 });
+    let mut context = Some(Context { items: order.to_vec(), crafts: crafts.into_iter().collect() });
     for (i, entry) in stacks.iter().enumerate() {
         let mut remaining = entry.count;
         for (index, source) in sources.iter().enumerate() {
