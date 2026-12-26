@@ -11,6 +11,7 @@ mod belts;
 mod brackets;
 mod chute_hooks;
 mod chutes;
+mod copycats;
 mod crafter_hooks;
 mod deployer_hooks;
 mod deployer_recipes;
@@ -277,6 +278,7 @@ impl CreateState {
         nozzles::forget_world();
         bells::forget_world();
         valves::forget_world();
+        copycats::forget_world();
         self.placing_vaults.clear();
         self.landings.clear();
         self.ghosts.clear();
@@ -2007,6 +2009,7 @@ impl Hooks for CreateMod {
         nozzles::register(registrar);
         bells::register(registrar);
         contacts::register(registrar);
+        copycats::register(registrar);
         seats::register(registrar);
         nixie::register(registrar);
         boards::register(registrar);
@@ -2098,10 +2101,16 @@ impl Hooks for CreateMod {
         event.models.extend(render::belt_model_ids());
         event.models.extend(render::conveyor_model_ids());
         event.models.extend(contraptions::model_ids());
+        event.models.extend(copycats::model_ids());
         event.models.extend(item_models::ITEMS.iter().map(|item| item.1.to_owned()));
     }
 
+    fn add_section_geometry(&self, _: &RegistrationContext, event: &mut mod_api::AddSectionGeometryEvent<'_>) {
+        copycats::add_section_geometry(event);
+    }
+
     fn client_setup(&self, host: &mut dyn ClientHost, _event: &mut ClientSetupEvent) {
+        copycats::load(host);
         dims::each(|| {
             if let Ok(mut st) = state().lock() {
                 st.models.resolve(host);
@@ -2115,6 +2124,7 @@ impl Hooks for CreateMod {
         event: &mut ClientResourcesReloadedEvent,
     ) {
         jei::client_resources_reloaded(host, event);
+        copycats::load(host);
         dims::each(|| {
             if let Ok(mut st) = state().lock() {
                 st.models.resolve(host);
@@ -2164,6 +2174,7 @@ impl Hooks for CreateMod {
         if let Some((at, like)) = actuators::aimed_pole(host, &st.item_names) {
             render::draw_pole_ghost(&st.models, at, &like, event.draw);
         }
+        copycats::draw_ghost(host, &st.item_names, event.draw);
 
         st.active_helper_arrow = None;
         let mut aimed_motor_now = false;
@@ -4039,6 +4050,19 @@ impl Hooks for CreateMod {
                 }
             }
 
+            if copycats::is(parsed.id) && let Some(level) = client.client_session().client_level() {
+                let aim = copycats::Aim {
+                    sneaking,
+                    face: click_face,
+                    hit: click_point,
+                    looking: client.player(event.click.player).and_then(|p| p.entity().rotation(client)).map_or(Dir::North, |r| horizontal_from_yaw(r[0])),
+                };
+                let held = held_id.as_deref().zip(event.click.stack.map(|s| s.item()));
+                if copycats::classify(client, level, event.click.pos, &state_str, held, &aim, false).is_some() {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
+            }
             if let Some(click) =
                 wrench::classify(&state_str, held_id.as_deref(), sneaking, || wrench::in_pickup_tag(client, &state_str))
             {
@@ -4534,6 +4558,26 @@ impl Hooks for CreateMod {
             }
         }
 
+        if copycats::is(&block_id) {
+            let rotation = server.player(event.click.player).and_then(|p| p.entity().rotation(server));
+            let aim = copycats::Aim {
+                sneaking,
+                face: click_face,
+                hit: click_point,
+                looking: rotation.map_or(Dir::North, |r| horizontal_from_yaw(r[0])),
+            };
+            let held = held_id.as_deref().zip(held_key);
+            if let Some(click) = copycats::classify(server, level, pos, &state_str, held, &aim, true) {
+                if copycats::click_server(server, level, pos, &state_str, event.click.player, held, click) {
+                    wrench::click_server(
+                        server, level, pos, &state_str, event.click.player, click_face, wrench::Click::PickUp,
+                    );
+                }
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+        }
+
         // 1. The Wrench on anything without rules of its own.
         if let Some(click) =
             wrench::classify(&state_str, held_id.as_deref(), sneaking, || wrench::in_pickup_tag(server, &state_str))
@@ -4904,6 +4948,7 @@ impl Hooks for CreateMod {
             clipboard::tick(host, event.level);
             bells::tick(host, event.level);
             contacts::tick(host, event.level);
+            copycats::tick(host, event.level);
             valves::tick(host, event.level);
             turntables::tick(host, event.level);
             seats::tick(host, event.level);

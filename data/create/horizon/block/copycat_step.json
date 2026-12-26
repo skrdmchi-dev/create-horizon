@@ -2,32 +2,237 @@
   "template": "minecraft:glass",
   "item": true,
   "properties": {
-    "hardness": 1.5,
+    "hardness": 3.0,
     "explosion_resistance": 6.0,
-    "occludes": false
+    "occludes": false,
+    "requires_tool": true,
+    "sounds": "minecraft:gold_block",
+    "dynamic_light": true,
+    "skip_same_block_faces": false,
+    "map_color": 0
   },
   "shapes": {
-    "default": [
-      [
-        0,
-        0,
-        0,
-        1,
-        0.5,
-        0.5
+    "properties": [
+      "facing",
+      "half"
+    ],
+    "values": {
+      "east,bottom": [
+        [
+          0.5,
+          0,
+          0,
+          1,
+          0.5,
+          1
+        ]
+      ],
+      "east,top": [
+        [
+          0.5,
+          0.5,
+          0,
+          1,
+          1,
+          1
+        ]
+      ],
+      "north,bottom": [
+        [
+          0,
+          0,
+          0,
+          1,
+          0.5,
+          0.5
+        ]
+      ],
+      "north,top": [
+        [
+          0,
+          0.5,
+          0,
+          1,
+          1,
+          0.5
+        ]
+      ],
+      "south,bottom": [
+        [
+          0,
+          0,
+          0.5,
+          1,
+          0.5,
+          1
+        ]
+      ],
+      "south,top": [
+        [
+          0,
+          0.5,
+          0.5,
+          1,
+          1,
+          1
+        ]
+      ],
+      "west,bottom": [
+        [
+          0,
+          0,
+          0,
+          0.5,
+          0.5,
+          1
+        ]
+      ],
+      "west,top": [
+        [
+          0,
+          0.5,
+          0,
+          0.5,
+          1,
+          1
+        ]
       ]
-    ]
+    }
   },
   "collision_shapes": {
-    "default": [
-      [
-        0,
-        0,
-        0,
-        1,
-        0.5,
-        0.5
+    "properties": [
+      "facing",
+      "half"
+    ],
+    "values": {
+      "east,bottom": [
+        [
+          0.5,
+          0,
+          0,
+          1,
+          0.5,
+          1
+        ]
+      ],
+      "east,top": [
+        [
+          0.5,
+          0.5,
+          0,
+          1,
+          1,
+          1
+        ]
+      ],
+      "north,bottom": [
+        [
+          0,
+          0,
+          0,
+          1,
+          0.5,
+          0.5
+        ]
+      ],
+      "north,top": [
+        [
+          0,
+          0.5,
+          0,
+          1,
+          1,
+          0.5
+        ]
+      ],
+      "south,bottom": [
+        [
+          0,
+          0,
+          0.5,
+          1,
+          0.5,
+          1
+        ]
+      ],
+      "south,top": [
+        [
+          0,
+          0.5,
+          0.5,
+          1,
+          1,
+          1
+        ]
+      ],
+      "west,bottom": [
+        [
+          0,
+          0,
+          0,
+          0.5,
+          0.5,
+          1
+        ]
+      ],
+      "west,top": [
+        [
+          0,
+          0.5,
+          0,
+          0.5,
+          1,
+          1
+        ]
       ]
-    ]
+    }
+  },
+  "state_properties": {
+    "facing": {
+      "type": "enum",
+      "values": [
+        "east",
+        "north",
+        "south",
+        "west"
+      ]
+    },
+    "half": {
+      "type": "enum",
+      "values": [
+        "bottom",
+        "top"
+      ]
+    },
+    "light": {
+      "type": "enum",
+      "values": [
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "10",
+        "11",
+        "12",
+        "13",
+        "14",
+        "15"
+      ]
+    },
+    "waterlogged": {
+      "type": "boolean"
+    }
+  },
+  "default_state": {
+    "facing": "south",
+    "half": "bottom",
+    "light": "0",
+    "waterlogged": "false"
   }
 }
