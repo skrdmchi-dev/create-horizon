@@ -511,7 +511,7 @@ try {
         # In survival a filter is used up, and one that is missing is asked for.
         Do-Ctl command "gamemode survival"; Do-Ctl command "clear @s"; Do-Ctl setblock 2 120 8 create:basin; Do-Ctl setblock 4 120 8 create:basin; Board "Filtering:{Filter:{id:'create:filter',count:1}}"; Do-Ctl command "item replace entity @s hotbar.4 with create:filter 1"
         Stand 2.5 121 10.6; Do-Ctl look-at 2.5 120.15 8.5; Do-Ctl wait 3; Do-Ctl mouse left click; Do-Ctl wait 5; Hasnt "the filter was used" "items entity @s hotbar.* create:filter"
-        Stand 4.5 121 10.6; Do-Ctl look-at 4.5 120.15 8.5; Do-Ctl wait 3; Do-Ctl mouse left click; Do-Ctl wait 5; Says "a missing one is asked for" "required in inventory|in your inventory"; Shot "z_missing"
+        Stand 4.5 121 10.6; Do-Ctl look-at 4.5 120.15 8.5; Do-Ctl wait 3; Do-Ctl mouse left click; Do-Ctl wait 5; Says "a missing one is asked for" "Requires List Filter item"; Shot "z_missing"
         Board "Filtering:{$dirt}"; Stand 2.5 121 10.6; Do-Ctl look-at 2.5 120.15 8.5; Do-Ctl wait 3; Do-Ctl mouse left click; Do-Ctl wait 5; Has "the filter comes back" "items entity @s hotbar.* create:filter[count=1]"; Do-Ctl command "gamemode creative"
         # Offers in the Stock Keeper, over the box, and a click takes one.
         Store 14 8 @("minecraft:wheat 64"); Hold "create:stock_link" 1; Stand 16.0 121 11.0; Shot "00_size"; Screen-Size; Aim 14 121 8 south

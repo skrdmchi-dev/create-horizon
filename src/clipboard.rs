@@ -773,8 +773,10 @@ fn paste_filter(host: &mut dyn ServerHost, pos: Pos, side: Dir, player: PlayerRe
         let mut found: Vec<_> = slots.into_iter().filter(|(_, s)| Some(s.item()) == kind).collect();
         found.sort_by_key(|(_, s)| s.components().is_some());
         let Some((slot, mut stack)) = found.into_iter().next() else {
-            let name = copied.as_ref().and_then(|s| s.display_name_plain(&*host)).unwrap_or_default();
-            let name = colored(Text::literal(name), "white");
+            let given = copied.as_ref().and_then(|s| s.display_name_plain(&*host)).filter(|n| !n.is_empty());
+            let key = format!("item.{}", id.as_deref().unwrap_or_default().replace(':', "."));
+            let name = given.map_or_else(|| Text::translate(key, Vec::new()), Text::literal);
+            let name = colored(name, "white");
             let key = "create.logistics.filter.requires_item_in_inventory";
             let line = colored(Text::translate_with_fallback(key, "%s required in inventory", vec![name]), "red");
             let _ = player.action_bar(host, line);
