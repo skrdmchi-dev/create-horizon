@@ -221,6 +221,10 @@ pub struct Boards {
     pub edits: Vec<Edit>,
     /// Left clicks with a clipboard: by whom, where and on which side.
     pastes: Vec<(u128, Pos, Dir)>,
+    /// The block under the crosshair that can be copied, with the edges of its shape.
+    lit: Option<(Pos, Vec<Edge>)>,
+    /// The game is about to outline it.
+    wanted: bool,
     /// Those whose `written` may be wrong.
     look: Vec<Pos>,
 }
@@ -371,6 +375,101 @@ pub fn collect(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, player: Pla
         _ => drop(player.give_stack(host, stack)),
     }
     true
+}
+
+type Edge = ([f64; 3], [f64; 3]);
+
+/// `VoxelShape.forAllEdges`: the edges of boxes taken together.
+fn edges(boxes: &[[f64; 6]]) -> Vec<Edge> {
+    let cuts: [Vec<f64>; 3] = std::array::from_fn(|i| {
+        let mut all: Vec<f64> = boxes.iter().flat_map(|b| [b[i], b[i + 3]]).collect();
+        all.sort_by(f64::total_cmp);
+        all.dedup();
+        all
+    });
+    let full = |cell: [i32; 3]| {
+        let middle = |i: usize| {
+            let at = usize::try_from(cell[i]).ok()?;
+            Some((cuts[i].get(at)? + cuts[i].get(at + 1)?) / 2.0)
+        };
+        let (Some(x), Some(y), Some(z)) = (middle(0), middle(1), middle(2)) else { return false };
+        let middle = [x, y, z];
+        boxes.iter().any(|b| (0..3).all(|i| b[i] < middle[i] && middle[i] < b[i + 3]))
+    };
+    let mut all: Vec<Edge> = Vec::new();
+    for axis in 0..3 {
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+        for (iu, &at_u) in cuts[u].iter().enumerate() {
+            for (iv, &at_v) in cuts[v].iter().enumerate() {
+                let mut open = None;
+                for along in 0..cuts[axis].len() {
+                    let around = [(-1, -1), (-1, 0), (0, -1), (0, 0)].map(|(du, dv)| {
+                        let mut cell = [0; 3];
+                        (cell[axis], cell[u], cell[v]) = (along as i32, iu as i32 + du, iv as i32 + dv);
+                        full(cell)
+                    });
+                    let count = around.iter().filter(|f| **f).count();
+                    let edge = count % 2 == 1 || count == 2 && around[0] == around[3];
+                    let place = |at: f64| {
+                        let mut p = [0.0; 3];
+                        (p[axis], p[u], p[v]) = (at, at_u, at_v);
+                        p
+                    };
+                    match (open, edge) {
+                        (None, true) => open = Some(cuts[axis][along]),
+                        (Some(from), false) => {
+                            all.push((place(from), place(cuts[axis][along])));
+                            open = None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    all
+}
+
+/// `drawCustomBlockSelection`: finds the block to outline.
+pub fn client_tick(host: &dyn ClientHost) {
+    let lit = copyable(host);
+    if let Ok(mut st) = state().lock() {
+        st.clipboards.lit = lit;
+    }
+}
+
+fn copyable(host: &dyn ClientHost) -> Option<(Pos, Vec<Edge>)> {
+    host.local_held_stack(Hand::Main).filter(|s| is(host, s))?;
+    let CrosshairTarget::Block { pos, hit, state: block, .. } = host.crosshair_target()? else { return None };
+    let pos = [pos.x, pos.y, pos.z];
+    let text = host.block_state_string(block)?;
+    let side = Dir::from_vector(hit.face)?;
+    {
+        let st = state().lock().ok()?;
+        if !st.clipboards.all.contains_key(&pos) && copy(host, &st, pos, side, &text).is_none_or(|c| c.is_empty()) {
+            return None;
+        }
+    }
+    let boxes = host.state_outline(block)?;
+    Some((pos, edges(&boxes)))
+}
+
+/// True when the game's own outline gives way to the white one.
+pub fn highlight(pos: Pos) -> bool {
+    let Ok(mut st) = state().lock() else { return false };
+    let ours = st.clipboards.lit.as_ref().is_some_and(|(at, edges)| *at == pos && !edges.is_empty());
+    st.clipboards.wanted = ours;
+    ours
+}
+
+pub fn draw(boards: &mut Boards, draw: &mut dyn WorldDrawContext) {
+    if !std::mem::take(&mut boards.wanted) {
+        return;
+    }
+    let Some((pos, edges)) = &boards.lit else { return };
+    let place = |p: [f64; 3]| std::array::from_fn(|i| p[i] + f64::from(pos[i]));
+    let line = |(from, to): &Edge| WorldLine::new(place(*from), place(*to), 0x66FF_FFFF, 2.5, WorldDepth::Tested);
+    let _ = draw.lines(&edges.iter().map(line).collect::<Vec<_>>());
 }
 
 /// Applies what was written, and turns the blocks into their written or empty form.
@@ -872,6 +971,14 @@ mod tests {
             append(&mut to, Entry::new(i.to_string()));
         }
         assert_eq!((to[1].len(), to[2].len()), (12, 1));
+    }
+
+    #[test]
+    fn edges_go_around_joined_boxes() {
+        assert_eq!(edges(&[[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]).len(), 12);
+        // Two halves of one cube, and an L.
+        assert_eq!(edges(&[[0.0, 0.0, 0.0, 0.5, 1.0, 1.0], [0.5, 0.0, 0.0, 1.0, 1.0, 1.0]]).len(), 12);
+        assert_eq!(edges(&[[0.0, 0.0, 0.0, 1.0, 0.5, 1.0], [0.0, 0.5, 0.0, 0.5, 1.0, 1.0]]).len(), 18);
     }
 
     #[test]

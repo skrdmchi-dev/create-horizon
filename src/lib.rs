@@ -2155,7 +2155,8 @@ impl Hooks for CreateMod {
         package_entity::draw(host, partial, event.draw);
         contraptions::draw_ghosts(host, &mut st, view, partial, event.draw);
         {
-            let CreateState { models, item_names, glue, .. } = &mut *st;
+            let CreateState { models, item_names, glue, clipboards, .. } = &mut *st;
+            clipboard::draw(clipboards, event.draw);
             render::draw_outlines(models, &glue.outlines, view, event.view.partial_tick, event.draw);
             render::draw_redstone(host, models, item_names, redstone::here(), view, event.draw);
         }
@@ -2348,6 +2349,11 @@ impl Hooks for CreateMod {
             }
         }
         Flow::Continue
+    }
+
+    fn block_highlight(&self, host: &dyn ClientHost, event: &mut mod_api::BlockHighlightEvent) -> Flow {
+        let _in = dims::at(&*host);
+        if clipboard::highlight(event.pos) { Flow::Cancel } else { Flow::Continue }
     }
 
     fn interaction_key_mapping_triggered(
@@ -2585,6 +2591,9 @@ impl Hooks for CreateMod {
         gauge_hooks::client_tick(host);
         cloths::client_tick(host);
         clipboard_screen::client_tick(host);
+        if dims::runs() {
+            clipboard::client_tick(host);
+        }
         let use_down = host
             .mapping("key.use")
             .ok()
@@ -3180,6 +3189,7 @@ impl Hooks for CreateMod {
         let Some(s) = host.block_state_string(bs) else {
             return;
         };
+        value_settings::draw_last_tip(event.draw, clipboard::hover_tip(host));
         let parsed = parse_state_str(&s);
         let bpos = [pos.x, pos.y, pos.z];
         let goggles_key = goggles_item_key(host);
@@ -3260,7 +3270,7 @@ impl Hooks for CreateMod {
             }
         }
 
-        if let Some(tip) = gauge_hooks::hover_tip(host).or_else(|| cloths::hover_tip(host)).or_else(|| clipboard::hover_tip(host)) {
+        if let Some(tip) = gauge_hooks::hover_tip(host).or_else(|| cloths::hover_tip(host)) {
             let tip: Vec<&str> = tip.iter().map(String::as_str).collect();
             value_settings::draw_hover_tip(event.draw, &tip);
         }

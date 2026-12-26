@@ -5,7 +5,7 @@
 param(
     [Parameter(Mandatory)][string]$Build,
     [string]$Tag = "after",
-    [ValidateSet("", "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes", "categories", "crafting", "clipboard")][string]$Part = "",
+    [ValidateSet("", "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes", "categories", "crafting", "clipboard", "copying")][string]$Part = "",
     # Where the "+" of the recipe is, for the part "crafting".
     [int[]]$Plus = @(390, 136),
     [string]$Version = "nightly-2026-12-20-c666da0"
@@ -13,7 +13,7 @@ param(
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "stock-verify\$Tag"
-$parts = "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes", "categories", "crafting", "clipboard"
+$parts = "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes", "categories", "crafting", "clipboard", "copying"
 if (-not $Part) {
     $children = foreach ($p in $parts) {
         Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $Build -Tag $Tag -Part $p"
@@ -481,6 +481,47 @@ try {
         Hold "create:clipboard" 1; Do-Ctl look-at 5.5 121.5 2.0; Do-Ctl wait 5; Shot "15_copy_tip"; Hit 5.5 121.5 2.0; Do-Ctl wait 3; Shot "16_entries"; Carries "it has the other's lines" '#Depot'
         Do-Ctl setblock 5 121 1 minecraft:air; Do-Ctl wait 5; Has "without its wall it drops" "entity @e[type=item,nbt={Item:{id:'create:clipboard'}}]"
         Do-Ctl command "clear @s"; Hold "create:package_filter" 1; Use-Item; $fx = [math]::Truncate(($w - 218) / 2) - 11; Do-Ctl scroll-at ($fx + 44 + 129 + 10) ([math]::Truncate(($h - 79 - 112) / 2) + 7 + 30) 1; Do-Ctl wait 3; Shot "14_tip"; Do-Ctl key esc tap
+    }
+    if ($Part -eq "copying") {
+        # Settings given to a clipboard, pasted into each machine, and copied out of it again.
+        function Board($values) { Do-Ctl command "item replace entity @s hotbar.0 with create:clipboard[create:clipboard_content={type:'written',pages:[],read_only:0b,previously_opened_page:0,copied_values:{$values}}]"; Do-Ctl select 1; Do-Ctl wait 2 }
+        $dirt = "Filter:{id:'minecraft:dirt',count:1}"; $x = -6
+        $all = @(
+            @("create:creative_motor[facing=up]", "Speed:{Value:100,Row:0}", "Speed:\{Row:0,Value:100"),
+            @("create:rotation_speed_controller[axis=x]", "Speed:{Value:64,Row:1}", "Speed:\{Row:1,Value:64"),
+            @("create:mechanical_arm[ceiling=false]", "SelectionMode:{Value:2,Row:0}", "SelectionMode:\{Row:0,Value:2"),
+            @("create:windmill_bearing[facing=up]", "RotationDirection:{Value:1,Row:0}", "RotationDirection:\{Row:0,Value:1"),
+            @("create:mechanical_bearing[facing=up]", "MovementMode:{Value:2,Row:0}", "MovementMode:\{Row:0,Value:2"),
+            @("create:mechanical_piston[facing=up,state=retracted]", "MovementMode:{Value:1,Row:0}", "MovementMode:\{Row:0,Value:1"),
+            @("create:pulse_extender[facing=south]", "Timings:{Value:30,Row:1}", "Timings:\{Row:1,Value:30"),
+            @("create:copper_valve_handle[facing=up]", "Settings:{Value:90,Row:0}", "Settings:\{Row:0,Value:90"),
+            @("create:redstone_link[facing=up]", "Frequencies:{First:{id:'minecraft:dirt',count:1},Last:{id:'minecraft:stick',count:1}}", "First:\{[^}]*dirt.*Last:\{[^}]*stick"),
+            @("create:brass_funnel[facing=south,extracting=true]", "Filtering:{Value:5,Row:1,$dirt}", "Filtering:\{Filter:\{[^}]*dirt.*Row:1,Value:5", 0.5),
+            @("create:deployer[facing=south]", "Filtering:{$dirt}", "Filter:\{[^}]*dirt"),
+            @("create:basin", "Filtering:{$dirt}", "Filter:\{[^}]*dirt"),
+            @("create:mechanical_saw[facing=up]", "Filtering:{$dirt}", "Filter:\{[^}]*dirt"),
+            @("create:content_observer[facing=south]", "Filtering:{$dirt}", "Filter:\{[^}]*dirt"),
+            @("create:smart_fluid_pipe[face=floor,facing=south]", "Filtering:{$dirt}", "Filter:\{[^}]*dirt"))
+        foreach ($m in $all) {
+            $name = $m[0] -replace "create:|\[.*"; Do-Ctl setblock $x 120 1 minecraft:stone; Do-Ctl setblock $x 120 2 $m[0]; Board $m[1]; $up = if ($m[3]) { $m[3] } else { 0.15 }; Stand ($x + 0.5) 121 4.6; Do-Ctl look-at ($x + 0.5) (120 + $up) 2.5; Do-Ctl wait 4
+            if ($name -match "motor|basin|link|arm") { Shot $name }
+            Do-Ctl mouse left click; Do-Ctl wait 5; Hold "create:clipboard" 1; Do-Ctl mouse right click; Do-Ctl wait 5; Carries $name $m[2]; if ((Ctl screen) -match '"mod"') { Note "off: missed $name"; Do-Ctl key esc tap; Do-Ctl wait 4 }; $x += 2
+        }
+        Shot "z_all"
+        # In survival a filter is used up, and one that is missing is asked for.
+        Do-Ctl command "gamemode survival"; Do-Ctl command "clear @s"; Do-Ctl setblock 2 120 8 create:basin; Do-Ctl setblock 4 120 8 create:basin; Board "Filtering:{Filter:{id:'create:filter',count:1}}"; Do-Ctl command "item replace entity @s hotbar.4 with create:filter 1"
+        Stand 2.5 121 10.6; Do-Ctl look-at 2.5 120.15 8.5; Do-Ctl wait 3; Do-Ctl mouse left click; Do-Ctl wait 5; Hasnt "the filter was used" "items entity @s hotbar.* create:filter"
+        Stand 4.5 121 10.6; Do-Ctl look-at 4.5 120.15 8.5; Do-Ctl wait 3; Do-Ctl mouse left click; Do-Ctl wait 5; Says "a missing one is asked for" "required in inventory|in your inventory"; Shot "z_missing"
+        Board "Filtering:{$dirt}"; Stand 2.5 121 10.6; Do-Ctl look-at 2.5 120.15 8.5; Do-Ctl wait 3; Do-Ctl mouse left click; Do-Ctl wait 5; Has "the filter comes back" "items entity @s hotbar.* create:filter[count=1]"; Do-Ctl command "gamemode creative"
+        # Offers in the Stock Keeper, over the box, and a click takes one.
+        Store 14 8 @("minecraft:wheat 64"); Hold "create:stock_link" 1; Stand 16.0 121 11.0; Shot "00_size"; Screen-Size; Aim 14 121 8 south
+        Hold "create:stock_ticker" 1; Aim 14 121 9 south; Stand 19.0 120 11.5; Aim 20 119 9 up; Do-Ctl setblock 21 120 9 "create:blaze_burner[blaze=smouldering,facing=south]"; Do-Ctl wait 10
+        Do-Ctl command "clear @s"; $lines = (1..9 | ForEach-Object { "{checked:0b,text:'#Base $_',icon:{},item_amount:0}" }) -join ","
+        Do-Ctl command "item replace entity @s hotbar.5 with create:clipboard[create:clipboard_content={type:'written',pages:[[$lines]],read_only:0b,previously_opened_page:0}]"
+        Do-Ctl select 1; Stand 20.5 120 12.5; Click 21.5 120.5 9.9; Do-Ctl wait 45
+        $rest = ($h - 10 - 116) % 20; $tall = [math]::Min($h - 10 - $rest, 456); $sx = [math]::Floor(($w - 226) / 2); $sy = [math]::Floor(($h - $tall) / 2)
+        Do-Ctl click-at ($sx + 40) ($sy + $tall - 31); Do-Ctl wait 4; Shot "zz_offers"; Do-Ctl scroll-at ($sx + 40) ($sy + $tall - 60) -1; Do-Ctl wait 3; Shot "zz_scrolled"
+        Do-Ctl click-at ($sx + 40) ($sy + $tall - 45); Do-Ctl wait 4; Shot "zz_taken"
     }
 }
 catch { Note "FAILED: $_" }
