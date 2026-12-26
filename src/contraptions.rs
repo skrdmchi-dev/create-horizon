@@ -188,6 +188,31 @@ impl Solid {
         solid
     }
 
+    /// `ContraptionHandlerClient.rayTraceContraption`: how much of the way from `from` to `to`, both
+    /// from the anchor, the first block is, and which.
+    pub fn hit(&self, from: [f64; 3], to: [f64; 3]) -> Option<(f64, Pos)> {
+        let way: [f64; 3] = std::array::from_fn(|i| to[i] - from[i]);
+        let enters = |b: &Bounds| {
+            let (mut first, mut last) = (0.0f64, 1.0f64);
+            for i in 0..3 {
+                let (low, high) = (b.min[i] - from[i], b.max[i] - from[i]);
+                if way[i].abs() < 1e-9 {
+                    if low > 0.0 || high < 0.0 {
+                        return None;
+                    }
+                    continue;
+                }
+                let (a, b) = (low / way[i], high / way[i]);
+                (first, last) = (first.max(a.min(b)), last.min(a.max(b)));
+            }
+            (first < last).then_some(first)
+        };
+        let at = self.boxes.iter().filter_map(enters).min_by(f64::total_cmp)?;
+        let length = way.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let inside = at + 1e-4 / length.max(1e-4);
+        Some((at, std::array::from_fn(|i| (from[i] + way[i] * inside).floor() as i32)))
+    }
+
     /// `TranslatingContraption.createColliders`: the blocks in front when it goes `to` that side.
     pub fn leading(&self, to: Dir) -> &[Pos] {
         self.leading[to as usize].get_or_init(|| {
@@ -287,6 +312,7 @@ pub struct Landing {
     pub glue: Vec<Volume>,
     pub turn: QuarterTurn,
     pub base: Option<Base>,
+    owner: Option<Owner>,
 }
 
 #[derive(Default)]
@@ -889,7 +915,7 @@ pub fn stop(st: &mut CreateState, owner: Owner, anchor: Pos, turn: QuarterTurn) 
         data: b.data.take(),
         machine: b.machine.clone(),
     });
-    let landing = Landing { anchor, blocks: blocks.collect(), glue: std::mem::take(&mut body.glue), turn, base: body.base };
+    let landing = Landing { anchor, blocks: blocks.collect(), glue: std::mem::take(&mut body.glue), turn, base: body.base, owner: Some(owner) };
     st.landings.push(landing);
 }
 
@@ -1034,6 +1060,7 @@ fn lift(host: &mut dyn ServerHost, level: LevelRef, owner: Owner) {
     if let Ok(mut st) = state().lock() {
         (st.dropped_stacks, st.dropped_items, st.dropped_deployer_items, st.broken_brackets) = spills;
     }
+    crate::seats::lifted(owner, anchor, &blocks);
     for held in &blocks {
         if let Some(was) = host.block_state_id(&held.state) {
             let _ = level.update_neighbors(host, add(anchor, held.at), was, NeighbourUpdate::Neighbours);
@@ -1183,6 +1210,9 @@ fn land(host: &mut dyn ServerHost, level: LevelRef, mut landing: Landing) {
     if let Some(base) = base.filter(|b| b.gone) {
         let text = format!("create:mechanical_piston[facing={}]", base.facing.name());
         break_piston(host, level, base.pos, &text, true);
+    }
+    if let Some(owner) = landing.owner {
+        crate::seats::put_down(host, level, owner, landing.anchor, landing.turn);
     }
     // `AllSoundEvents.CONTRAPTION_DISASSEMBLE`
     sound(host, level, landing.anchor, "minecraft:block.iron_trapdoor.close", 0.35, 0.75);
