@@ -916,6 +916,9 @@ fn take_contents(
             return false;
         }
         held.state = carried_state(&text);
+        if crate::sliding_doors::is(id_of(&text)) {
+            held.state = crate::sliding_doors::carried(&held.state);
+        }
         // For a mod's own blocks, the game doesn't say beforehand whether they have one.
         let own = text.starts_with("create:");
         if own || host.block_states().has_block_entity(state).unwrap_or(false) {
@@ -1091,6 +1094,9 @@ fn land(host: &mut dyn ServerHost, level: LevelRef, mut landing: Landing) {
         }
         let _ = level.set_block(host, pos, state, flags);
         let id = id_of(&text);
+        if crate::sliding_doors::is(id) && prop(&text, "half") == Some("lower") {
+            crate::sliding_doors::ask(pos);
+        }
         if upended && (id.ends_with("_door") || matches!(id, "create:rope" | "create:pulley_magnet")) {
             let _ = level.destroy_block(host, pos, true, None, false);
             continue;

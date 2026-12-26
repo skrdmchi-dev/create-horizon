@@ -741,6 +741,34 @@ def import_copycats(source: str, create_assets: str) -> int:
     return len(files)
 
 
+def import_doors(source: str, create_assets: str) -> int:
+    """`--doors <Create source>`: sliding doors, which are drawn apart from the world while they move."""
+    written = 0
+    for door in ("andesite_door", "brass_door", "copper_door", "train_door", "framed_glass_door"):
+        models = os.path.join(source, "src", "main", "resources", "assets", "create", "models", "block", door)
+        target = os.path.join(create_assets, "models", "block", door)
+        os.makedirs(target, exist_ok=True)
+        for name in os.listdir(models):
+            shutil.copy(os.path.join(models, name), target)
+            written += 1
+        with open(os.path.join(models, "block_bottom.json"), encoding="utf-8") as f:
+            textures = json.load(f)["textures"]
+        # Only what its broken bits look like.
+        hidden = {"textures": {"particle": textures["particle"]}, "elements": []}
+        with open(os.path.join(target, "hidden.json"), "w", encoding="utf-8") as f:
+            json.dump(hidden, f, indent=2)
+        states = os.path.join("resources", "assets", "create", "blockstates", door + ".json")
+        with open(os.path.join(source, "src", "generated", states), encoding="utf-8") as f:
+            table = json.load(f)
+        for key in table["variants"]:
+            if "open=true" in key or "visible=false" in key:
+                table["variants"][key] = {"model": f"create:block/{door}/hidden"}
+        with open(os.path.join(create_assets, "blockstates", door + ".json"), "w", encoding="utf-8") as f:
+            json.dump(table, f, indent=2)
+        written += 2
+    return written
+
+
 def import_stock(source: str, create_assets: str) -> int:
     """`--stock <Create source>`: the order screen, the bulb and rings of a Stock Link, the hat of
     a Stock Keeper, and the network's sounds."""
@@ -1247,6 +1275,10 @@ def main():
     if "--copycats" in sys.argv[1:]:
         n = import_copycats(sys.argv[sys.argv.index("--copycats") + 1], os.path.join(repo_root, "assets", "create"))
         print(f"Wrote {n} copycat files")
+        return
+    if "--doors" in sys.argv[1:]:
+        n = import_doors(sys.argv[sys.argv.index("--doors") + 1], os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote {n} sliding door files")
         return
     if "--stock" in sys.argv[1:]:
         n = import_stock(sys.argv[sys.argv.index("--stock") + 1], os.path.join(repo_root, "assets", "create"))

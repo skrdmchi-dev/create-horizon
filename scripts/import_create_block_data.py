@@ -411,6 +411,28 @@ for colour in ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pi
     SHAPES[f"{colour}_seat"] = (((), lambda s: [(0, 0, 0, 16, 8, 16)]), ((), lambda s: [(0, 0, 0, 16, 6, 16)]))
 SHAPES["copper_valve_handle"] = VALVE
 
+# `SlidingDoorShapes`, by facing: with the hinge on the right, and on the left.
+SLIDING = {
+    "east": ((0, 0, 13, 3, 16, 29), (0, 0, -13, 3, 16, 3)), "south": ((-13, 0, 0, 3, 16, 3), (13, 0, 0, 29, 16, 3)),
+    "west": ((13, 0, -13, 16, 16, 3), (13, 0, 13, 16, 16, 29)),
+    "north": ((13, 0, 13, 29, 16, 16), (-13, 0, 13, 3, 16, 16))}
+FOLDING = {
+    "east": ((0, 0, 13, 9, 16, 19), (0, 0, -3, 9, 16, 3)), "south": ((-3, 0, 0, 3, 16, 9), (13, 0, 0, 19, 16, 9)),
+    "west": ((7, 0, -3, 16, 16, 3), (7, 0, 13, 16, 16, 19)),
+    "north": ((13, 0, 7, 19, 16, 16), (-3, 0, 7, 3, 16, 16))}
+
+
+def sliding_door(folds):
+    def shape(s):
+        if s["open"] == "false" and s["visible"] == "true":
+            return horizontal([(0, 0, 0, 3, 16, 16)], "east")(s["facing"])
+        return [(FOLDING if folds else SLIDING)[s["facing"]][s["hinge"] == "left"]]
+    return ("facing", "hinge", "open", "visible"), shape
+
+
+for name in ("andesite", "brass", "copper", "train", "framed_glass"):
+    SHAPES[f"{name}_door"] = sliding_door(name in ("andesite", "copper"))
+
 
 def number(v):
     v = round(v / 16, 6)
@@ -420,7 +442,10 @@ def number(v):
 def shape_table(block, keys, shape):
     states = block.get("state_properties") or {}
     values = {}
-    for combo in itertools.product(*(states[k].get("values", ["false", "true"]) for k in keys)):
+    # A door's own, from the game's.
+    known = {"facing": ["north", "south", "west", "east"], "hinge": ["left", "right"], "open": ["false", "true"]}
+    for combo in itertools.product(*(
+            states[k].get("values", ["false", "true"]) if k in states else known[k] for k in keys)):
         boxes = shape(dict(zip(keys, combo)))
         # Boxes inside another box add nothing but outline work.
         boxes = [b for i, b in enumerate(boxes) if not any(
@@ -480,6 +505,23 @@ def import_copycats(blocks):
     save(path, blocks["copycat_base"])
 
 
+DOORS = {"andesite_door": "stone", "brass_door": "stone", "copper_door": "stone", "train_door": "netherite_block",
+         "framed_glass_door": "glass"}
+
+
+def import_doors(blocks):
+    """`BuilderTransformers.slidingDoor`"""
+    for name, sounds in DOORS.items():
+        block = blocks[name]
+        block["template"] = "minecraft:iron_door"
+        block["properties"].update({
+            "hardness": 3.0, "explosion_resistance": 6.0, "occludes": False, "requires_tool": True,
+            "sounds": f"minecraft:{sounds}"})
+        block["state_properties"] = {"visible": {"type": "boolean"}}
+        # What `registerDefaultState` leaves out is the first value: true.
+        block["default_state"] = {"visible": "true"}
+
+
 def main():
     java = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(ROOT), "Create-mc1.21.1-dev")
     source = os.path.join(java, "src", "generated", "resources", "data")
@@ -487,6 +529,7 @@ def main():
     import_nixie_tubes(blocks)
     hide_drawn_blocks(blocks)
     import_copycats(blocks)
+    import_doors(blocks)
     import_tags(source, blocks)
     import_loot(source, blocks)
     import_shapes(blocks)

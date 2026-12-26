@@ -1,9 +1,679 @@
 {
-  "template": "minecraft:oak_door",
+  "template": "minecraft:iron_door",
   "item": true,
   "properties": {
-    "hardness": 1.5,
+    "hardness": 3.0,
     "explosion_resistance": 6.0,
-    "occludes": false
+    "occludes": false,
+    "requires_tool": true,
+    "sounds": "minecraft:stone"
+  },
+  "state_properties": {
+    "visible": {
+      "type": "boolean"
+    }
+  },
+  "default_state": {
+    "visible": "true"
+  },
+  "shapes": {
+    "properties": [
+      "facing",
+      "hinge",
+      "open",
+      "visible"
+    ],
+    "values": {
+      "north,left,false,false": [
+        [
+          -0.1875,
+          0,
+          0.4375,
+          0.1875,
+          1,
+          1
+        ]
+      ],
+      "north,left,false,true": [
+        [
+          0,
+          0,
+          0.8125,
+          1,
+          1,
+          1
+        ]
+      ],
+      "north,left,true,false": [
+        [
+          -0.1875,
+          0,
+          0.4375,
+          0.1875,
+          1,
+          1
+        ]
+      ],
+      "north,left,true,true": [
+        [
+          -0.1875,
+          0,
+          0.4375,
+          0.1875,
+          1,
+          1
+        ]
+      ],
+      "north,right,false,false": [
+        [
+          0.8125,
+          0,
+          0.4375,
+          1.1875,
+          1,
+          1
+        ]
+      ],
+      "north,right,false,true": [
+        [
+          0,
+          0,
+          0.8125,
+          1,
+          1,
+          1
+        ]
+      ],
+      "north,right,true,false": [
+        [
+          0.8125,
+          0,
+          0.4375,
+          1.1875,
+          1,
+          1
+        ]
+      ],
+      "north,right,true,true": [
+        [
+          0.8125,
+          0,
+          0.4375,
+          1.1875,
+          1,
+          1
+        ]
+      ],
+      "south,left,false,false": [
+        [
+          0.8125,
+          0,
+          0,
+          1.1875,
+          1,
+          0.5625
+        ]
+      ],
+      "south,left,false,true": [
+        [
+          0,
+          0,
+          0,
+          1,
+          1,
+          0.1875
+        ]
+      ],
+      "south,left,true,false": [
+        [
+          0.8125,
+          0,
+          0,
+          1.1875,
+          1,
+          0.5625
+        ]
+      ],
+      "south,left,true,true": [
+        [
+          0.8125,
+          0,
+          0,
+          1.1875,
+          1,
+          0.5625
+        ]
+      ],
+      "south,right,false,false": [
+        [
+          -0.1875,
+          0,
+          0,
+          0.1875,
+          1,
+          0.5625
+        ]
+      ],
+      "south,right,false,true": [
+        [
+          0,
+          0,
+          0,
+          1,
+          1,
+          0.1875
+        ]
+      ],
+      "south,right,true,false": [
+        [
+          -0.1875,
+          0,
+          0,
+          0.1875,
+          1,
+          0.5625
+        ]
+      ],
+      "south,right,true,true": [
+        [
+          -0.1875,
+          0,
+          0,
+          0.1875,
+          1,
+          0.5625
+        ]
+      ],
+      "west,left,false,false": [
+        [
+          0.4375,
+          0,
+          0.8125,
+          1,
+          1,
+          1.1875
+        ]
+      ],
+      "west,left,false,true": [
+        [
+          0.8125,
+          0,
+          0,
+          1,
+          1,
+          1
+        ]
+      ],
+      "west,left,true,false": [
+        [
+          0.4375,
+          0,
+          0.8125,
+          1,
+          1,
+          1.1875
+        ]
+      ],
+      "west,left,true,true": [
+        [
+          0.4375,
+          0,
+          0.8125,
+          1,
+          1,
+          1.1875
+        ]
+      ],
+      "west,right,false,false": [
+        [
+          0.4375,
+          0,
+          -0.1875,
+          1,
+          1,
+          0.1875
+        ]
+      ],
+      "west,right,false,true": [
+        [
+          0.8125,
+          0,
+          0,
+          1,
+          1,
+          1
+        ]
+      ],
+      "west,right,true,false": [
+        [
+          0.4375,
+          0,
+          -0.1875,
+          1,
+          1,
+          0.1875
+        ]
+      ],
+      "west,right,true,true": [
+        [
+          0.4375,
+          0,
+          -0.1875,
+          1,
+          1,
+          0.1875
+        ]
+      ],
+      "east,left,false,false": [
+        [
+          0,
+          0,
+          -0.1875,
+          0.5625,
+          1,
+          0.1875
+        ]
+      ],
+      "east,left,false,true": [
+        [
+          0,
+          0,
+          0,
+          0.1875,
+          1,
+          1
+        ]
+      ],
+      "east,left,true,false": [
+        [
+          0,
+          0,
+          -0.1875,
+          0.5625,
+          1,
+          0.1875
+        ]
+      ],
+      "east,left,true,true": [
+        [
+          0,
+          0,
+          -0.1875,
+          0.5625,
+          1,
+          0.1875
+        ]
+      ],
+      "east,right,false,false": [
+        [
+          0,
+          0,
+          0.8125,
+          0.5625,
+          1,
+          1.1875
+        ]
+      ],
+      "east,right,false,true": [
+        [
+          0,
+          0,
+          0,
+          0.1875,
+          1,
+          1
+        ]
+      ],
+      "east,right,true,false": [
+        [
+          0,
+          0,
+          0.8125,
+          0.5625,
+          1,
+          1.1875
+        ]
+      ],
+      "east,right,true,true": [
+        [
+          0,
+          0,
+          0.8125,
+          0.5625,
+          1,
+          1.1875
+        ]
+      ]
+    }
+  },
+  "collision_shapes": {
+    "properties": [
+      "facing",
+      "hinge",
+      "open",
+      "visible"
+    ],
+    "values": {
+      "north,left,false,false": [
+        [
+          -0.1875,
+          0,
+          0.4375,
+          0.1875,
+          1,
+          1
+        ]
+      ],
+      "north,left,false,true": [
+        [
+          0,
+          0,
+          0.8125,
+          1,
+          1,
+          1
+        ]
+      ],
+      "north,left,true,false": [
+        [
+          -0.1875,
+          0,
+          0.4375,
+          0.1875,
+          1,
+          1
+        ]
+      ],
+      "north,left,true,true": [
+        [
+          -0.1875,
+          0,
+          0.4375,
+          0.1875,
+          1,
+          1
+        ]
+      ],
+      "north,right,false,false": [
+        [
+          0.8125,
+          0,
+          0.4375,
+          1.1875,
+          1,
+          1
+        ]
+      ],
+      "north,right,false,true": [
+        [
+          0,
+          0,
+          0.8125,
+          1,
+          1,
+          1
+        ]
+      ],
+      "north,right,true,false": [
+        [
+          0.8125,
+          0,
+          0.4375,
+          1.1875,
+          1,
+          1
+        ]
+      ],
+      "north,right,true,true": [
+        [
+          0.8125,
+          0,
+          0.4375,
+          1.1875,
+          1,
+          1
+        ]
+      ],
+      "south,left,false,false": [
+        [
+          0.8125,
+          0,
+          0,
+          1.1875,
+          1,
+          0.5625
+        ]
+      ],
+      "south,left,false,true": [
+        [
+          0,
+          0,
+          0,
+          1,
+          1,
+          0.1875
+        ]
+      ],
+      "south,left,true,false": [
+        [
+          0.8125,
+          0,
+          0,
+          1.1875,
+          1,
+          0.5625
+        ]
+      ],
+      "south,left,true,true": [
+        [
+          0.8125,
+          0,
+          0,
+          1.1875,
+          1,
+          0.5625
+        ]
+      ],
+      "south,right,false,false": [
+        [
+          -0.1875,
+          0,
+          0,
+          0.1875,
+          1,
+          0.5625
+        ]
+      ],
+      "south,right,false,true": [
+        [
+          0,
+          0,
+          0,
+          1,
+          1,
+          0.1875
+        ]
+      ],
+      "south,right,true,false": [
+        [
+          -0.1875,
+          0,
+          0,
+          0.1875,
+          1,
+          0.5625
+        ]
+      ],
+      "south,right,true,true": [
+        [
+          -0.1875,
+          0,
+          0,
+          0.1875,
+          1,
+          0.5625
+        ]
+      ],
+      "west,left,false,false": [
+        [
+          0.4375,
+          0,
+          0.8125,
+          1,
+          1,
+          1.1875
+        ]
+      ],
+      "west,left,false,true": [
+        [
+          0.8125,
+          0,
+          0,
+          1,
+          1,
+          1
+        ]
+      ],
+      "west,left,true,false": [
+        [
+          0.4375,
+          0,
+          0.8125,
+          1,
+          1,
+          1.1875
+        ]
+      ],
+      "west,left,true,true": [
+        [
+          0.4375,
+          0,
+          0.8125,
+          1,
+          1,
+          1.1875
+        ]
+      ],
+      "west,right,false,false": [
+        [
+          0.4375,
+          0,
+          -0.1875,
+          1,
+          1,
+          0.1875
+        ]
+      ],
+      "west,right,false,true": [
+        [
+          0.8125,
+          0,
+          0,
+          1,
+          1,
+          1
+        ]
+      ],
+      "west,right,true,false": [
+        [
+          0.4375,
+          0,
+          -0.1875,
+          1,
+          1,
+          0.1875
+        ]
+      ],
+      "west,right,true,true": [
+        [
+          0.4375,
+          0,
+          -0.1875,
+          1,
+          1,
+          0.1875
+        ]
+      ],
+      "east,left,false,false": [
+        [
+          0,
+          0,
+          -0.1875,
+          0.5625,
+          1,
+          0.1875
+        ]
+      ],
+      "east,left,false,true": [
+        [
+          0,
+          0,
+          0,
+          0.1875,
+          1,
+          1
+        ]
+      ],
+      "east,left,true,false": [
+        [
+          0,
+          0,
+          -0.1875,
+          0.5625,
+          1,
+          0.1875
+        ]
+      ],
+      "east,left,true,true": [
+        [
+          0,
+          0,
+          -0.1875,
+          0.5625,
+          1,
+          0.1875
+        ]
+      ],
+      "east,right,false,false": [
+        [
+          0,
+          0,
+          0.8125,
+          0.5625,
+          1,
+          1.1875
+        ]
+      ],
+      "east,right,false,true": [
+        [
+          0,
+          0,
+          0,
+          0.1875,
+          1,
+          1
+        ]
+      ],
+      "east,right,true,false": [
+        [
+          0,
+          0,
+          0.8125,
+          0.5625,
+          1,
+          1.1875
+        ]
+      ],
+      "east,right,true,true": [
+        [
+          0,
+          0,
+          0.8125,
+          0.5625,
+          1,
+          1.1875
+        ]
+      ]
+    }
   }
 }
