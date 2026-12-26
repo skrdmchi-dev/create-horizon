@@ -11,7 +11,7 @@ use crate::{replace_prop_in_state_str as with, state};
 
 type Pos = [i32; 3];
 
-const WRENCH: &str = "create:wrench";
+pub const WRENCH: &str = "create:wrench";
 
 /// Blocks with `IWrenchable` that turn as it says, or as noted in `turned`.
 const TURNING: &[&str] = &[
@@ -88,6 +88,8 @@ pub fn classify(state: &str, held: Option<&str>, sneaking: bool, pickup: impl Fn
     Some(match (sneaking, turning) {
         (true, _) if name.contains("_encased_") => Click::Uncase,
         (true, _) => Click::PickUp,
+        // `MechanicalPistonBlock.onWrenched`
+        _ if name.ends_with("mechanical_piston") && prop(state, "state") != Some("retracted") => Click::Nothing,
         (_, true) => Click::Turn,
         _ => Click::Nothing,
     })
@@ -149,7 +151,10 @@ pub fn turned(state: &str, face: Dir, exists: &dyn Fn(&str) -> bool) -> String {
         return with(state, "facing", new.name());
     }
     if facing.axis() == about {
-        return cycled(state, "axis_along_first");
+        let new = cycled(state, "axis_along_first");
+        // `SawBlock.getRotatedBlockState`
+        let flips = name == "mechanical_saw" && about == Axis::Y && prop(state, "axis_along_first") == Some("false");
+        return if flips { cycled(&new, "flipped") } else { new };
     }
     // A quarter turn about another axis never ends on it.
     let new = with(state, "facing", facing.clockwise(about).name());
@@ -346,6 +351,15 @@ mod tests {
                 assert_eq!(prop(&new, "top_shaft") == Some("true"), positive, "{axis:?} about {about:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_saw_facing_up_flips_and_a_piston_that_is_out_stays() {
+        let saw = "create:mechanical_saw[axis_along_first=false,facing=up,flipped=false]";
+        assert_eq!(turned(saw, Dir::Up, &full), "create:mechanical_saw[axis_along_first=true,facing=up,flipped=true]");
+        let piston = |s: &str| classify(&format!("create:mechanical_piston[state={s}]"), Some(WRENCH), false, || false);
+        assert_eq!(piston("extended"), Some(Click::Nothing));
+        assert_eq!(piston("retracted"), Some(Click::Turn));
     }
 
     #[test]

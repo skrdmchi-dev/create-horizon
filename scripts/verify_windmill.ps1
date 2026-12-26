@@ -214,7 +214,7 @@ function Test-Mill {
     Ctl setblock 6 125 3 "create:windmill_bearing[facing=north]" | Out-Null
     Ctl setblock 6 125 1 "create:depot" | Out-Null; Start-Sleep -Milliseconds 300
     Toggle
-    Check "a machine with contents is refused" ((State 6 129 2) -match "red_sail" -and (State 6 125 1) -match "depot") (State 6 125 1)
+    Check "a machine with contents is taken along" ((State 6 129 2) -notmatch "red_sail" -and (State 6 125 1) -match "depot|air") (State 6 125 1)
     Aim 7.0 125.15 3.85; Start-Sleep -Milliseconds 500; Shot "11_refused"
 }
 

@@ -11,6 +11,7 @@ use mod_api::{
     UpdateShapeEvent,
 };
 
+use crate::dims::PerLevel;
 use crate::belt_hooks::{BeltRandom, block_string, set_state, to_item, to_stack};
 use crate::belts::BeltWorld;
 use crate::chutes::{
@@ -674,7 +675,7 @@ impl Puffs {
     pub fn emit(self, host: &mut dyn ClientHost, air: Option<mod_api::ParticleKey>) {
         if let Some(options) = air.map(ParticleOptions::simple) {
             for air in self.air {
-                if let Ok(mut spawned) = SPAWNED.lock() {
+                if let Ok(mut spawned) = SPAWNED.here().lock() {
                     // Particles the settings hold back never collect theirs.
                     if spawned.len() == 256 {
                         spawned.pop_front();
@@ -694,13 +695,14 @@ impl Puffs {
 
 /// Air whose first tick is still to come, found again by where it starts: the game rescales the
 /// velocity a particle is spawned with, so that cannot carry anything.
-static SPAWNED: Mutex<VecDeque<chutes::Air>> = Mutex::new(VecDeque::new());
+static SPAWNED: PerLevel<VecDeque<chutes::Air>> = PerLevel::new([const { Mutex::new(VecDeque::new()) }; crate::dims::SLOTS]);
 
 /// `AirParticle`. Its state holds where it started, and its travel and drag in one number.
 pub struct AirProvider;
 
 impl ParticleProvider for AirProvider {
     fn tick(&self, p: &mut ModParticle) {
+        let _in = crate::dims::client();
         // Every number a particle draws by chance comes from where it started.
         let noise = |origin: [f64; 3], salt: f64| {
             let dot = origin[0] * 12.9898 + origin[1] * 78.233 + origin[2] * 37.719 + salt;
@@ -708,7 +710,7 @@ impl ParticleProvider for AirProvider {
         };
         if p.age <= 1 {
             let same = |a: &chutes::Air| (0..3).all(|i| (a.0[i] - p.position[i]).abs() < 1e-3);
-            let air = SPAWNED.lock().ok().and_then(|mut spawned| {
+            let air = SPAWNED.here().lock().ok().and_then(|mut spawned| {
                 let i = spawned.iter().position(same)?;
                 spawned.remove(i)
             });

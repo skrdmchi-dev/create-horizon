@@ -7,6 +7,7 @@ use mod_api::{
     LevelRef, NeighbourUpdate, ServerHost, SoundSource,
 };
 
+use crate::dims::{self, PerLevel};
 use crate::belt_hooks::block_string;
 use crate::engine::kinetics::{Axis, Pos};
 use crate::engine::placement::Direction as Dir;
@@ -17,10 +18,10 @@ use crate::{CreateState, consume_held_in_survival, is_replaceable_state};
 pub type Vaults = vaults::Vaults<mod_api::ItemStack>;
 
 /// What comparators read, apart from the mod's state: they ask while it may be in use.
-static SIGNALS: Mutex<Option<HashMap<Pos, u8>>> = Mutex::new(None);
+static SIGNALS: PerLevel<Option<HashMap<Pos, u8>>> = PerLevel::new([const { Mutex::new(None) }; crate::dims::SLOTS]);
 
 pub fn forget_world() {
-    if let Ok(mut signals) = SIGNALS.lock() {
+    if let Ok(mut signals) = SIGNALS.here().lock() {
         *signals = None;
     }
 }
@@ -37,8 +38,9 @@ impl BlockPart for VaultPart {
     }
 
     fn analog_output(&self, _level: &dyn LevelHost, event: &mut AnalogOutputEvent) {
+        let _in = dims::enter(event.dimension);
         let pos = [event.pos.x, event.pos.y, event.pos.z];
-        let signal = SIGNALS.lock().ok().and_then(|s| s.as_ref()?.get(&pos).copied());
+        let signal = SIGNALS.here().lock().ok().and_then(|s| s.as_ref()?.get(&pos).copied());
         event.output = signal.unwrap_or(0).into();
     }
 }
@@ -86,7 +88,7 @@ pub fn tick(st: &mut CreateState, writes: &mut VaultWrites) {
     if vaults.touched.is_empty() {
         return;
     }
-    let Ok(mut signals) = SIGNALS.lock() else { return };
+    let Ok(mut signals) = SIGNALS.here().lock() else { return };
     let signals = signals.get_or_insert_default();
     let mut read: BTreeMap<Pos, u8> = BTreeMap::new();
     for pos in std::mem::take(&mut vaults.touched) {

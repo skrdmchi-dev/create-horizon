@@ -1,3 +1,6 @@
+mod actuators;
+mod gantries;
+mod advancements;
 mod arm_hooks;
 mod basin_hooks;
 mod basin_recipes;
@@ -9,6 +12,7 @@ mod chutes;
 mod crafter_hooks;
 mod deployer_hooks;
 mod deployer_recipes;
+mod dims;
 mod drill;
 mod depots;
 mod crusher;
@@ -49,17 +53,24 @@ mod tank_hooks;
 mod tanks;
 mod vault_hooks;
 mod steam_hooks;
+mod requester;
+mod stock;
+mod stock_hooks;
+mod stock_screen;
 mod whistles;
-mod wrench;
 mod boards;
 mod nixie;
 mod observers;
 mod threshold_screen;
 mod windmills;
+mod contraptions;
+mod turning;
 mod gearshifts;
+mod outliner;
 mod glue;
 mod vaults;
 mod world_kinetics;
+mod wrench;
 pub use engine::*;
 
 use std::collections::{HashMap, HashSet};
@@ -87,7 +98,7 @@ use mod_api::{
 use goggles_hud::GogglesHudState;
 use placement_helpers::{cog_size_of_id, cog_survives, compute_helper};
 use recipes::{FluidContainerState, HeldItem, MachineStorage};
-use render::{BurnerRecord, CreateModels, MovingPiston, STANDALONE_MODEL_IDS};
+use render::{BurnerRecord, CreateModels, STANDALONE_MODEL_IDS};
 use value_settings::{Holding, LastAimedMotor, Panel, Setting, ValueBoxTarget, ValueUiState};
 use world_kinetics::{KineticWorld, axis_from_str, axis_next, dir_from_str, is_kinetic_block};
 
@@ -112,8 +123,10 @@ struct CreateState {
     fan_random: belt_hooks::BeltRandom,
     fan_particles: Option<fan_hooks::Particles>,
     crit_particle_key: Option<ParticleKey>,
-    piston_cooldowns: HashMap<[i32; 3], u32>,
-    moving_pistons: HashMap<[i32; 3], MovingPiston>,
+    /// Ropes that lost a piece, and pulleys whose rope goes back into the world.
+    snapped: Vec<actuators::Snap>,
+    lowered: Vec<([i32; 3], u32)>,
+    enchanted_hit_key: Option<ParticleKey>,
     placing_tanks: Vec<tank_hooks::Placing>,
     item_names: HashMap<ItemKey, String>,
     models: CreateModels,
@@ -160,9 +173,17 @@ struct CreateState {
     changed_blocks: Vec<[i32; 3]>,
     /// Stacks that broken brass tunnels were distributing.
     placing_vaults: Vec<vault_hooks::Placing>,
-    /// The blocks of windmills that just stopped or lost their bearing.
-    windmill_landings: Vec<windmills::Landing>,
+    /// The blocks of structures that just stopped.
+    landings: Vec<contraptions::Landing>,
+    /// Advancements earned this tick, by player.
+    awards: Vec<(u128, &'static str)>,
+    /// How the machines on moving structures are drawn.
+    ghosts: HashMap<contraptions::Owner, contraptions::Ghost>,
+    shells: HashMap<contraptions::Owner, contraptions::Shell>,
     glue: glue::Handler,
+    stock: stock_hooks::Stock,
+    stock_ui: Option<stock_screen::Ui>,
+    requester_ui: Option<requester::Ui>,
     sequencer_ui: Option<gearshifts::Ui>,
     threshold_ui: Option<threshold_screen::Ui>,
     boards: HashMap<engine::kinetics::Pos, boards::Shown>,
@@ -188,8 +209,8 @@ struct CreateState {
 }
 
 fn state() -> &'static Mutex<CreateState> {
-    static STATE: OnceLock<Mutex<CreateState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(CreateState::default()))
+    static STATE: OnceLock<dims::PerLevel<CreateState>> = OnceLock::new();
+    STATE.get_or_init(Default::default).here()
 }
 
 impl CreateState {
@@ -210,16 +231,22 @@ impl CreateState {
         packager_hooks::forget_world();
         package_entity::forget_world();
         self.placing_vaults.clear();
-        self.windmill_landings.clear();
+        self.landings.clear();
+        self.ghosts.clear();
+        self.shells.clear();
         self.glue.forget();
+        self.stock = stock_hooks::Stock::default();
+        self.stock_ui = None;
+        self.requester_ui = None;
+        requester::forget_world();
         self.sequencer_ui = None;
         self.threshold_ui = None;
         self.boards.clear();
         self.sequencer_edits.clear();
         gearshifts::forget_world();
         crusher::forget_world();
-        self.piston_cooldowns.clear();
-        self.moving_pistons.clear();
+        self.snapped.clear();
+        self.lowered.clear();
         self.placing_tanks.clear();
         tank_hooks::forget_world();
         self.last_scan_cell = None;
@@ -269,7 +296,7 @@ impl CreateState {
         } else if panel.board == value_settings::Board::Arm {
             let mode = engine::mechanical_arm::SelectionMode::from_index(panel.hovered.value);
             self.pending_filters.push((panel.pos, funnel_hooks::FilterChange::ArmMode(mode)));
-        } else if matches!(panel.board, value_settings::Board::Windmill | value_settings::Board::Bearing) {
+        } else if matches!(panel.board, value_settings::Board::Windmill | value_settings::Board::Bearing | value_settings::Board::Actuator) {
             let change = funnel_hooks::FilterChange::BearingSetting(panel.hovered.value);
             self.pending_filters.push((panel.pos, change));
         } else if panel.board == value_settings::Board::Interval {
@@ -369,12 +396,13 @@ fn with_state(
     finish_deferring(host);
 }
 
-/// The level machines run in. It is not open while everyone is elsewhere.
-fn overworld(host: &dyn ServerHost) -> Option<mod_api::LevelRef> {
+/// The level `host` has in place.
+fn current_level(host: &dyn ServerHost) -> Option<mod_api::LevelRef> {
+    let id = host.dimension();
     host.levels()
         .list_levels()
         .into_iter()
-        .find(|level| level.dimension() == mod_api::DimensionKey::OVERWORLD)
+        .find(|level| level.dimension().id(host).as_deref() == Some(id))
 }
 
 fn finish_deferring(host: &dyn ServerHost) {
@@ -790,6 +818,9 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     "create:piston_extension_pole",
     "create:mechanical_piston",
     "create:sticky_mechanical_piston",
+    actuators::PULLEY,
+    gantries::SHAFT,
+    gantries::CARRIAGE,
     "create:stressometer",
     "create:speedometer",
     "create:mechanical_pump",
@@ -822,6 +853,9 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     "create:red_sail",
     "create:black_sail",
     packager::ID,
+    stock_hooks::LINK,
+    stock_hooks::TICKER,
+    requester::ID,
 ];
 
 /// Exact 1:1 Create 6.0.10 block placement backed by `create_engine::placement`
@@ -1036,6 +1070,46 @@ impl BlockPart for CreatePlacementPart {
                     s = ns;
                 }
             }
+            actuators::PULLEY => {
+                // `HorizontalAxisKineticBlock.getStateForPlacement`
+                let mut sides = ports;
+                sides[Dir::Up as usize] = false;
+                sides[Dir::Down as usize] = false;
+                let axis = engine::placement::preferred(sides)
+                    .map_or(if horiz.axis() == Axis::X { Axis::Z } else { Axis::X }, Dir::axis);
+                if let Ok(ns) = s.with(&meta, "axis", axis.name()) {
+                    s = ns;
+                }
+            }
+            gantries::SHAFT => {
+                let preferred = engine::placement::preferred(ports).filter(|_| !sneaking).map(Dir::opposite);
+                let facing = preferred.unwrap_or(if sneaking { look } else { look.opposite() });
+                let read = |p| level.state_string(level.block_state(p)?);
+                let next = |d: Dir| read(tunnels::add(dest, d.vector()));
+                let (behind, clicked) = (next(facing.opposite()), next(face.opposite()));
+                let facing = gantries::shaft_facing(facing, sneaking, behind.as_deref(), clicked.as_deref());
+                let powered = level.try_has_neighbor_signal(dest) == Some(true)
+                    || gantries::powered_by_next(dest, facing, read);
+                for (key, value) in
+                    [("facing", facing.name()), ("part", "single"), ("powered", if powered { "true" } else { "false" })]
+                {
+                    if let Ok(ns) = s.with(&meta, key, value) {
+                        s = ns;
+                    }
+                }
+            }
+            gantries::CARRIAGE => {
+                let on = tunnels::add(dest, face.opposite().vector());
+                let shaft = level.block_state(on).and_then(|b| level.state_string(b));
+                let Some(first) = gantries::carriage_placement(face, horiz, ports, shaft.as_deref()) else {
+                    return Some(None);
+                };
+                for (key, value) in [("facing", face.name()), ("axis_along_first", if first { "true" } else { "false" })] {
+                    if let Ok(ns) = s.with(&meta, key, value) {
+                        s = ns;
+                    }
+                }
+            }
             "create:piston_extension_pole" => {
                 // Exact 1:1 `PistonExtensionPoleBlock.java:122`:
                 // `facing = context.getClickedFace().getOpposite()` so clicking the back of a piston
@@ -1171,6 +1245,34 @@ impl BlockPart for CreatePlacementPart {
                     s = ns;
                 }
             }
+            stock_hooks::LINK => {
+                let layout = stock_hooks::Layout::placed(face, horiz);
+                let wet = level
+                    .state_string(level.block_state(dest)?)
+                    .is_some_and(|s| s.starts_with("minecraft:water[level=0"));
+                for (key, value) in [
+                    ("face", layout.face_name()),
+                    ("facing", layout.facing.name()),
+                    ("powered", "false"),
+                    ("waterlogged", if wet { "true" } else { "false" }),
+                ] {
+                    if let Ok(ns) = s.with(&meta, key, value) {
+                        s = ns;
+                    }
+                }
+            }
+            requester::ID => {
+                let axis = if matches!(horiz.axis(), Axis::X) { "x" } else { "z" };
+                if let Ok(ns) = s.with(&meta, "axis", axis) {
+                    s = ns;
+                }
+            }
+            stock_hooks::TICKER => {
+                let facing = if sneaking { horiz } else { horiz.opposite() };
+                if let Ok(ns) = s.with(&meta, "facing", facing.name()) {
+                    s = ns;
+                }
+            }
             steam_hooks::ID => {
                 let looks = match ctx.source {
                     PlacementSource::Player { yaw, pitch, .. } => packager_hooks::ordered_by_nearest(yaw, pitch),
@@ -1277,6 +1379,10 @@ fn apply_block_change(
     old: BlockState,
     new: BlockState,
 ) {
+    let _in = dims::enter(dimension);
+    if !dims::runs() {
+        return;
+    }
     let pos = [at.x, at.y, at.z];
     let Ok(id) = meta.name(new.block()) else {
         return;
@@ -1290,12 +1396,11 @@ fn apply_block_change(
     let blaze = new.property(meta, "blaze").ok().flatten();
     let axis_along_first = new.property(meta, "axis_along_first").ok().flatten();
     let old_id = meta.name(old.block()).ok();
-    if dimension == LevelDimension::Overworld && (redstone::follows(id) || old_id.is_some_and(redstone::follows)) {
+    if redstone::follows(id) || old_id.is_some_and(redstone::follows) {
         let receiver = new.property(meta, "receiver").ok().flatten() == Some("true");
         let text = format!("{id}[facing={},receiver={receiver}]", facing.unwrap_or("north"));
         redstone::set_state(pos, Some(&text));
     }
-    // The rest of the mod only simulates the first level, so belts do too.
     let belt = if id == "create:belt" {
         belts::BeltSegment::from_props(|key| new.property(meta, key).ok().flatten())
     } else {
@@ -1309,52 +1414,62 @@ fn apply_block_change(
     let ceiling = new.property(meta, "ceiling").ok().flatten();
     let engine = steam_hooks::layout(id, new.property(meta, "face").ok().flatten(), facing);
     let whistle = whistles::layout(id, |key| new.property(meta, key).ok().flatten().map(|v| v.to_string()));
+    let on_network = stock_hooks::layout(id, |key| new.property(meta, key).ok().flatten().map(|v| v.to_string()));
     let arm = (id == arm_hooks::ID).then_some(ceiling == Some("true"));
     if let Ok(mut st) = state().lock() {
-        if dimension == LevelDimension::Overworld {
-            if let Some(held) = arm_hooks::set_state(&mut st, pos, arm) {
-                st.dropped_stacks.push((pos, held));
-            }
-            if st.storage.crafters.set_state(pos, crafter) {
-                st.dropped_items.push((pos, HeldItem::new("create:crafter_slot_cover", 1)));
-            }
-            st.storage.tanks.set_state(pos, tanks::kind(id));
-            hose_hooks::set_state(&mut st, pos, id == hoses::ID);
-            brackets::follow(&mut st, pos, id, |key| new.property(meta, key).ok().flatten());
-            let shape = pipes::Shape::from_props(id, |key| new.property(meta, key).ok().flatten());
-            if let Some(filter) = st.storage.pipes.set_state(pos, shape) {
-                st.dropped_items.push((pos, HeldItem::new(filter, 1)));
-            }
-            // Tanks tell nobody when only their look changes.
-            if old_id != Some(id) || tanks::kind(id).is_none() {
-                let loggable = new.property(meta, "waterlogged").ok().flatten().is_some();
-                st.storage.pipes.neighbour_changed(pos, id, loggable);
-            }
-            let bearing = windmills::is_bearing(id)
-                .then(|| (dir_from_str(facing.as_deref().unwrap_or("north")), id == windmills::MECHANICAL));
-            windmills::set_state(&mut st, pos, bearing);
-            steam_hooks::set_state(&mut st, pos, id, engine);
-            whistles::set_state(&mut st, pos, whistle);
-            let vault = (id == vaults::ID).then(|| axis_from_str(axis.as_deref().unwrap_or("z")));
-            let held = st.storage.vaults.set_state(pos, vault);
-            st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
-            if let Some(held) = st.storage.chutes.set_state(pos, chute) {
-                st.dropped_stacks.push((pos, held));
-            }
-            let packager = (id == packager::ID)
-                .then(|| (dir_from_str(facing.as_deref().unwrap_or("up")), powered.as_deref() == Some("true")));
-            if let Some(held) = packager_hooks::set_state(&mut st.storage, pos, packager) {
-                st.dropped_stacks.push((pos, held));
-            }
-            drill::neighbour_changed(&mut st, pos);
-            st.belts.set_state(pos, belt);
-            st.funnels.set_state(pos, funnel);
-            if let Some(held) = st.tunnels.set_state(pos, tunnel) {
-                st.dropped_stacks.push((pos, held));
-            }
-            if !st.belts.is_empty() {
-                st.changed_blocks.push(pos);
-            }
+        if let Some(held) = arm_hooks::set_state(&mut st, pos, arm) {
+            st.dropped_stacks.push((pos, held));
+        }
+        if st.storage.crafters.set_state(pos, crafter) {
+            st.dropped_items.push((pos, HeldItem::new("create:crafter_slot_cover", 1)));
+        }
+        st.storage.tanks.set_state(pos, tanks::kind(id));
+        hose_hooks::set_state(&mut st, pos, id == hoses::ID);
+        brackets::follow(&mut st, pos, id, |key| new.property(meta, key).ok().flatten());
+        let shape = pipes::Shape::from_props(id, |key| new.property(meta, key).ok().flatten());
+        if let Some(filter) = st.storage.pipes.set_state(pos, shape) {
+            st.dropped_items.push((pos, HeldItem::new(filter, 1)));
+        }
+        // Tanks tell nobody when only their look changes.
+        if old_id != Some(id) || tanks::kind(id).is_none() {
+            let loggable = new.property(meta, "waterlogged").ok().flatten().is_some();
+            st.storage.pipes.neighbour_changed(pos, id, loggable);
+        }
+        let bearing = windmills::is_bearing(id)
+            .then(|| (dir_from_str(facing.as_deref().unwrap_or("north")), id == windmills::MECHANICAL));
+        windmills::set_state(&mut st, pos, bearing);
+        let part = new.property(meta, "part").ok().flatten();
+        let gantry = gantries::of(id, facing.map(dir_from_str), part, powered == Some("true"));
+        gantries::set_state(&mut st, pos, gantry, true);
+        let actuator = actuators::Kind::of(id, facing.map(dir_from_str), axis.map(axis_from_str));
+        actuators::set_state(&mut st, pos, actuator);
+        if let Some(facing) = facing.filter(|_| id == actuators::POLE) {
+            actuators::pole_placed(&mut st, pos, dir_from_str(facing));
+        }
+        steam_hooks::set_state(&mut st, pos, id, engine);
+        whistles::set_state(&mut st, pos, whistle);
+        if !advancements::is_owned(id) {
+            st.storage.owners.remove(&pos);
+        }
+        let vault = (id == vaults::ID).then(|| axis_from_str(axis.as_deref().unwrap_or("z")));
+        let held = st.storage.vaults.set_state(pos, vault);
+        st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
+        if let Some(held) = st.storage.chutes.set_state(pos, chute) {
+            st.dropped_stacks.push((pos, held));
+        }
+        let packager = (id == packager::ID)
+            .then(|| (dir_from_str(facing.as_deref().unwrap_or("up")), powered.as_deref() == Some("true")));
+        let held = packager_hooks::set_state(&mut st.storage, pos, packager);
+        st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
+        st.stock.set_state(pos, on_network);
+        drill::neighbour_changed(&mut st, pos);
+        st.belts.set_state(pos, belt);
+        st.funnels.set_state(pos, funnel);
+        if let Some(held) = st.tunnels.set_state(pos, tunnel) {
+            st.dropped_stacks.push((pos, held));
+        }
+        if !st.belts.is_empty() {
+            st.changed_blocks.push(pos);
         }
         st.kinetics.set_block_full(
             pos,
@@ -1423,6 +1538,114 @@ fn apply_block_change(
     }
 }
 
+/// Draws every machine in `st`, and what it holds.
+fn draw_machines(
+    host: &dyn ClientHost,
+    st: &mut CreateState,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn mod_api::WorldDrawContext,
+) {
+    render::draw_kinetics(
+        host,
+        &st.models,
+        &st.kinetics,
+        &st.storage,
+        view,
+        partial,
+        draw,
+    );
+
+    // 1b. Mechanical Belts and the items riding on them.
+    render::draw_belts(host, &st.models, &st.kinetics, &st.belts, view, draw);
+    {
+        let CreateState {
+            models,
+            item_names,
+            belts,
+            ..
+        } = &mut *st;
+        render::draw_belt_items(host, models, item_names, belts, view, partial, draw);
+    }
+    {
+        let CreateState {
+            models,
+            item_names,
+            kinetics,
+            storage,
+            arm_selection,
+            stock,
+            ..
+        } = &mut *st;
+        render::draw_saw_items(host, models, kinetics, storage, view, partial, draw);
+        render::draw_deployer_items(host, models, item_names, kinetics, storage, view, partial, draw);
+        render::draw_crafters(host, models, item_names, kinetics, storage, view, partial, draw);
+        render::draw_packagers(host, models, item_names, storage, view, partial, draw);
+        render::draw_stock(host, models, stock, view, partial, draw);
+        render::draw_arms(host, models, item_names, kinetics, storage, arm_selection, view, partial, draw);
+        render::draw_windmills(host, models, item_names, storage, view, partial, draw);
+        render::draw_actuators(host, models, storage, view, partial, draw);
+        render::draw_steam(host, models, kinetics, storage, view, partial, draw);
+    }
+    {
+        let CreateState {
+            models,
+            item_names,
+            funnels,
+            belts,
+            ..
+        } = &mut *st;
+        render::draw_funnels(
+            host,
+            models,
+            item_names,
+            funnels,
+            |pos| belts.segment(pos).is_some(),
+            view,
+            partial,
+            draw,
+        );
+    }
+
+    {
+        let CreateState {
+            models,
+            item_names,
+            tunnels,
+            ..
+        } = &mut *st;
+        render::draw_tunnels(host, models, item_names, tunnels, view, partial, draw);
+    }
+    {
+        let CreateState {
+            models,
+            item_names,
+            storage,
+            ..
+        } = &mut *st;
+        let chutes = &storage.chutes;
+        render::draw_chutes(host, models, item_names, chutes, view, partial, draw);
+    }
+
+    // 2. Render animated Blazes, orbiting rods, and flames inside Blaze Burners!
+    render::draw_burners(&st.models, &st.stock, &st.burners, view, draw);
+
+    // 3. Render Water/Lava surfaces and REAL 3D item models inside Basins & on Depots!
+    render::draw_storage_contents(
+        host,
+        &st.models,
+        &st.storage,
+        partial,
+        draw,
+    );
+
+    {
+        let CreateState { models, storage, .. } = &mut *st;
+        render::draw_depot_items(host, models, storage, view, partial, draw);
+        render::draw_basins(host, models, storage, view, partial, draw);
+    }
+}
+
 /// Gives the block at `pos` the records its machine needs, and drops those of a machine that is
 /// gone. Returns the name of a Create block.
 fn adopt_block(
@@ -1431,100 +1654,105 @@ fn adopt_block(
     st: &mut CreateState,
     pos: [i32; 3],
 ) -> Option<String> {
-    if let Some(bs) = overworld.block_state(host, pos) {
-        if let Some(s) = host.block_state_string(bs) {
-            if s.starts_with("create:") {
-                let p = parse_state_str(&s);
-                if is_kinetic_block(p.id) {
-                    st.kinetics.set_block_full(
-                        pos,
-                        p.id,
-                        p.axis,
-                        p.facing,
-                        p.powered,
-                        p.top_shaft,
-                        p.bottom_shaft,
-                        p.extension,
-                        p.axis_along_first,
-                    );
-                }
-                if let Some(belt) = belts::BeltSegment::from_state(&s) {
-                    st.belts.set_state(pos, Some(belt));
-                }
-                st.funnels
-                    .set_state(pos, funnels::FunnelState::from_state(&s));
-                st.tunnels
-                    .set_state(pos, tunnels::TunnelState::from_state(&s));
-                st.storage
-                    .chutes
-                    .set_state(pos, chutes::ChuteState::from_state(&s));
-                if p.id == arm_hooks::ID {
-                    let _ = arm_hooks::set_state(st, pos, Some(s.contains("ceiling=true")));
-                }
-                st.storage.tanks.set_state(pos, tanks::kind(&s));
-                hose_hooks::set_state(st, pos, p.id == hoses::ID);
-                brackets::follow(st, pos, p.id, |key| gearshifts::prop(&s, key));
-                let _ = st.storage.pipes.set_state(pos, pipes::Shape::from_state(&s));
-                redstone::set_state(pos, Some(&s));
-                gearshifts::follow(st, pos, p.id, |key| gearshifts::prop(&s, key));
-                if windmills::is_bearing(p.id) {
-                    let mechanical = p.id == windmills::MECHANICAL;
-                    windmills::set_state(st, pos, p.facing.map(|f| (dir_from_str(f), mechanical)));
-                }
-                steam_hooks::set_state(st, pos, p.id, steam_hooks::layout_of(&s));
-                whistles::set_state(st, pos, whistles::layout_of(&s));
-                if let Some(layout) = packager_hooks::layout(&s) {
-                    let _ = packager_hooks::set_state(&mut st.storage, pos, Some(layout));
-                }
-                if let Some(axis) = vaults::axis_of(&s) {
-                    st.storage.vaults.set_state(pos, Some(axis));
-                }
-                if let Some(layout) = crafter_hooks::layout(&s) {
-                    st.storage.crafters.set_state(pos, Some(layout));
-                }
-                if p.id == "create:basin" {
-                    st.known_basins.insert(pos);
-                } else if p.id == "create:millstone" {
-                    st.known_millstones.insert(pos);
-                } else if p.id == "create:spout" {
-                    st.storage.spouts.entry(pos).or_default();
-                } else if p.id == "create:item_drain" {
-                    st.storage.drains.entry(pos).or_default();
-                } else if p.id == "create:deployer" {
-                    st.storage.deployers.entry(pos).or_default();
-                } else if p.id == "create:blaze_burner" {
-                    let above = overworld
-                        .block_state(host, [pos[0], pos[1] + 1, pos[2]])
-                        .and_then(|b| host.block_state_string(b))
-                        .is_some_and(|st_s| st_s.starts_with("create:basin"));
-                    sync_burner_record(
-                        st, pos, p.blaze, p.facing, above,
-                    );
-                }
-                return Some(p.id.to_owned());
-            } else {
-                if st.kinetics.nodes.remove(&pos).is_some() {
-                    st.kinetics.dirty = true;
-                }
-                redstone::set_state(pos, None);
-                st.storage.sequencers.remove(&pos);
-                st.known_basins.remove(&pos);
-                st.burners.remove(&pos);
-                st.funnels.set_state(pos, None);
-                st.tunnels.set_state(pos, None);
-                st.storage.chutes.set_state(pos, None);
-                st.storage.tanks.set_state(pos, None);
-                let _ = st.storage.pipes.set_state(pos, None);
-                hose_hooks::set_state(st, pos, false);
-                brackets::follow(st, pos, "", |_| None);
-                let held = packager_hooks::set_state(&mut st.storage, pos, None);
-                st.dropped_stacks.extend(held.map(|s| (pos, s)));
-                let held = st.storage.vaults.set_state(pos, None);
-                st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
-            }
-        }
+    let s = host.block_state_string(overworld.block_state(host, pos)?)?;
+    if s.starts_with("create:") {
+        let above = overworld
+            .block_state(host, [pos[0], pos[1] + 1, pos[2]])
+            .and_then(|b| host.block_state_string(b))
+            .is_some_and(|st_s| st_s.starts_with("create:basin"));
+        redstone::set_state(pos, Some(&s));
+        return Some(adopt_ghost(st, pos, &s, above));
     }
+    if st.kinetics.nodes.remove(&pos).is_some() {
+        st.kinetics.dirty = true;
+    }
+    redstone::set_state(pos, None);
+    st.storage.sequencers.remove(&pos);
+    st.known_basins.remove(&pos);
+    st.burners.remove(&pos);
+    st.funnels.set_state(pos, None);
+    st.tunnels.set_state(pos, None);
+    st.storage.chutes.set_state(pos, None);
+    st.storage.tanks.set_state(pos, None);
+    let _ = st.storage.pipes.set_state(pos, None);
+    hose_hooks::set_state(st, pos, false);
+    brackets::follow(st, pos, "", |_| None);
+    let held = packager_hooks::set_state(&mut st.storage, pos, None);
+    st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
+    st.stock.set_state(pos, None);
+    let held = st.storage.vaults.set_state(pos, None);
+    st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
     None
+}
+
+/// The same from the block's state alone, for a machine that is not in the world.
+fn adopt_ghost(st: &mut CreateState, pos: [i32; 3], s: &str, above_basin: bool) -> String {
+    let p = parse_state_str(s);
+    if is_kinetic_block(p.id) {
+        st.kinetics.set_block_full(
+            pos,
+            p.id,
+            p.axis,
+            p.facing,
+            p.powered,
+            p.top_shaft,
+            p.bottom_shaft,
+            p.extension,
+            p.axis_along_first,
+        );
+    }
+    if let Some(belt) = belts::BeltSegment::from_state(s) {
+        st.belts.set_state(pos, Some(belt));
+    }
+    st.funnels
+        .set_state(pos, funnels::FunnelState::from_state(s));
+    st.tunnels
+        .set_state(pos, tunnels::TunnelState::from_state(s));
+    st.storage
+        .chutes
+        .set_state(pos, chutes::ChuteState::from_state(s));
+    if p.id == arm_hooks::ID {
+        let _ = arm_hooks::set_state(st, pos, Some(s.contains("ceiling=true")));
+    }
+    st.storage.tanks.set_state(pos, tanks::kind(s));
+    hose_hooks::set_state(st, pos, p.id == hoses::ID);
+    brackets::follow(st, pos, p.id, |key| gearshifts::prop(s, key));
+    let _ = st.storage.pipes.set_state(pos, pipes::Shape::from_state(s));
+    gearshifts::follow(st, pos, p.id, |key| gearshifts::prop(s, key));
+    if windmills::is_bearing(p.id) {
+        let mechanical = p.id == windmills::MECHANICAL;
+        windmills::set_state(st, pos, p.facing.map(|f| (dir_from_str(f), mechanical)));
+    }
+    actuators::set_state(st, pos, actuators::Kind::of_state(s));
+    gantries::set_state(st, pos, gantries::of_state(s), false);
+    steam_hooks::set_state(st, pos, p.id, steam_hooks::layout_of(s));
+    whistles::set_state(st, pos, whistles::layout_of(s));
+    st.stock.set_state(pos, stock_hooks::layout_of(s));
+    if let Some(layout) = packager_hooks::layout(s) {
+        let _ = packager_hooks::set_state(&mut st.storage, pos, Some(layout));
+    }
+    if let Some(axis) = vaults::axis_of(s) {
+        st.storage.vaults.set_state(pos, Some(axis));
+    }
+    if let Some(layout) = crafter_hooks::layout(s) {
+        st.storage.crafters.set_state(pos, Some(layout));
+    }
+    if p.id == "create:basin" {
+        st.known_basins.insert(pos);
+    } else if p.id == "create:millstone" {
+        st.known_millstones.insert(pos);
+    } else if p.id == "create:spout" {
+        st.storage.spouts.entry(pos).or_default();
+    } else if p.id == "create:item_drain" {
+        st.storage.drains.entry(pos).or_default();
+    } else if p.id == "create:deployer" {
+        st.storage.deployers.entry(pos).or_default();
+    } else if p.id == "create:blaze_burner" {
+        sync_burner_record(
+            st, pos, p.blaze, p.facing, above_basin,
+        );
+    }
+    p.id.to_owned()
 }
 
 #[derive(Default)]
@@ -1546,11 +1774,17 @@ impl Hooks for CreateMod {
         }
         real_items::register(registrar);
         windmills::register(registrar);
+        actuators::register(registrar);
+        gantries::register(registrar);
+        contraptions::register(registrar);
+        advancements::register(registrar);
         gearshifts::register(registrar);
         let slime = registrar.particle_key("minecraft:item_slime");
-        if let Ok(mut st) = state().lock() {
-            st.glue.slime = Some(slime);
-        }
+        dims::each(|| {
+            if let Ok(mut st) = state().lock() {
+                st.glue.slime = Some(slime);
+            }
+        });
         steam_hooks::register(registrar);
         whistles::register(registrar);
         redstone::register(registrar);
@@ -1580,9 +1814,12 @@ impl Hooks for CreateMod {
         }
         let packager = registrar.block_key(packager::ID);
         registrar.block_part(packager, packager_hooks::PackagerPart);
+        let requester = registrar.block_key(requester::ID);
+        registrar.block_part(requester, requester::RequesterPart);
         let air_key = registrar.particle_key("create:air");
         let fan_particles = fan_hooks::Particles::register(registrar);
         let crit_key = registrar.particle_key("minecraft:crit");
+        let hit_key = registrar.particle_key("minecraft:enchanted_hit");
         let wheel = registrar.block_key(crusher::WHEEL);
         registrar.block_part(wheel, crusher::WheelPart);
         let flame_key = registrar.particle_key("minecraft:flame");
@@ -1593,18 +1830,21 @@ impl Hooks for CreateMod {
         let cloud_key = registrar.particle_key("minecraft:cloud");
         let smoke_key = registrar.particle_key("minecraft:smoke");
         let dust_key = registrar.particle_key("minecraft:dust");
-        if let Ok(mut st) = state().lock() {
-            st.flame_particle_key = Some(flame_key);
-            st.soul_flame_particle_key = Some(soul_key);
-            st.splash_particle_key = Some(splash_key);
-            st.pipe_particle_keys = Some(pipe_keys);
-            st.cloud_particle_key = Some(cloud_key);
-            st.smoke_particle_key = Some(smoke_key);
-            st.dust_particle_key = Some(dust_key);
-            st.air_particle_key = Some(air_key);
-            st.fan_particles = Some(fan_particles);
-            st.crit_particle_key = Some(crit_key);
-        }
+        dims::each(|| {
+            if let Ok(mut st) = state().lock() {
+                st.flame_particle_key = Some(flame_key);
+                st.soul_flame_particle_key = Some(soul_key);
+                st.splash_particle_key = Some(splash_key);
+                st.pipe_particle_keys = Some(pipe_keys);
+                st.cloud_particle_key = Some(cloud_key);
+                st.smoke_particle_key = Some(smoke_key);
+                st.dust_particle_key = Some(dust_key);
+                st.air_particle_key = Some(air_key);
+                st.fan_particles = Some(fan_particles);
+                st.crit_particle_key = Some(crit_key);
+                st.enchanted_hit_key = Some(hit_key);
+            }
+        });
     }
 
     fn register_particle_providers(
@@ -1629,13 +1869,16 @@ impl Hooks for CreateMod {
             event.models.push(id.to_owned());
         }
         event.models.extend(render::belt_model_ids());
+        event.models.extend(contraptions::model_ids());
         event.models.extend(item_models::ITEMS.iter().map(|item| item.1.to_owned()));
     }
 
     fn client_setup(&self, host: &mut dyn ClientHost, _event: &mut ClientSetupEvent) {
-        if let Ok(mut st) = state().lock() {
-            st.models.resolve(host);
-        }
+        dims::each(|| {
+            if let Ok(mut st) = state().lock() {
+                st.models.resolve(host);
+            }
+        });
     }
 
     fn client_resources_reloaded(
@@ -1644,9 +1887,11 @@ impl Hooks for CreateMod {
         event: &mut ClientResourcesReloadedEvent,
     ) {
         jei::client_resources_reloaded(host, event);
-        if let Ok(mut st) = state().lock() {
-            st.models.resolve(host);
-        }
+        dims::each(|| {
+            if let Ok(mut st) = state().lock() {
+                st.models.resolve(host);
+            }
+        });
     }
 
     fn submit_custom_geometry(
@@ -1654,6 +1899,7 @@ impl Hooks for CreateMod {
         host: &dyn ClientHost,
         event: &mut SubmitCustomGeometryEvent<'_>,
     ) {
+        let _in = dims::at(&*host);
         let Ok(mut st) = state().lock() else {
             return;
         };
@@ -1677,109 +1923,18 @@ impl Hooks for CreateMod {
 
         // 1. Render all spinning Create kinetic machines & shafts with REAL world lighting!
         st.models.real_items.frame();
-        render::draw_kinetics(
-            host,
-            &st.models,
-            &st.kinetics,
-            &st.storage,
-            view,
-            partial,
-            event.draw,
-        );
-
+        draw_machines(host, &mut st, view, partial, event.draw);
         package_entity::draw(host, partial, event.draw);
-
-        // 1b. Mechanical Belts and the items riding on them.
-        render::draw_belts(host, &st.models, &st.kinetics, &st.belts, view, event.draw);
+        contraptions::draw_ghosts(host, &mut st, view, partial, event.draw);
         {
-            let CreateState {
-                models,
-                item_names,
-                belts,
-                ..
-            } = &mut *st;
-            render::draw_belt_items(host, models, item_names, belts, view, partial, event.draw);
-        }
-        {
-            let CreateState {
-                models,
-                item_names,
-                kinetics,
-                storage,
-                arm_selection,
-                glue,
-                ..
-            } = &mut *st;
-            render::draw_saw_items(host, models, kinetics, storage, view, partial, event.draw);
-            render::draw_deployer_items(host, models, item_names, kinetics, storage, view, partial, event.draw);
-            render::draw_crafters(host, models, item_names, kinetics, storage, view, partial, event.draw);
-            render::draw_packagers(host, models, item_names, storage, view, partial, event.draw);
-            render::draw_arms(host, models, item_names, kinetics, storage, arm_selection, view, partial, event.draw);
-            render::draw_windmills(host, models, item_names, storage, view, partial, event.draw);
-            render::draw_glue(host, models, storage, glue, event.draw);
-            render::draw_steam(host, models, kinetics, storage, view, partial, event.draw);
-            render::draw_redstone(host, models, item_names, view, event.draw);
-        }
-        {
-            let CreateState {
-                models,
-                item_names,
-                funnels,
-                belts,
-                ..
-            } = &mut *st;
-            render::draw_funnels(
-                host,
-                models,
-                item_names,
-                funnels,
-                |pos| belts.segment(pos).is_some(),
-                view,
-                partial,
-                event.draw,
-            );
+            let CreateState { models, item_names, glue, .. } = &mut *st;
+            render::draw_outlines(models, &glue.outlines, view, event.view.partial_tick, event.draw);
+            render::draw_redstone(host, models, item_names, redstone::here(), view, event.draw);
         }
 
-        {
-            let CreateState {
-                models,
-                item_names,
-                tunnels,
-                ..
-            } = &mut *st;
-            render::draw_tunnels(host, models, item_names, tunnels, view, partial, event.draw);
+        if let Some((at, like)) = actuators::aimed_pole(host, &st.item_names) {
+            render::draw_pole_ghost(&st.models, at, &like, event.draw);
         }
-        {
-            let CreateState {
-                models,
-                item_names,
-                storage,
-                ..
-            } = &mut *st;
-            let chutes = &storage.chutes;
-            render::draw_chutes(host, models, item_names, chutes, view, partial, event.draw);
-        }
-
-        // 2. Render animated Blazes, orbiting rods, and flames inside Blaze Burners!
-        render::draw_burners(&st.models, &st.burners, view, event.draw);
-
-        // 3. Render Water/Lava surfaces and REAL 3D item models inside Basins & on Depots!
-        render::draw_storage_contents(
-            host,
-            &st.models,
-            &st.storage,
-            partial,
-            event.draw,
-        );
-
-        {
-            let CreateState { models, storage, .. } = &mut *st;
-            render::draw_depot_items(host, models, storage, view, partial, event.draw);
-            render::draw_basins(host, models, storage, view, partial, event.draw);
-        }
-
-        // 3b. Render smoothly-sliding Mechanical Piston contraptions (head + poles + pushed blocks!)
-        render::draw_moving_pistons(host, &st.models, &st.moving_pistons, partial, event.draw);
 
         st.active_helper_arrow = None;
         let mut aimed_motor_now = false;
@@ -1949,6 +2104,7 @@ impl Hooks for CreateMod {
     }
 
     fn mouse_button_pre(&self, host: &mut dyn ClientHost, event: &mut MouseButtonPreEvent) -> Flow {
+        let _in = dims::at(&*host);
         if event.button == 1 && !event.pressed {
             // When our ValueSettingsScreen is open, let `screen_mouse_button_released_pre` handle
             // the release so it reads `event.screen.mouse` at the exact release coordinate!
@@ -1971,6 +2127,7 @@ impl Hooks for CreateMod {
         host: &mut dyn ClientHost,
         event: &mut mod_api::InteractionKeyMappingTriggeredEvent,
     ) -> Flow {
+        let _in = dims::at(&*host);
         if event.key == mod_api::InteractionKey::Attack && arm_hooks::left_click_client(host) {
             return Flow::Cancel;
         }
@@ -1995,6 +2152,7 @@ impl Hooks for CreateMod {
         _host: &mut dyn ClientHost,
         event: &mut KeyMappingPreEvent<'_>,
     ) -> Flow {
+        let _in = dims::at(&*_host);
         if event.mapping == "key.use" && !event.pressed {
             if let Ok(mut st) = state().lock() {
                 st.value_ui.holding = None;
@@ -2008,26 +2166,37 @@ impl Hooks for CreateMod {
     }
 
     fn screen_render_foreground(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenRenderForegroundEvent<'_>) {
+        let _in = dims::at(&*host);
         jei::screen_render_foreground(host, event);
     }
 
     fn screen_exclusion_areas(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenExclusionAreasEvent<'_>) {
+        let _in = dims::at(&*host);
         jei::screen_exclusion_areas(host, event);
     }
 
     fn screen_key_pressed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenKeyPressedPreEvent<'_>) -> Flow {
-        if gearshifts::screen_key(host, event.key) || threshold_screen::screen_key(host, event.key) {
+        let _in = dims::at(&*host);
+        if stock_screen::screen_key(host, event.key, event.modifiers) || gearshifts::screen_key(host, event.key)
+            || threshold_screen::screen_key(host, event.key)
+        {
             return Flow::Cancel;
         }
         jei::screen_key_pressed_pre(host, event)
     }
 
     fn screen_char_typed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenCharTypedPreEvent<'_>) -> Flow {
+        let _in = dims::at(&*host);
+        if stock_screen::screen_char(host, event.c) {
+            return Flow::Cancel;
+        }
         jei::screen_char_typed_pre(host, event)
     }
 
     fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
-        if gearshifts::screen_pressed(host, event.screen, event.button)
+        let _in = dims::at(&*host);
+        if stock_screen::screen_pressed(host, event.screen, event.button, event.modifiers)
+            || gearshifts::screen_pressed(host, event.screen, event.button)
             || threshold_screen::screen_pressed(host, event.screen, event.button)
         {
             return Flow::Cancel;
@@ -2036,6 +2205,10 @@ impl Hooks for CreateMod {
     }
 
     fn screen_mouse_dragged_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenMouseDraggedPreEvent<'_>) -> Flow {
+        let _in = dims::at(&*host);
+        if stock_screen::screen_dragged(host, event.screen) {
+            return Flow::Cancel;
+        }
         jei::screen_mouse_dragged_pre(host, event)
     }
 
@@ -2044,10 +2217,12 @@ impl Hooks for CreateMod {
     }
 
     fn client_player_logging_out(&self, host: &mut dyn ClientHost, event: &mut mod_api::ClientPlayerLoggingOutEvent) {
+        let _in = dims::at(&*host);
         jei::client_player_logging_out(host, event);
     }
 
     fn entity_join_level(&self, host: &mut dyn ServerHost, event: &mut mod_api::EntityJoinLevelEvent<'_>) -> Flow {
+        let _in = dims::enter(dims::named(event.dimension));
         if event.kind == "minecraft:item" && package_entity::replaces(host, event.entity, event.pos) {
             event.cancelled = true;
             return Flow::Cancel;
@@ -2056,22 +2231,28 @@ impl Hooks for CreateMod {
     }
 
     fn entity_leave_level(&self, _host: &mut dyn ServerHost, event: &mut mod_api::EntityLeaveLevelEvent<'_>) {
+        let _in = dims::enter(dims::named(event.dimension));
         if event.kind == package_entity::KIND {
             package_entity::left(event.entity);
         }
     }
 
     fn component_types(&self, _context: &RegistrationContext, event: &mut mod_api::ComponentTypesEvent<'_>) {
-        event.types.extend([packages::CONTENTS, packages::ADDRESS].map(str::to_owned));
+        event.types.extend([packages::CONTENTS, packages::ADDRESS, packages::ORDER].map(str::to_owned));
     }
 
     fn item_tooltip(&self, host: &dyn ClientHost, event: &mut mod_api::ItemTooltipEvent<'_>) {
+        let _in = dims::at(&*host);
+        stock_hooks::item_tooltip(host, event);
         jei::item_tooltip(host, event);
     }
 
     fn client_tick_post(&self, host: &mut dyn ClientHost, event: &mut ClientTickPostEvent) {
+        let _in = dims::at(&*host);
+        dims::note_client();
         jei::client_tick_post(host, event);
         belt_hooks::carry_local_player(host);
+        contraptions::push_local_player(host);
         fan_hooks::push_local_player(host);
         fan_hooks::emit_particles(host);
         let crit = state().lock().ok().and_then(|st| st.crit_particle_key);
@@ -2086,6 +2267,7 @@ impl Hooks for CreateMod {
         glue::client_tick(host);
         gearshifts::client_tick(host);
         threshold_screen::client_tick(host);
+        stock_screen::client_tick(host);
         let use_down = host
             .mapping("key.use")
             .ok()
@@ -2146,6 +2328,7 @@ impl Hooks for CreateMod {
                 .or_else(|| aimed_chute_slot(host))
                 .or_else(|| arm_hooks::aimed_slot(host).map(|(pos, ..)| pos))
                 .or_else(|| windmills::aimed_slot(host).map(|(pos, ..)| pos))
+                .or_else(|| actuators::aimed_slot(host).map(|(pos, ..)| pos))
                 .or_else(|| steam_hooks::aimed_slot(host).map(|(pos, ..)| pos))
                 .or_else(|| match redstone::aimed(host)? {
                     redstone::Aimed::Interval(pos) => Some(pos),
@@ -2293,6 +2476,10 @@ impl Hooks for CreateMod {
                                 None => value_settings::Board::Windmill,
                             };
                             Some((board, 0, mill.setting()))
+                        })
+                        .or_else(|| {
+                            let actuator = st.storage.actuators.get(&pos)?;
+                            Some((value_settings::Board::Actuator, 0, actuator.setting()))
                         })
                         .or_else(|| {
                             let engine = st.storage.steam.engines.get(&pos)?;
@@ -2476,9 +2663,11 @@ impl Hooks for CreateMod {
     }
 
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+        let _in = dims::at(&*host);
         jei::screen_render_post(host, event);
         gearshifts::screen_render_post(host, event);
         threshold_screen::screen_render_post(host, event);
+        stock_screen::screen_render_post(host, event);
         if host.mod_screen() != Some("create") {
             return;
         }
@@ -2498,6 +2687,10 @@ impl Hooks for CreateMod {
         host: &dyn ClientHost,
         event: &mut ScreenMouseButtonReleasedPreEvent<'_>,
     ) -> Flow {
+        let _in = dims::at(&*host);
+        if stock_screen::screen_released(host) {
+            return Flow::Cancel;
+        }
         if host.mod_screen() != Some("create") || event.button != 1 {
             return jei::screen_mouse_button_released_pre(host, event);
         }
@@ -2527,6 +2720,7 @@ impl Hooks for CreateMod {
         host: &dyn ClientHost,
         event: &mut ScreenMouseScrolledPreEvent<'_>,
     ) -> Flow {
+        let _in = dims::at(&*host);
         if host.mod_screen() != Some("create") {
             return jei::screen_mouse_scrolled_pre(host, event);
         }
@@ -2536,7 +2730,9 @@ impl Hooks for CreateMod {
         }
         let shift = host.is_key_down("key.keyboard.left.shift")
             || host.is_key_down("key.keyboard.right.shift");
-        if gearshifts::screen_scrolled(host, event.screen, dy > 0.0, shift)
+        let control = host.is_key_down("key.keyboard.left.control");
+        if stock_screen::screen_scrolled(host, event.screen, dy as f32, shift, control)
+            || gearshifts::screen_scrolled(host, event.screen, dy > 0.0, shift)
             || threshold_screen::screen_scrolled(host, event.screen, dy > 0.0, shift)
         {
             return Flow::Cancel;
@@ -2551,6 +2747,7 @@ impl Hooks for CreateMod {
                     | value_settings::Board::Arm
                     | value_settings::Board::Windmill
                     | value_settings::Board::Bearing
+                    | value_settings::Board::Actuator
                     | value_settings::Board::Interval
             ) {
                 panel.hovered = panel.board.scrolled(panel.hovered, dy > 0.0, shift);
@@ -2579,9 +2776,11 @@ impl Hooks for CreateMod {
     }
 
     fn screen_closing(&self, host: &dyn ClientHost, event: &mut ScreenClosingEvent<'_>) {
+        let _in = dims::at(&*host);
         jei::screen_closing(host, event);
         gearshifts::screen_closing(host);
         threshold_screen::screen_closing(host);
+        stock_screen::screen_closing(host);
         if host.mod_screen() == Some("create") {
             if let Ok(mut st) = state().lock() {
                 st.value_ui.panel = None;
@@ -2597,6 +2796,7 @@ impl Hooks for CreateMod {
     /// 2. Basin Contents Goggles tooltip (`Basin Contents:` / items / `Water 1,000mB`)
     /// 3. Engineer's Goggles Kinetic Overlay (`Generator Stats:`, `Kinetic Stats:`, `Kinetic Network Stats:`)
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
+        let _in = dims::at(&*host);
         if host.current_screen().is_some() {
             return;
         }
@@ -2709,6 +2909,10 @@ impl Hooks for CreateMod {
         {
             let title = if s.starts_with(windmills::ID) { "Rotation Direction" } else { "Movement Mode" };
             value_settings::draw_hover_tip(event.draw, &[title, "Click and hold to edit"]);
+        }
+
+        if !host.is_key_down("key.keyboard.left.shift") && actuators::aimed_slot(host).is_some() {
+            value_settings::draw_hover_tip(event.draw, &["Movement Mode", "Click and hold to edit"]);
         }
 
         if s.starts_with(steam_hooks::ID)
@@ -2985,56 +3189,6 @@ impl Hooks for CreateMod {
                                 wear,
                             );
                         }
-                        "create:mechanical_piston" | "create:sticky_mechanical_piston" => {
-                            let mut poles = 0usize;
-                            if let Some(lvl) = host.client_session().client_level() {
-                                let bv = rec.facing.opposite().vector();
-                                let fv = rec.facing.vector();
-                                for step in 1..=64i32 {
-                                    let p = [
-                                        bpos[0] + bv[0] * step,
-                                        bpos[1] + bv[1] * step,
-                                        bpos[2] + bv[2] * step,
-                                    ];
-                                    let is_pole = lvl
-                                        .block_state(host, p)
-                                        .and_then(|b| host.block_state_string(b))
-                                        .is_some_and(|s| s.starts_with("create:piston_extension_pole"));
-                                    if is_pole {
-                                        poles += 1;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                for step in 1..=64i32 {
-                                    let p = [
-                                        bpos[0] + fv[0] * step,
-                                        bpos[1] + fv[1] * step,
-                                        bpos[2] + fv[2] * step,
-                                    ];
-                                    let is_pole = lvl
-                                        .block_state(host, p)
-                                        .and_then(|b| host.block_state_string(b))
-                                        .is_some_and(|s| {
-                                            s.starts_with("create:piston_extension_pole")
-                                                || s.starts_with("create:mechanical_piston_head")
-                                        });
-                                    if is_pole {
-                                        poles += 1;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            }
-                            goggles_hud::draw_piston_goggles_overlay(
-                                &mut st.goggles_hud,
-                                event.draw,
-                                goggles_key,
-                                poles,
-                                &rec,
-                                wear,
-                            );
-                        }
                         _ => {
                             let lost = st.storage.arms.get(&bpos).is_some_and(|a| {
                                 a.inputs.is_empty() && a.outputs.is_empty()
@@ -3048,7 +3202,11 @@ impl Hooks for CreateMod {
                                 hints.push(("Bottomless Supply", "The targeted body of fluid is considered infinite."));
                             }
                             let mill = st.storage.windmills.get(&bpos);
-                            let error = mill.and_then(|m| m.error.clone());
+                            let actuator = st.storage.actuators.get(&bpos);
+                            let error = mill
+                                .and_then(|m| m.error.clone())
+                                .or_else(|| actuator.and_then(|a| a.error.clone()))
+                                .or_else(|| st.storage.gantries.carriages.get(&bpos)?.error.clone());
                             if let Some(mill) = mill.filter(|m| !sneaking && !m.running() && (m.mech.is_none() || rec.rpm != 0.0)) {
                                 let ahead = tunnels::add(bpos, mill.facing.vector());
                                 let attached = host
@@ -3060,7 +3218,7 @@ impl Hooks for CreateMod {
                                 }
                             }
                             if let Some(error) = &error {
-                                hints.push((windmills::ERROR_TITLE, error));
+                                hints.push((contraptions::ERROR_TITLE, error));
                             }
                             goggles_hud::draw_goggles_overlay(
                                 &mut st.goggles_hud,
@@ -3089,9 +3247,11 @@ impl Hooks for CreateMod {
             let now_wearing = event
                 .to
                 .is_some_and(|stack| goggles_key == Some(stack.item()));
-            if let Ok(mut st) = state().lock() {
-                st.wearing_goggles = now_wearing;
-            }
+            dims::each(|| {
+                if let Ok(mut st) = state().lock() {
+                    st.wearing_goggles = now_wearing;
+                }
+            });
         }
     }
 
@@ -3112,6 +3272,7 @@ impl Hooks for CreateMod {
         host: HostSide,
         event: &mut RightClickBlockEvent<'_>,
     ) -> Flow {
+        let _in = dims::at_side(&host);
         if event.click.hand != Hand::Main {
             return Flow::Continue;
         }
@@ -3141,7 +3302,7 @@ impl Hooks for CreateMod {
                 .stack
                 .and_then(|s| resolve_item_id(client, s.item()));
 
-            if event.click.dimension == LevelDimension::Overworld {
+            if dims::runs() {
                 if let Some(click) = arm_hooks::classify(
                     client, level, &state_str, event.click.pos, held_id.as_deref(), sneaking, click_face, click_point,
                 ) {
@@ -3236,7 +3397,21 @@ impl Hooks for CreateMod {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
-                if whistles::classify(&state_str, event.click.pos, held_id.as_deref(), sneaking, click_point).is_some() {
+                if state_str.starts_with(gantries::CARRIAGE) && held_id.is_none() && !sneaking {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
+                if let Some(click) = actuators::classify(
+                    &state_str, event.click.pos, held_id.as_deref(), sneaking, click_face, click_point,
+                ) {
+                    if click == actuators::Click::Mode
+                        && let Ok(mut st) = state().lock()
+                    {
+                        st.value_ui.filter_hold.get_or_insert((event.click.pos, 0));
+                    }
+                    if click == actuators::Click::Slime {
+                        actuators::show_slime(client, click_point);
+                    }
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
@@ -3288,6 +3463,21 @@ impl Hooks for CreateMod {
                     return Flow::Cancel;
                 }
                 let face = Dir::from_vector(event.click.hit.face);
+                if let Some(click) = stock_hooks::classify(&state_str, held_id.as_deref(), sneaking, face) {
+                    if click == stock_hooks::Click::Requester {
+                        requester::open(client, event.click.pos);
+                    }
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
+                if state_str.starts_with("create:blaze_burner[")
+                    && !(sneaking && held_id.is_some())
+                    && stock_hooks::is_keeper(event.click.pos)
+                {
+                    stock_screen::open(client, event.click.pos);
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
                 if packager_hooks::classify(&state_str, held_id.as_deref(), sneaking, face).is_some() {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
@@ -3364,9 +3554,8 @@ impl Hooks for CreateMod {
                 }
             }
 
-            if event.click.dimension == LevelDimension::Overworld
-                && let Some(click) =
-                    wrench::classify(&state_str, held_id.as_deref(), sneaking, || wrench::in_pickup_tag(client, &state_str))
+            if let Some(click) =
+                wrench::classify(&state_str, held_id.as_deref(), sneaking, || wrench::in_pickup_tag(client, &state_str))
             {
                 *event.cancellation_result =
                     if click == wrench::Click::Nothing { InteractionResult::Pass } else { InteractionResult::Success };
@@ -3420,7 +3609,7 @@ impl Hooks for CreateMod {
             return Flow::Continue;
         };
         let pos = event.click.pos;
-        let Some(level) = server.levels().list_levels().into_iter().next() else {
+        let Some(level) = current_level(server) else {
             return Flow::Continue;
         };
         let Some(bs) = level.block_state(server, pos) else {
@@ -3447,7 +3636,7 @@ impl Hooks for CreateMod {
             .and_then(|p| p.is_secondary_use_active(server))
             .unwrap_or(false);
 
-        if event.click.dimension == LevelDimension::Overworld {
+        if dims::runs() {
             if let Some(click) = funnel_hooks::classify(
                 &state_str,
                 pos,
@@ -3479,6 +3668,20 @@ impl Hooks for CreateMod {
                 &*server, level, &state_str, pos, held_id.as_deref(), sneaking, click_face, click_point,
             ) {
                 arm_hooks::click_server(server, pos, &state_str, event.click.player, click);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            let face = Dir::from_vector(event.click.hit.face);
+            if let Some(click) = stock_hooks::classify(&state_str, held_id.as_deref(), sneaking, face) {
+                stock_hooks::click_server(server, level, pos, &state_str, event.click.player, click);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if state_str.starts_with("create:blaze_burner[")
+                && !(sneaking && held_id.is_some())
+                && stock_hooks::is_keeper(pos)
+            {
+                stock_hooks::keeper_clicked(server, pos, event.click.player);
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
@@ -3567,6 +3770,20 @@ impl Hooks for CreateMod {
                 windmills::click_server(
                     server, level, pos, &state_str, held_id.as_deref(), click_point, player, click,
                 );
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if state_str.starts_with(gantries::CARRIAGE) && held_id.is_none() && !sneaking {
+                if let Ok(mut st) = state().lock() {
+                    gantries::click(&mut st, pos);
+                }
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if let Some(click) = actuators::classify(
+                &state_str, pos, held_id.as_deref(), sneaking, click_face, click_point,
+            ) {
+                actuators::click_server(server, level, pos, &state_str, event.click.player, click);
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
@@ -3768,11 +3985,13 @@ impl Hooks for CreateMod {
         }
 
         // 1. The Wrench on anything without rules of its own.
-        if event.click.dimension == LevelDimension::Overworld
-            && let Some(click) =
-                wrench::classify(&state_str, held_id.as_deref(), sneaking, || wrench::in_pickup_tag(server, &state_str))
+        if let Some(click) =
+            wrench::classify(&state_str, held_id.as_deref(), sneaking, || wrench::in_pickup_tag(server, &state_str))
         {
             let did = wrench::click_server(server, level, pos, &state_str, event.click.player, click_face, click);
+            if click == wrench::Click::Turn {
+                gantries::wrenched(server, level, pos);
+            }
             *event.cancellation_result = if did { InteractionResult::Success } else { InteractionResult::Pass };
             return Flow::Cancel;
         }
@@ -3901,82 +4120,14 @@ impl Hooks for CreateMod {
             return Flow::Cancel;
         }
 
-        // 4d. Piston Extension Pole chain placement helper (`PistonExtensionPoleBlock.PlacementHelper`)
+        // 4d. The `PoleHelper` of extension poles and gantry shafts.
         if !sneaking
-            && held_id.as_deref() == Some("create:piston_extension_pole")
-            && matches!(
-                block_id.as_str(),
-                "create:piston_extension_pole"
-                    | "create:mechanical_piston"
-                    | "create:sticky_mechanical_piston"
-            )
+            && held_id.as_deref() == Some(block_id.as_str())
+            && matches!(block_id.as_str(), actuators::POLE | gantries::SHAFT)
+            && actuators::place_pole(server, level, &state_str, pos, event.click.hit.point, event.click.player)
         {
-            if let Some(f_str) = parsed.facing {
-                let pdir = dir_from_str(f_str);
-                // Clicking an existing pole extends along whichever end is closer (or away from piston);
-                // clicking a piston's back face extends poles directly behind it!
-                let clicked_dir = Dir::from_vector(event.click.hit.face).unwrap_or(Dir::Up);
-                let step_dir = if block_id == "create:piston_extension_pole" {
-                    if clicked_dir.axis() == pdir.axis() {
-                        clicked_dir
-                    } else {
-                        pdir.opposite()
-                    }
-                } else if clicked_dir == pdir.opposite() {
-                    pdir.opposite()
-                } else {
-                    // Only chain-place behind the piston
-                    Dir::Up
-                };
-                if block_id == "create:piston_extension_pole" || clicked_dir == pdir.opposite() {
-                    let sv = step_dir.vector();
-                    let mut target = None;
-                    for dist in 1..=32i32 {
-                        let cand = [pos[0] + sv[0] * dist, pos[1] + sv[1] * dist, pos[2] + sv[2] * dist];
-                        let cs = level
-                            .block_state(server, cand)
-                            .and_then(|b| server.block_state_string(b))
-                            .unwrap_or_default();
-                        if cs.starts_with("create:piston_extension_pole") {
-                            continue;
-                        }
-                        if cs.starts_with("minecraft:air") || cs.starts_with("minecraft:cave_air") {
-                            target = Some(cand);
-                        }
-                        break;
-                    }
-                    if let Some(tpos) = target {
-                        let state_s = format!("create:piston_extension_pole[facing={f_str}]");
-                        if let Some(new_bs) = server.block_state_id(&state_s) {
-                            let _ = level.set_block(
-                                server,
-                                tpos,
-                                new_bs,
-                                BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
-                            );
-                            let _ = level.play_sound(
-                                server,
-                                "minecraft:block.wood.place",
-                                [tpos[0] as f64 + 0.5, tpos[1] as f64 + 0.5, tpos[2] as f64 + 0.5],
-                                SoundSource::Blocks,
-                                0.8,
-                                1.0,
-                            );
-                            if let Some(p) = player.as_ref() {
-                                if !p.is_creative(server).unwrap_or(false) {
-                                    consume_held_in_survival(
-                                        server,
-                                        event.click.player,
-                                        "create:piston_extension_pole",
-                                    );
-                                }
-                            }
-                            *event.cancellation_result = InteractionResult::Success;
-                            return Flow::Cancel;
-                        }
-                    }
-                }
-            }
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
         }
 
         // 6. Encasing Shafts & Cogwheels + Manual Item Application
@@ -4057,6 +4208,19 @@ impl Hooks for CreateMod {
         host: HostSide,
         event: &mut RightClickItemEvent<'_>,
     ) -> Flow {
+        let _in = dims::at_side(&host);
+        let clears = match &host {
+            HostSide::Client(client) => stock_hooks::clears(&**client, event.click.stack),
+            HostSide::Server(server) => stock_hooks::clears(&**server, event.click.stack),
+        };
+        if clears {
+            match host {
+                HostSide::Client(client) => stock_hooks::clear_sound(client),
+                HostSide::Server(server) => stock_hooks::clear_in_air(server, event.click.player),
+            }
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
+        }
         let held_id = match host {
             HostSide::Client(client) => {
                 let looking_at_fluid_block = matches!(
@@ -4104,6 +4268,7 @@ impl Hooks for CreateMod {
     }
 
     fn living_drops(&self, host: &mut dyn ServerHost, event: &mut LivingDropsEvent<'_>) -> Flow {
+        let _in = dims::at(&*host);
         crusher::still_drops(event);
         let drops: Vec<ItemStack> = event.drops.iter().map(|d| d.stack.clone()).collect();
         let killer = u32::try_from(event.source.causing).ok();
@@ -4118,6 +4283,7 @@ impl Hooks for CreateMod {
         _host: &mut dyn ServerHost,
         event: &mut LivingExperienceDropEvent,
     ) -> Flow {
+        let _in = dims::at(&*_host);
         if deployer_hooks::is_deployer(event.attacking_player) {
             return Flow::Cancel;
         }
@@ -4125,7 +4291,8 @@ impl Hooks for CreateMod {
     }
 
     fn chunk_load(&self, _host: &mut dyn ServerHost, event: &mut ChunkLoadEvent<'_>) {
-        if event.dimension == "minecraft:overworld" {
+        let _in = dims::enter(dims::named(event.dimension));
+        if dims::runs() {
             if let Ok(mut st) = state().lock() {
                 st.saves.arrived(event.chunk);
             }
@@ -4133,24 +4300,23 @@ impl Hooks for CreateMod {
     }
 
     fn world_save_start(&self, host: &mut dyn ServerHost, _event: &mut WorldSaveStartEvent) {
-        let Some(overworld) = overworld(host) else {
+        let _in = dims::at(&*host);
+        let Some(level) = current_level(host).filter(|_| dims::runs()) else {
             return;
         };
-        if !persistence::in_overworld(host) {
-            return;
-        }
         if let Ok(mut st) = state().lock() {
-            persistence::load(host, overworld, &mut st);
-            persistence::store(host, overworld, &mut st);
+            persistence::load(host, level, &mut st);
+            persistence::store(host, level, &mut st);
         }
     }
 
     fn level_tick_pre(&self, host: HostSide, event: &mut LevelTickPreEvent) {
+        let _in = dims::at_side(&host);
         let HostSide::Server(host) = host else { return };
-        if event.level.dimension() != mod_api::DimensionKey::OVERWORLD {
+        // Chunk data is read from the level that is in place.
+        if !dims::runs() || current_level(host) != Some(event.level) {
             return;
         }
-        persistence::mark_overworld(host);
         if let Ok(mut st) = state().lock() {
             persistence::load(host, event.level, &mut st);
         }
@@ -4160,8 +4326,9 @@ impl Hooks for CreateMod {
     }
 
     fn level_tick_post(&self, host: HostSide, event: &mut LevelTickPostEvent) {
+        let _in = dims::at_side(&host);
         let HostSide::Server(host) = host else { return };
-        if event.level.dimension() != mod_api::DimensionKey::OVERWORLD {
+        if !dims::runs() || current_level(host) != Some(event.level) {
             return;
         }
         if state().lock().is_ok_and(|st| st.world_running) {
@@ -4173,7 +4340,8 @@ impl Hooks for CreateMod {
     }
 
     fn left_click_block(&self, host: &mut dyn ServerHost, event: &mut mod_api::LeftClickBlockEvent) -> Flow {
-        if let Some(level) = host.levels().list_levels().into_iter().next()
+        let _in = dims::at(&*host);
+        if let Some(level) = current_level(host)
             && arm_hooks::left_click(host, level, event.pos)
         {
             event.cancelled = true;
@@ -4183,25 +4351,35 @@ impl Hooks for CreateMod {
     }
 
     fn entity_place(&self, host: &mut dyn ServerHost, event: &mut mod_api::EntityPlaceEvent) -> Flow {
-        if glue::block_placed(host, event) { Flow::Cancel } else { Flow::Continue }
+        let _in = dims::at(&*host);
+        if glue::block_placed(host, event) {
+            return Flow::Cancel;
+        }
+        stock_hooks::block_placed(host, event);
+        Flow::Continue
     }
 
     fn prepare_hopper_transfer(&self, _host: &mut dyn ServerHost, event: &mut mod_api::PrepareHopperTransferEvent) {
+        let _in = dims::at(&*_host);
         hopper_hooks::ready(event.pos);
     }
 
     fn server_stopped(&self, _host: &mut dyn ServerHost, _event: &mut ServerStoppedEvent) {
-        if let Ok(mut st) = state().lock() {
-            st.forget_world();
-        }
+        dims::each(|| {
+            if let Ok(mut st) = state().lock() {
+                st.forget_world();
+            }
+        });
     }
 
     fn server_tick(&self, _host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
         // Told at the start and at the end of every tick.
         if let ServerTickPhase::ServerTickStart { world_running, .. } = event.phase {
-            if let Ok(mut st) = state().lock() {
-                st.world_running = world_running;
-            }
+            dims::each(|| {
+                if let Ok(mut st) = state().lock() {
+                    st.world_running = world_running;
+                }
+            });
         }
     }
 }
@@ -4231,11 +4409,13 @@ impl CreateMod {
         let mut pipe_writes = pipe_hooks::PipeWrites::default();
         let mut spout_writes = spout_hooks::SpoutWrites::default();
         let mut shift_writes = gearshifts::Writes::default();
-        let mut windmill_writes = windmills::Writes::default();
+        let mut moving_writes = contraptions::Writes::default();
+        let mut rope_writes = actuators::Writes::default();
         let mut glue_requests = Vec::new();
         let mut steam_writes = steam_hooks::Writes::default();
         let mut packager_writes = packager_hooks::PackagerWrites::default();
         let mut watcher_writes = observers::Writes::default();
+        let mut stock_writes = stock_hooks::StockWrites::default();
         let mut fan_writes = fan_hooks::FanWrites::default();
         let mut crusher_writes = crusher::CrusherWrites::default();
         let mut basin_writes = basin_hooks::BasinWrites::default();
@@ -4591,10 +4771,15 @@ impl CreateMod {
             arm_hooks::tick(host, overworld, &mut st, &mut arm_writes, &mut funnel_writes);
             hopper_hooks::tick(host, overworld, &mut st);
             packager_hooks::tick(host, overworld, &mut st, &mut packager_writes);
+            stock_hooks::tick(host, overworld, &mut st, &mut stock_writes);
             vault_hooks::tick(&mut st, &mut vault_writes);
             pipe_hooks::tick(host, overworld, &mut st, &mut pipe_writes);
             tank_hooks::tick(&mut st, &mut tank_writes);
-            windmills::tick(host, overworld, &mut st, &mut windmill_writes);
+            contraptions::begin_tick(&mut st);
+            windmills::tick(host, overworld, &mut st, &mut moving_writes);
+            actuators::tick(host, overworld, &mut st, &mut moving_writes, &mut rope_writes);
+            gantries::tick(host, overworld, &mut st, &mut moving_writes);
+            contraptions::end_tick(host, overworld, &mut st, &mut moving_writes);
             glue_requests = std::mem::take(&mut st.glue.requests);
             steam_hooks::tick(host, overworld, &mut st, &mut steam_writes);
             whistles::tick(host, overworld, &mut st);
@@ -4631,306 +4816,6 @@ impl CreateMod {
             );
 
 
-            // 15. Smooth IRL-like Mechanical Piston Contraption (`MechanicalPistonBlockEntity` + `LinearActuatorBlockEntity`!)
-            let dir_to_str = |d: Dir| match d {
-                Dir::Up => "up",
-                Dir::Down => "down",
-                Dir::North => "north",
-                Dir::South => "south",
-                Dir::East => "east",
-                Dir::West => "west",
-            };
-            let is_passable_for_piston = |s: &str| {
-                s.starts_with("minecraft:air")
-                    || s.starts_with("minecraft:cave_air")
-                    || s.starts_with("minecraft:void_air")
-                    || s.starts_with("minecraft:short_grass")
-                    || s.starts_with("minecraft:tall_grass")
-                    || s.starts_with("minecraft:water")
-            };
-            let is_immovable_for_piston = |s: &str| {
-                s.starts_with("minecraft:obsidian")
-                    || s.starts_with("minecraft:crying_obsidian")
-                    || s.starts_with("minecraft:bedrock")
-                    || s.starts_with("minecraft:barrier")
-                    || s.starts_with("create:mechanical_piston")
-                    || s.starts_with("create:sticky_mechanical_piston")
-            };
-
-            // 15a. Advance already-moving piston contraptions smoothly every tick (`clamp(rpm/512, -0.49, 0.49)`)!
-            let moving_keys: Vec<[i32; 3]> = st.moving_pistons.keys().copied().collect();
-            for ppos in moving_keys {
-                let waking = st.saves.is_waking(ppos, st.tick_counter);
-                let node_opt = st.kinetics.nodes.get(&ppos).and_then(|n| {
-                    matches!(
-                        n.block_id.as_str(),
-                        "create:mechanical_piston" | "create:sticky_mechanical_piston"
-                    )
-                    .then_some(n.rpm)
-                });
-                let mut should_disassemble = false;
-                if let Some(mp) = st.moving_pistons.get_mut(&ppos) {
-                    mp.prev_offset = mp.offset;
-                    match node_opt {
-                        None => should_disassemble = true,
-                        Some(rpm) if rpm.abs() < 0.1 => should_disassemble = !waking,
-                        Some(rpm) => {
-                            let speed = (rpm / 512.0).clamp(-0.49, 0.49);
-                            let fv = mp.facing.vector();
-                            // If extending into a new integer cell ahead of the leading block, check obstacle collision
-                            if speed > 0.0 {
-                                let lead_off = mp.pushed_blocks.len() as i32;
-                                let next_cell = (mp.offset + speed).ceil() as i32 + lead_off;
-                                let cur_cell = mp.offset.ceil() as i32 + lead_off;
-                                if next_cell > cur_cell && next_cell <= mp.extension_length + lead_off {
-                                    let cp = [
-                                        ppos[0] + fv[0] * next_cell,
-                                        ppos[1] + fv[1] * next_cell,
-                                        ppos[2] + fv[2] * next_cell,
-                                    ];
-                                    let cs = overworld
-                                        .block_state(host, cp)
-                                        .and_then(|b| host.block_state_string(b))
-                                        .unwrap_or_else(|| "minecraft:air".to_owned());
-                                    if !is_passable_for_piston(&cs) {
-                                        mp.offset = mp.offset.floor();
-                                        should_disassemble = true;
-                                    }
-                                }
-                            }
-                            if !should_disassemble {
-                                mp.offset = (mp.offset + speed).clamp(0.0, mp.extension_length as f32);
-                                if (speed > 0.0 && mp.offset >= mp.extension_length as f32 - 0.001)
-                                    || (speed < 0.0 && mp.offset <= 0.001)
-                                {
-                                    should_disassemble = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                if should_disassemble {
-                    if let Some(mp) = st.moving_pistons.remove(&ppos) {
-                        let fv = mp.facing.vector();
-                        let bv = mp.facing.opposite().vector();
-                        let dir_str = dir_to_str(mp.facing);
-                        let htype = if mp.sticky { "sticky" } else { "normal" };
-                        let final_ext = mp.offset.round().clamp(0.0, mp.extension_length as f32) as i32;
-                        let rem_back = (mp.extension_length - final_ext).max(0);
-                        // Restore unused poles behind the piston
-                        for s in 1..=rem_back {
-                            let bp = [ppos[0] + bv[0] * s, ppos[1] + bv[1] * s, ppos[2] + bv[2] * s];
-                            block_state_writes.push((
-                                bp,
-                                format!("create:piston_extension_pole[facing={dir_str}]"),
-                            ));
-                        }
-                        if final_ext == 0 {
-                            if let Some(cur_s) = overworld
-                                .block_state(host, ppos)
-                                .and_then(|b| host.block_state_string(b))
-                            {
-                                if cur_s.starts_with("create:mechanical_piston")
-                                    || cur_s.starts_with("create:sticky_mechanical_piston")
-                                {
-                                    block_state_writes.push((
-                                        ppos,
-                                        replace_prop_in_state_str(&cur_s, "state", "retracted"),
-                                    ));
-                                }
-                            }
-                            for (dist, bs_s) in mp.pushed_blocks {
-                                let dp = [ppos[0] + fv[0] * dist, ppos[1] + fv[1] * dist, ppos[2] + fv[2] * dist];
-                                block_state_writes.push((dp, bs_s));
-                            }
-                        } else {
-                            if let Some(cur_s) = overworld
-                                .block_state(host, ppos)
-                                .and_then(|b| host.block_state_string(b))
-                            {
-                                if cur_s.starts_with("create:mechanical_piston")
-                                    || cur_s.starts_with("create:sticky_mechanical_piston")
-                                {
-                                    block_state_writes.push((
-                                        ppos,
-                                        replace_prop_in_state_str(&cur_s, "state", "extended"),
-                                    ));
-                                }
-                            }
-                            for s in 1..final_ext {
-                                let fp = [ppos[0] + fv[0] * s, ppos[1] + fv[1] * s, ppos[2] + fv[2] * s];
-                                block_state_writes.push((
-                                    fp,
-                                    format!("create:piston_extension_pole[facing={dir_str}]"),
-                                ));
-                            }
-                            let hp = [
-                                ppos[0] + fv[0] * final_ext,
-                                ppos[1] + fv[1] * final_ext,
-                                ppos[2] + fv[2] * final_ext,
-                            ];
-                            block_state_writes.push((
-                                hp,
-                                format!("create:mechanical_piston_head[facing={dir_str},type={htype}]"),
-                            ));
-                            for (dist, bs_s) in mp.pushed_blocks {
-                                let d = final_ext + dist;
-                                let dp = [ppos[0] + fv[0] * d, ppos[1] + fv[1] * d, ppos[2] + fv[2] * d];
-                                block_state_writes.push((dp, bs_s));
-                            }
-                        }
-                        sounds.push((
-                            if final_ext == 0 {
-                                "minecraft:block.piston.contract"
-                            } else {
-                                "minecraft:block.piston.extend"
-                            },
-                            [ppos[0] as f64 + 0.5, ppos[1] as f64 + 0.5, ppos[2] as f64 + 0.5],
-                            0.45,
-                            1.0,
-                        ));
-                    }
-                }
-            }
-
-            // 15b. Assemble idle powered Mechanical Pistons into smooth `MovingPiston` contraptions!
-            let pistons: Vec<([i32; 3], Dir, f32, bool)> = st
-                .kinetics
-                .nodes
-                .iter()
-                .filter(|&(p, n)| {
-                    !st.moving_pistons.contains_key(p)
-                        && matches!(
-                            n.block_id.as_str(),
-                            "create:mechanical_piston" | "create:sticky_mechanical_piston"
-                        )
-                        && n.rpm.abs() > 0.1
-                })
-                .map(|(&p, n)| (p, n.facing, n.rpm, n.block_id == "create:sticky_mechanical_piston"))
-                .collect();
-            for (ppos, pdir, prpm, is_sticky) in pistons {
-                let speed = (prpm / 512.0).clamp(-0.49, 0.49);
-                let fv = pdir.vector();
-                let bv = pdir.opposite().vector();
-                // Count poles behind
-                let mut back_poles = 0i32;
-                for s in 1..=32i32 {
-                    let bp = [ppos[0] + bv[0] * s, ppos[1] + bv[1] * s, ppos[2] + bv[2] * s];
-                    let ok = overworld
-                        .block_state(host, bp)
-                        .and_then(|b| host.block_state_string(b))
-                        .is_some_and(|st_s| st_s.starts_with("create:piston_extension_pole"));
-                    if ok {
-                        back_poles += 1;
-                    } else {
-                        break;
-                    }
-                }
-                // Locate piston head & front poles
-                let mut head_dist: Option<i32> = None;
-                for s in 1..=33i32 {
-                    let fp = [ppos[0] + fv[0] * s, ppos[1] + fv[1] * s, ppos[2] + fv[2] * s];
-                    let bs_s = overworld
-                        .block_state(host, fp)
-                        .and_then(|b| host.block_state_string(b));
-                    match bs_s.as_deref() {
-                        Some(st_s) if st_s.starts_with("create:piston_extension_pole") => continue,
-                        Some(st_s) if st_s.starts_with("create:mechanical_piston_head") => {
-                            head_dist = Some(s);
-                            break;
-                        }
-                        _ => break,
-                    }
-                }
-                let initial_ext = head_dist.unwrap_or(0);
-                let extension_length = back_poles + initial_ext;
-                if extension_length <= 0 {
-                    continue;
-                }
-                let can_extend = speed > 0.001 && initial_ext < extension_length;
-                let can_retract = speed < -0.001 && initial_ext > 0;
-                if !can_extend && !can_retract {
-                    continue;
-                }
-                let mut pushed_blocks: Vec<(i32, String)> = Vec::new();
-                let mut blocked = false;
-                if can_extend {
-                    for k in 1..=9i32 {
-                        let d = initial_ext + k;
-                        let cp = [ppos[0] + fv[0] * d, ppos[1] + fv[1] * d, ppos[2] + fv[2] * d];
-                        let cs = overworld
-                            .block_state(host, cp)
-                            .and_then(|b| host.block_state_string(b))
-                            .unwrap_or_else(|| "minecraft:air".to_owned());
-                        if is_passable_for_piston(&cs) {
-                            break;
-                        }
-                        if k == 9 || is_immovable_for_piston(&cs) {
-                            blocked = true;
-                            break;
-                        }
-                        pushed_blocks.push((k, cs));
-                    }
-                } else if can_retract && is_sticky {
-                    let d = initial_ext + 1;
-                    let cp = [ppos[0] + fv[0] * d, ppos[1] + fv[1] * d, ppos[2] + fv[2] * d];
-                    if let Some(cs) = overworld
-                        .block_state(host, cp)
-                        .and_then(|b| host.block_state_string(b))
-                    {
-                        if !is_passable_for_piston(&cs) && !is_immovable_for_piston(&cs) {
-                            pushed_blocks.push((1, cs));
-                        }
-                    }
-                }
-                if blocked {
-                    continue;
-                }
-                // Remove static poles, head, and pushed blocks into our live smooth `MovingPiston`!
-                for s in 1..=back_poles {
-                    let bp = [ppos[0] + bv[0] * s, ppos[1] + bv[1] * s, ppos[2] + bv[2] * s];
-                    block_state_writes.push((bp, "minecraft:air".to_owned()));
-                }
-                for s in 1..=initial_ext {
-                    let fp = [ppos[0] + fv[0] * s, ppos[1] + fv[1] * s, ppos[2] + fv[2] * s];
-                    block_state_writes.push((fp, "minecraft:air".to_owned()));
-                }
-                for (dist, _) in &pushed_blocks {
-                    let d = initial_ext + *dist;
-                    let dp = [ppos[0] + fv[0] * d, ppos[1] + fv[1] * d, ppos[2] + fv[2] * d];
-                    block_state_writes.push((dp, "minecraft:air".to_owned()));
-                }
-                if let Some(cur_s) = overworld
-                    .block_state(host, ppos)
-                    .and_then(|b| host.block_state_string(b))
-                {
-                    block_state_writes.push((
-                        ppos,
-                        replace_prop_in_state_str(&cur_s, "state", "moving"),
-                    ));
-                }
-                let start_off = initial_ext as f32;
-                let first_off = (start_off + speed).clamp(0.0, extension_length as f32);
-                st.moving_pistons.insert(
-                    ppos,
-                    MovingPiston {
-                        facing: pdir,
-                        sticky: is_sticky,
-                        extension_length,
-                        offset: first_off,
-                        prev_offset: start_off,
-                        pushed_blocks,
-                    },
-                );
-                sounds.push((
-                    "minecraft:block.piston.extend",
-                    [ppos[0] as f64 + 0.5, ppos[1] as f64 + 0.5, ppos[2] as f64 + 0.5],
-                    0.45,
-                    0.95,
-                ));
-            }
-
-
             observers::tick(host, overworld, &mut st, &mut watcher_writes);
             // Under the same lock as the new state, so no frame sees one without the other.
             st.server_clock.tick();
@@ -4965,14 +4850,16 @@ impl CreateMod {
         arm_hooks::apply_writes(host, overworld, arm_writes);
         vault_hooks::apply_writes(host, overworld, vault_writes);
         tank_hooks::apply_writes(host, overworld, tank_writes);
+        contraptions::apply_writes(host, overworld, moving_writes);
+        actuators::apply_writes(host, overworld, rope_writes);
         pipe_hooks::apply_writes(host, overworld, pipe_writes);
         spout_hooks::apply_writes(host, overworld, spout_writes);
-        windmills::apply_writes(host, overworld, windmill_writes);
         gearshifts::apply_writes(host, overworld, shift_writes);
         glue::answer(host, overworld, glue_requests);
         steam_hooks::apply_writes(host, overworld, steam_writes);
         packager_hooks::apply_writes(host, overworld, packager_writes);
         observers::apply_writes(host, overworld, watcher_writes);
+        stock_hooks::apply_writes(host, overworld, stock_writes);
         fan_hooks::apply_writes(host, overworld, fan_writes);
         crusher::apply_writes(host, overworld, crusher_writes);
         basin_hooks::apply_writes(host, overworld, basin_writes);
@@ -5012,5 +4899,8 @@ impl CreateMod {
         for (snd, pos, vol, pitch) in sounds {
             let _ = overworld.play_sound(host, snd, pos, SoundSource::Blocks, vol, pitch);
         }
+        contraptions::push_entities(host, overworld);
+        let awards = state().lock().map(|mut st| std::mem::take(&mut st.awards)).unwrap_or_default();
+        advancements::give(host, awards);
     }
 }

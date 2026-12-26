@@ -5,6 +5,7 @@ use mod_api::*;
 
 use crate::basin_hooks::emptied;
 use crate::belt_hooks::block_string;
+use crate::dims;
 use crate::engine::kinetics::{Axis, Pos};
 use crate::engine::placement::Direction as Dir;
 use crate::funnel_hooks::Target;
@@ -209,7 +210,7 @@ pub fn classify(state: &str, pos: Pos, held: Option<&str>, sneaking: bool, face:
 
 /// The filter slot a player looks at.
 pub fn aimed_slot(host: &dyn ClientHost) -> Option<(Pos, Slot)> {
-    let CrosshairTarget::Block { pos, hit, state, .. } = host.crosshair_target()? else { return None };
+    let CrosshairTarget::Block { pos, hit, state, .. } = crate::contraptions::crosshair(host)? else { return None };
     let (pos, face) = ([pos.x, pos.y, pos.z], Dir::from_vector(hit.face)?);
     let state = host.block_state_string(state)?;
     let aimed = hits_slot(&state, pos, face, hit.point) && !host.is_key_down("key.keyboard.left.shift");
@@ -306,8 +307,9 @@ impl BlockPart for WatcherPart {
     fn block_signal(&self, level: &dyn LevelHost, event: &mut BlockSignalEvent) {
         event.signal = 0;
         let Some(text) = level.state_string(event.state) else { return };
+        let _in = dims::enter(event.dimension);
         let side = dir_from_api(event.face).opposite();
-        if event.direct || side == looks(&text).opposite() || event.dimension != LevelDimension::Overworld {
+        if event.direct || side == looks(&text).opposite() || !dims::runs() {
             return;
         }
         let at = [event.pos.x, event.pos.y, event.pos.z];

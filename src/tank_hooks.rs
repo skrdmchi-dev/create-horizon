@@ -8,6 +8,7 @@ use mod_api::{
     LightCoords, ModelInstance, ModelRef, NeighbourUpdate, Overlay, ServerHost, SoundSource, WorldDrawContext,
 };
 
+use crate::dims::{self, PerLevel};
 use crate::basin_hooks::{can_be_filled, emptied, filled};
 use crate::belt_hooks::block_string;
 use crate::engine::fluid_tank::Pos;
@@ -19,17 +20,17 @@ use crate::tunnels::add;
 use crate::{CreateState, consume_held_in_survival, is_replaceable_state, state};
 
 /// What comparators read, apart from the mod's state: they ask while it may be in use.
-static SIGNALS: Mutex<Option<HashMap<Pos, u8>>> = Mutex::new(None);
+static SIGNALS: PerLevel<Option<HashMap<Pos, u8>>> = PerLevel::new([const { Mutex::new(None) }; crate::dims::SLOTS]);
 
 pub fn forget_world() {
-    if let Ok(mut signals) = SIGNALS.lock() {
+    if let Ok(mut signals) = SIGNALS.here().lock() {
         *signals = None;
     }
 }
 
 /// Notes what a comparator reads there. Returns whether that changed.
 pub fn set_signal(pos: Pos, signal: u8) -> bool {
-    let Ok(mut signals) = SIGNALS.lock() else { return false };
+    let mut signals = SIGNALS.lock();
     signals.get_or_insert_default().insert(pos, signal).unwrap_or(0) != signal
 }
 
@@ -54,8 +55,9 @@ impl BlockPart for TankPart {
     }
 
     fn analog_output(&self, _level: &dyn LevelHost, event: &mut AnalogOutputEvent) {
+        let _in = dims::enter(event.dimension);
         let pos = [event.pos.x, event.pos.y, event.pos.z];
-        let signal = SIGNALS.lock().ok().and_then(|s| s.as_ref()?.get(&pos).copied());
+        let signal = SIGNALS.here().lock().ok().and_then(|s| s.as_ref()?.get(&pos).copied());
         event.output = signal.unwrap_or(0).into();
     }
 }
@@ -97,7 +99,7 @@ pub fn tick(st: &mut CreateState, writes: &mut TankWrites) {
     if restate.is_empty() && touched.is_empty() {
         return;
     }
-    let Ok(mut signals) = SIGNALS.lock() else { return };
+    let Ok(mut signals) = SIGNALS.here().lock() else { return };
     let signals = signals.get_or_insert_default();
     let mut set = |pos: Pos, signal: u8| {
         if signals.insert(pos, signal).unwrap_or(0) != signal {

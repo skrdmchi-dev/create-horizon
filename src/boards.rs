@@ -533,6 +533,7 @@ impl BlockEntityPart for BoardPart {
 
     fn block_entity_client_tick(&self, host: &mut dyn ClientHost, event: &mut BlockEntityClientTickEvent<'_>) {
         let new = Board::read(event.entity.data_view().nbt());
+        let _in = crate::dims::at(&*host);
         let mut turning = 0;
         {
             let Ok(mut st) = state().lock() else { return };
@@ -596,6 +597,7 @@ impl BlockEntityPart for BoardPart {
             draw.keep();
             return;
         };
+        let _in = crate::dims::at(host);
         let Ok(mut st) = state().lock() else { return };
         let shown = st.boards.entry(event.pos).or_insert_with(|| Shown::new(host, board.clone()));
         shown.follow(host, board);

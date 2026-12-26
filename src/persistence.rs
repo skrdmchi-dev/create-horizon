@@ -5,6 +5,7 @@
 //! chests. Tag names follow Create's own `write` methods where it has them.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Mutex;
 
 use mod_api::{
     AttachmentCodec, AttachmentType, Compound, Holder, Host, ItemStack, LevelRef, ServerHost, Tag,
@@ -25,7 +26,9 @@ use crate::deployer_hooks::DeployerState;
 use crate::engine::basin::{Fluid, Item};
 use crate::engine::deployer::{Mode, Phase, Stationary};
 use crate::recipes::{FluidContainerState, HeldItem, ItemKind, MillstoneState};
-use crate::render::MovingPiston;
+use crate::actuators::{self, Actuator, Kind as Drives, Run};
+use crate::engine::contraption::{collider::Place, gantry::GantryMotion};
+use crate::gantries::{self, Gantry};
 use crate::chutes::Chute;
 use crate::engine::saw_processing::CuttingCycle;
 use crate::crusher::Crusher;
@@ -33,9 +36,12 @@ use crate::saw::SawState;
 use crate::tunnels::{self, SameItem};
 use crate::vaults::Part;
 use crate::sequenced_gearshift::{Context, Instruction, Kind, Modifier, Sequencer};
-use crate::redstone::{Link, redstone};
-use crate::engine::contraption::glue::Volume;
-use crate::windmills::{Bearing, Held};
+use crate::redstone::{Link, Redstone, redstone};
+use crate::engine::contraption::{QuarterTurn, glue::Volume};
+use crate::contraptions::{Body, Held, Owner};
+use crate::engine::contraption::windmill::Windmill;
+use crate::windmills::Bearing;
+use crate::stock_hooks::{Network, id_tag, read_id};
 use crate::CreateState;
 
 type Pos = [i32; 3];
@@ -68,28 +74,6 @@ static VAULTS: AttachmentType<Compound> = AttachmentType {
     copy_on_death: false,
     sync: false,
 };
-
-/// Marks the Overworld, in memory only. Attachments belong to whichever level the host has in
-/// place, so this is what keeps machines out of the same chunk of another dimension.
-static OVERWORLD: AttachmentType<bool> = AttachmentType {
-    namespace: "create",
-    name: "overworld",
-    default: || false,
-    codec: None,
-    copy_on_death: false,
-    sync: false,
-};
-
-/// Called while the Overworld ticks.
-pub fn mark_overworld(host: &mut dyn ServerHost) {
-    if !in_overworld(host) {
-        let _ = OVERWORLD.set(host, Holder::Level, true);
-    }
-}
-
-pub fn in_overworld(host: &mut dyn ServerHost) -> bool {
-    matches!(OVERWORLD.get_existing(host, Holder::Level), Ok(Some(true)))
-}
 
 /// What is known about the chunks of the open world.
 #[derive(Default)]
@@ -152,6 +136,14 @@ pub(crate) fn put_text(c: &mut Compound, key: &str, value: &str) {
 
 pub(crate) fn get<'a>(c: &'a Compound, key: &str) -> Option<&'a Tag> {
     c.get(&key.into())
+}
+
+pub(crate) fn get_mut<'a>(c: &'a mut Compound, key: &str) -> Option<&'a mut Tag> {
+    c.get_mut(&key.into())
+}
+
+pub(crate) fn take(c: &mut Compound, key: &str) -> Option<Tag> {
+    c.remove(&key.into())
 }
 
 pub(crate) fn int(c: &Compound, key: &str) -> Option<i32> {
@@ -269,6 +261,7 @@ fn write_packager(items: &impl Items<ItemStack>, packager: &crate::packager_hook
     put_bool(&mut c, "Active", packager.active);
     put_bool(&mut c, "AnimationInward", packager.inward);
     put_int(&mut c, "AnimationTicks", packager.ticks);
+    put(&mut c, "QueuedExitingPackages", list(packager.queue.iter().filter_map(|s| write_stack(items, s))));
     for (key, stack) in [("HeldBox", &packager.held), ("InsertedBox", &packager.unwrapped)] {
         if let Some(saved) = stack.as_ref().and_then(|s| write_stack(items, s)) {
             put(&mut c, key, Tag::Compound(saved));
@@ -281,6 +274,7 @@ fn read_packager(items: &impl Items<ItemStack>, c: &Compound, packager: &mut cra
     packager.active = flag(c, "Active");
     packager.inward = flag(c, "AnimationInward");
     packager.ticks = int(c, "AnimationTicks").unwrap_or(0).clamp(0, crate::packager::CYCLE);
+    packager.queue = children(c, "QueuedExitingPackages").filter_map(|s| read_stack(items, s)).collect();
     packager.held = child(c, "HeldBox").and_then(|s| read_stack(items, s));
     packager.unwrapped = child(c, "InsertedBox").and_then(|s| read_stack(items, s));
 }
@@ -824,10 +818,11 @@ fn read_burner(c: &Compound, burner: &mut Burner) {
 }
 
 /// `MechanicalBearingBlockEntity.write`, with the blocks that `ControlledContraptionEntity` saves.
-fn write_windmill(bearing: &Bearing) -> Option<Compound> {
+fn write_windmill(bearing: &Bearing, body: Option<&Body>) -> Option<Compound> {
     let setting = bearing.setting();
     let speed = bearing.seen_speed();
-    if !bearing.running() && setting == 0 && bearing.error.is_none() && speed == (0.0, 0.0) {
+    let queued = bearing.mech.is_none() && bearing.mill.will_assemble();
+    if !queued && !bearing.running() && setting == 0 && bearing.error.is_none() && speed == (0.0, 0.0) {
         return None;
     }
     let mut c = Compound::new();
@@ -839,49 +834,72 @@ fn write_windmill(bearing: &Bearing) -> Option<Compound> {
     if let Some(error) = &bearing.error {
         put_text(&mut c, "LastException", error);
     }
+    if queued {
+        put_bool(&mut c, "AssembleNextTick", true);
+    }
     if bearing.running() {
         put_bool(&mut c, "Running", true);
         put_float(&mut c, "Angle", bearing.angle(1.0));
         if let Some(left) = bearing.sequence_left() {
             put_float(&mut c, "SequencedAngleLimit", left as f32);
         }
-        if !bearing.glue.is_empty() {
-            put(&mut c, "Superglue", Tag::IntArray(bearing.glue.iter().flat_map(|v| v.corners().concat()).collect()));
-        }
         put_int(&mut c, "Sails", bearing.sails as i32);
-        let blocks = bearing.blocks.iter().map(|held| {
-            let mut b = Compound::new();
-            put(&mut b, "Pos", Tag::IntArray(held.at.to_vec()));
-            put_text(&mut b, "State", &held.state);
-            if let Some(data) = &held.data {
-                put(&mut b, "Data", Tag::Compound(data.clone()));
-            }
-            b
-        });
-        put(&mut c, "Blocks", list(blocks));
+        if let Some(body) = body {
+            write_body(&mut c, body);
+        }
     }
     Some(c)
 }
 
-fn read_windmill(c: &Compound, bearing: &mut Bearing) {
+/// The blocks of a moving structure and the glue between them, as in `Contraption.writeNBT`.
+fn write_body(c: &mut Compound, body: &Body) {
+    if !body.glue.is_empty() {
+        put(c, "Superglue", Tag::IntArray(body.glue.iter().flat_map(|v| v.corners().concat()).collect()));
+    }
+    let blocks = body.blocks.iter().map(|held| {
+        let mut b = Compound::new();
+        put(&mut b, "Pos", Tag::IntArray(held.at.to_vec()));
+        put_text(&mut b, "State", &held.state);
+        for (key, data) in [("Data", &held.data), ("Machine", &held.machine)] {
+            if let Some(data) = data {
+                put(&mut b, key, Tag::Compound(data.clone()));
+            }
+        }
+        b
+    });
+    put(c, "Blocks", list(blocks));
+}
+
+fn read_body(c: &Compound) -> (Vec<Held>, Vec<Volume>) {
+    let blocks = children(c, "Blocks").filter_map(|b| {
+        let Some(Tag::IntArray(at)) = get(b, "Pos") else { return None };
+        Some(Held {
+            at: Pos::try_from(at.as_slice()).ok()?,
+            state: text(b, "State")?,
+            data: child(b, "Data").cloned(),
+            machine: child(b, "Machine").cloned(),
+        })
+    });
+    (blocks.collect(), read_glue(c, "Superglue"))
+}
+
+/// The bearing's own state; `None` for a structure when it holds nothing.
+fn read_windmill(c: &Compound, pos: Pos, bearing: &mut Bearing) -> Option<Body> {
     bearing.set_setting(int(c, "ScrollValue").unwrap_or(0));
     let speed = |key| float(c, key).unwrap_or(0.0);
     bearing.saw_speed(speed("Speed"), speed("EffectiveSpeed"));
     bearing.error = text(c, "LastException");
     if !flag(c, "Running") {
-        return;
+        if bearing.mech.is_none() && flag(c, "AssembleNextTick") {
+            bearing.mill = Windmill::restored(false, 0.0, 0.0, true);
+        }
+        return None;
     }
     bearing.sails = count(c, "Sails").unwrap_or(0) as usize;
-    bearing.blocks = children(c, "Blocks")
-        .filter_map(|b| {
-            let Some(Tag::IntArray(at)) = get(b, "Pos") else { return None };
-            let at = Pos::try_from(at.as_slice()).ok()?;
-            Some(Held { at, state: text(b, "State")?, data: child(b, "Data").cloned() })
-        })
-        .collect();
-    bearing.glue = read_glue(c, "Superglue");
     bearing.restore(true, float(c, "Angle").unwrap_or(0.0));
     bearing.resume_sequence(float(c, "SequencedAngleLimit").map(f64::from));
+    let (blocks, glue) = read_body(c);
+    Some(Body::loaded(blocks, glue, bearing.place(pos)))
 }
 
 const KINDS: [(&str, Kind); 5] = [
@@ -1041,36 +1059,127 @@ fn read_link(host: &dyn Host, c: &Compound, link: &mut Link) {
     link.restore(host, [item("FrequencyFirst"), item("FrequencyLast")]);
 }
 
-/// The blocks a running piston carries are not in the world, so they are saved with it.
-fn write_piston(piston: &MovingPiston) -> Compound {
+/// `LinearActuatorBlockEntity.write` and `PulleyBlockEntity.write`, with what the contraption saves.
+fn write_actuator(actuator: &Actuator, body: Option<&Body>) -> Option<Compound> {
     let mut c = Compound::new();
-    put_int(&mut c, "Facing", piston.facing as i32);
-    put_bool(&mut c, "Sticky", piston.sticky);
-    put_int(&mut c, "ExtensionLength", piston.extension_length);
-    put_float(&mut c, "Offset", piston.offset);
-    let blocks = piston.pushed_blocks.iter().map(|(distance, state)| {
-        let mut b = Compound::new();
-        put_int(&mut b, "Distance", *distance);
-        put_text(&mut b, "State", state);
-        b
+    if actuator.setting() != 0 {
+        put_int(&mut c, "ScrollValue", actuator.setting());
+    }
+    let speed = actuator.seen_speed();
+    if speed != (0.0, 0.0) {
+        put_float(&mut c, "Speed", speed.0);
+        put_float(&mut c, "EffectiveSpeed", speed.1);
+    }
+    if let Some(error) = &actuator.error {
+        put_text(&mut c, "LastException", error);
+    }
+    if actuator.is_queued() {
+        put_bool(&mut c, "AssembleNextTick", true);
+    }
+    if actuator.rest() != 0.0 {
+        put_float(&mut c, "Offset", actuator.rest());
+    }
+    if let Some(run) = actuator.run() {
+        put_bool(&mut c, "Running", true);
+        put_int(&mut c, "InitialOffset", run.initial as i32);
+        put_int(&mut c, "ExtensionLength", run.limit as i32);
+        put_float(&mut c, "Offset", run.offset);
+        put_bool(&mut c, "Waiting", run.waiting);
+        put_bool(&mut c, "NeedsContraption", run.payload);
+        if let Some(left) = run.sequence_left {
+            put(&mut c, "SequencedOffsetLimit", Tag::Double(left.to_bits()));
+        }
+        if let Some(body) = body {
+            write_body(&mut c, body);
+        }
+    }
+    if let Some(parent) = actuator.parent {
+        put(&mut c, "MirrorParent", Tag::IntArray(parent.to_vec()));
+    }
+    if !actuator.children.is_empty() {
+        put(&mut c, "MirrorChildren", Tag::IntArray(actuator.children.concat()));
+    }
+    (!c.is_empty()).then_some(c)
+}
+
+fn read_actuator(c: &Compound, pos: Pos, actuator: &mut Actuator) -> Option<Body> {
+    actuator.set_mode(int(c, "ScrollValue").unwrap_or(0));
+    let speed = |key| float(c, key).unwrap_or(0.0);
+    actuator.saw_speed(speed("Speed"), speed("EffectiveSpeed"));
+    actuator.error = text(c, "LastException");
+    if flag(c, "AssembleNextTick") {
+        actuator.queue();
+    }
+    let offset = float(c, "Offset").unwrap_or(0.0).max(0.0);
+    actuator.set_rest(offset);
+    let positions = |key| match get(c, key) {
+        Some(Tag::IntArray(all)) => all.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect::<Vec<Pos>>(),
+        _ => Vec::new(),
+    };
+    actuator.parent = positions("MirrorParent").first().copied();
+    actuator.children = positions("MirrorChildren");
+    if !flag(c, "Running") {
+        return None;
+    }
+    let count = |key| int(c, key).unwrap_or(0).max(0) as u32;
+    let left = match get(c, "SequencedOffsetLimit") {
+        Some(Tag::Double(bits)) => Some(f64::from_bits(*bits)),
+        _ => None,
+    };
+    let payload = flag(c, "NeedsContraption");
+    actuator.resume(Run {
+        initial: count("InitialOffset"),
+        limit: count("ExtensionLength"),
+        offset,
+        waiting: flag(c, "Waiting"),
+        sequence_left: left,
+        payload,
     });
-    put(&mut c, "Blocks", list(blocks));
+    let (blocks, glue) = read_body(c);
+    payload.then(|| Body::loaded(blocks, glue, actuator.kind.place(pos, offset)).on(actuator.base(pos)))
+}
+
+/// What the carriages on a Gantry Shaft carry. They stay behind when the shaft itself is moved.
+pub const GANTRIES: &str = "Gantries";
+
+fn write_gantry(gantry: &Gantry, body: &Body) -> Compound {
+    let mut c = Compound::new();
+    put_text(&mut c, "Facing", gantry.facing.name());
+    let at = gantry.motion.anchor().map(|v| Tag::Double(v.to_bits()));
+    put(&mut c, "Pos", Tag::List(at.to_vec()));
+    put_float(&mut c, "AxisMotion", gantry.motion.axis_motion());
+    if let Some(left) = gantry.motion.sequence_left() {
+        put(&mut c, "SequencedOffsetLimit", Tag::Double(left.to_bits()));
+    }
+    write_body(&mut c, body);
     c
 }
 
-fn read_piston(c: &Compound) -> Option<MovingPiston> {
-    let extension_length = int(c, "ExtensionLength")?;
-    let offset = float(c, "Offset")?.clamp(0.0, extension_length.max(0) as f32);
-    Some(MovingPiston {
-        facing: side(c, "Facing")?,
-        sticky: flag(c, "Sticky"),
-        extension_length,
-        offset,
-        prev_offset: offset,
-        pushed_blocks: children(c, "Blocks")
-            .filter_map(|b| Some((int(b, "Distance")?, text(b, "State")?)))
-            .collect(),
-    })
+fn read_gantry(c: &Compound, on: Pos) -> Option<(Gantry, Body)> {
+    let double = |tag: &Tag| match tag {
+        Tag::Double(bits) => Some(f64::from_bits(*bits)),
+        _ => None,
+    };
+    let facing = crate::dir_from_str(&text(c, "Facing")?);
+    let Some(Tag::List(at)) = get(c, "Pos") else { return None };
+    let at: Vec<f64> = at.iter().filter_map(double).collect();
+    let at = <[f64; 3]>::try_from(at).ok()?;
+    let left = get(c, "SequencedOffsetLimit").and_then(double);
+    let motion = GantryMotion::resume(facing, at, float(c, "AxisMotion").unwrap_or(0.0), left)?;
+    let (blocks, glue) = read_body(c);
+    let place = Place { at, axis: crate::kinetics::Axis::Y, angle: 0.0 };
+    Some((Gantry::new(facing, motion, on), Body::loaded(blocks, glue, place)))
+}
+
+/// A piston saved by the first version of this mod.
+fn read_old_piston(c: &Compound, pos: Pos, actuator: &mut Actuator) -> Option<Body> {
+    let Drives::Piston { facing, sticky } = actuator.kind else { return None };
+    let limit = int(c, "ExtensionLength")?.max(0) as u32;
+    let offset = float(c, "Offset")?.clamp(0.0, limit as f32);
+    let ahead = children(c, "Blocks").filter_map(|b| Some((int(b, "Distance")?, text(b, "State")?)));
+    let blocks = actuators::from_old_save(facing, sticky, limit, ahead.collect());
+    actuator.resume(Run { initial: 0, limit, offset, waiting: false, sequence_left: None, payload: true });
+    Some(Body::loaded(blocks, Vec::new(), actuator.kind.place(pos, offset)).on(actuator.base(pos)))
 }
 
 /// `BrassTunnelBlockEntity.write`. How tunnels connect is worked out again from the blocks.
@@ -1213,8 +1322,116 @@ fn read_chute<T: Clone + PartialEq + SameItem>(items: &impl Items<T>, c: &Compou
 // The whole world
 // ---------------------------------------------------------------------------------------------
 
+/// What the machines at `cells` hold, vaults included.
+pub fn machines_at(host: &dyn Host, st: &CreateState, cells: HashSet<Pos>) -> HashMap<Pos, Compound> {
+    let mut out: HashMap<Pos, Compound> =
+        machines(host, st).0.into_iter().filter(|(pos, _)| cells.contains(pos)).collect();
+    for pos in cells {
+        if let Some(part) = st.storage.vaults.get(pos) {
+            put(out.entry(pos).or_default(), "Vault", Tag::Compound(write_vault(&host, pos, part)));
+        }
+    }
+    out
+}
+
+/// The block that holds the contents of a tank or vault, unless this is it.
+pub fn controller_of(part: &Compound) -> Option<Pos> {
+    let Some(Tag::IntArray(at)) = get(part, "Controller") else { return None };
+    Pos::try_from(at.as_slice()).ok()
+}
+
+/// Gives a part of a tank or vault its controller, or makes it a block on its own.
+pub fn set_controller(part: &mut Compound, controller: Option<Pos>, alone: bool) {
+    take(part, "Controller");
+    if let Some(at) = controller {
+        put(part, "Controller", Tag::IntArray(at.to_vec()));
+    }
+    if alone {
+        for key in ["Size", "Height", "Length"] {
+            take(part, key);
+        }
+        put_bool(part, "Uninitialized", true);
+    }
+}
+
+pub fn move_controllers(machine: &mut Compound, to: impl Fn(Pos) -> Pos) {
+    for key in ["FluidTank", "Vault"] {
+        if let Some(Tag::Compound(part)) = get_mut(machine, key)
+            && let Some(at) = controller_of(part)
+        {
+            put(part, "Controller", Tag::IntArray(to(at).to_vec()));
+        }
+    }
+}
+
+/// `StructureTransform.apply` for block entities: what points somewhere turns with the structure.
+pub fn turned_machine(mut machine: Compound, turn: QuarterTurn) -> Compound {
+    let turned = |at: &[i32]| -> Vec<i32> {
+        let cells = at.chunks_exact(3).map(|p| turn.place([0; 3], [p[0], p[1], p[2]]).unwrap_or_default());
+        cells.flatten().collect()
+    };
+    if let Some(Tag::Compound(arm)) = get_mut(&mut machine, "Arm")
+        && let Some(Tag::List(points)) = get_mut(arm, "InteractionPoints")
+    {
+        for point in points {
+            if let Tag::Compound(point) = point
+                && let Some(Tag::IntArray(at)) = get_mut(point, "Pos")
+            {
+                *at = turned(at);
+            }
+        }
+    }
+    if let Some(Tag::Compound(crafter)) = get_mut(&mut machine, "Crafter")
+        && let Some(Tag::Compound(input)) = get_mut(crafter, "ConnectedInput")
+        && let Some(Tag::IntArray(data)) = get_mut(input, "Data")
+    {
+        *data = turned(data);
+    }
+    machine
+}
+
+/// `BracketedBlockEntityBehaviour.transformBracket`, on the block `on`.
+pub fn turn_bracket(machine: &mut Compound, turn: QuarterTurn, on: &str) {
+    if let Some(Tag::Compound(bracket)) = get_mut(machine, "Bracket")
+        && let Some(state) = text(bracket, "State")
+    {
+        put_text(bracket, "State", &crate::turning::turned_create(&state, turn));
+        put_text(bracket, "On", &crate::brackets::look_of(on));
+    }
+}
+
 /// Everything worth saving, by chunk.
 fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
+    let (machines, blocks) = machines(host, st);
+    let mut out: BTreeMap<Chunk, (Vec<Pos>, Vec<Tag>, Vec<i32>)> = BTreeMap::new();
+    for pos in blocks {
+        out.entry(chunk_of(pos)).or_default().0.push(pos);
+    }
+    for (pos, mut machine) in machines {
+        put(&mut machine, "At", Tag::IntArray(pos.to_vec()));
+        out.entry(chunk_of(pos)).or_default().1.push(Tag::Compound(machine));
+    }
+    for volume in &st.storage.glue {
+        let corners = volume.corners();
+        out.entry(chunk_of(corners[0])).or_default().2.extend(corners.concat());
+    }
+    out.into_iter()
+        .map(|(chunk, (mut blocks, machines, glue))| {
+            blocks.sort_unstable();
+            let mut c = Compound::new();
+            put_int(&mut c, "Version", 1);
+            put(&mut c, "Blocks", Tag::IntArray(blocks.concat()));
+            put(&mut c, "Machines", Tag::List(machines));
+            if !glue.is_empty() {
+                put(&mut c, "Glue", Tag::IntArray(glue));
+            }
+            (chunk, c)
+        })
+        .collect()
+}
+
+/// What every machine holds, and the blocks to look at again when the chunk is loaded.
+fn machines(host: &dyn Host, st: &CreateState) -> (BTreeMap<Pos, Compound>, HashSet<Pos>) {
     let mut machines: BTreeMap<Pos, Compound> = BTreeMap::new();
     let mut add = |pos: Pos, key: &str, data: Compound| {
         put(machines.entry(pos).or_default(), key, Tag::Compound(data));
@@ -1260,9 +1477,6 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
         put_int(&mut c, "Progress", progress);
         put_int(&mut c, "NextTick", next);
         add(pos, "Drill", c);
-    }
-    for (&pos, piston) in &st.moving_pistons {
-        add(pos, "Piston", write_piston(piston));
     }
     for (&pos, record) in &st.burners {
         blocks.insert(pos);
@@ -1369,6 +1583,36 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
         blocks.insert(pos);
         add(pos, "Packager", write_packager(&host, packager));
     }
+    for (&pos, link) in &st.stock.links {
+        blocks.insert(pos);
+        // Create keeps the networks beside the world; here each link knows its own.
+        let network = st.stock.networks.get(&link.freq).copied().unwrap_or_default();
+        let mut c = Compound::new();
+        put(&mut c, "Freq", id_tag(link.freq));
+        for (key, id) in [("PlacedBy", link.placed_by), ("Owner", network.owner)] {
+            if let Some(id) = id {
+                put(&mut c, key, id_tag(id));
+            }
+        }
+        put_bool(&mut c, "Locked", network.locked);
+        add(pos, "StockLink", c);
+    }
+    for (&pos, requester) in &st.stock.requesters {
+        blocks.insert(pos);
+        let mut c = crate::requester::write_order(host, &requester.order);
+        put(&mut c, "Freq", id_tag(requester.freq));
+        put_bool(&mut c, "Powered", requester.powered);
+        put_bool(&mut c, "Success", requester.success);
+        put_bool(&mut c, "AllowPartial", requester.partial);
+        add(pos, "RedstoneRequester", c);
+    }
+    for (&pos, ticker) in &st.stock.tickers {
+        blocks.insert(pos);
+        let mut c = Compound::new();
+        put(&mut c, "Freq", id_tag(ticker.freq));
+        put_text(&mut c, "PreviousAddress", &ticker.address);
+        add(pos, "StockTicker", c);
+    }
 
     // Copied out first: writing an item asks the game.
     let (links, diodes, watchers) = {
@@ -1389,9 +1633,41 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
     }
 
     for (&pos, bearing) in &storage.windmills {
-        if let Some(c) = write_windmill(bearing) {
+        let body = storage.bodies.get(&Owner::Bearing(pos)).filter(|b| b.alive());
+        if let Some(c) = write_windmill(bearing, body) {
             add(pos, "Windmill", c);
         }
+    }
+    for (&pos, actuator) in &storage.actuators {
+        let body = storage.bodies.get(&actuator.kind.owner(pos)).filter(|b| b.alive());
+        if let Some(c) = write_actuator(actuator, body) {
+            add(pos, "Actuator", c);
+        }
+    }
+    let gantries = &storage.gantries;
+    for (&pos, rail) in gantries.rails.iter().filter(|(_, r)| r.seen != (0.0, 0.0)) {
+        let mut c = Compound::new();
+        put_float(&mut c, "Speed", rail.seen.0);
+        put_float(&mut c, "EffectiveSpeed", rail.seen.1);
+        add(pos, "GantryShaft", c);
+    }
+    for (&pos, carriage) in &gantries.carriages {
+        if let Some(error) = &carriage.error {
+            let mut c = Compound::new();
+            put_text(&mut c, "LastException", error);
+            add(pos, "GantryCarriage", c);
+        }
+    }
+    let mut carried: BTreeMap<Pos, Vec<Compound>> = BTreeMap::new();
+    for (id, gantry) in gantries.moving.iter().filter(|(_, g)| g.running()) {
+        if let Some(body) = storage.bodies.get(&Owner::Gantry(*id)).filter(|b| b.alive()) {
+            carried.entry(gantry.on).or_default().push(write_gantry(gantry, body));
+        }
+    }
+    for (pos, all) in carried {
+        let mut c = Compound::new();
+        put(&mut c, "Contraptions", list(all.into_iter()));
+        add(pos, GANTRIES, c);
     }
     for (&pos, _) in storage.steam.engines.iter().filter(|(_, e)| e.ccw) {
         let mut c = Compound::new();
@@ -1444,40 +1720,51 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
         }
     }
 
-    let mut out: BTreeMap<Chunk, (Vec<Pos>, Vec<Tag>, Vec<i32>)> = BTreeMap::new();
-    for pos in blocks {
-        out.entry(chunk_of(pos)).or_default().0.push(pos);
+    for (&pos, owner) in &storage.owners {
+        let halves = [96, 64, 32, 0].map(|shift| (owner >> shift) as u32 as i32);
+        put(machines.entry(pos).or_default(), "Owner", Tag::IntArray(halves.to_vec()));
     }
-    for (pos, mut machine) in machines {
-        put(&mut machine, "At", Tag::IntArray(pos.to_vec()));
-        out.entry(chunk_of(pos)).or_default().1.push(Tag::Compound(machine));
-    }
-    for volume in &storage.glue {
-        let corners = volume.corners();
-        out.entry(chunk_of(corners[0])).or_default().2.extend(corners.concat());
-    }
-    out.into_iter()
-        .map(|(chunk, (mut blocks, machines, glue))| {
-            blocks.sort_unstable();
-            let mut c = Compound::new();
-            put_int(&mut c, "Version", 1);
-            put(&mut c, "Blocks", Tag::IntArray(blocks.concat()));
-            put(&mut c, "Machines", Tag::List(machines));
-            if !glue.is_empty() {
-                put(&mut c, "Glue", Tag::IntArray(glue));
-            }
-            (chunk, c)
-        })
-        .collect()
+    (machines, blocks)
 }
 
 /// Puts one saved machine back into the records its block has just been given.
-fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compound) {
+pub fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compound) {
+    restore_redstone(host, crate::redstone::here(), pos, id, c);
+    restore_ghost(host, st, pos, id, c);
+}
+
+pub fn restore_redstone(host: &dyn Host, all: &Mutex<Redstone>, pos: Pos, id: &str, c: &Compound) {
+    // Reading an item asks the game, so nothing is held meanwhile.
+    let lock = || all.lock().unwrap_or_else(|e| e.into_inner());
+    if id == crate::redstone::LINK {
+        let old = lock().links.get(&pos).cloned();
+        if let (Some(c), Some(mut link)) = (child(c, "Link"), old) {
+            read_link(host, c, &mut link);
+            lock().links.insert(pos, link);
+        }
+    } else if crate::observers::is(id) {
+        let old = lock().watchers.get(&pos).cloned();
+        if let (Some(c), Some(mut watcher)) = (child(c, "Watcher"), old) {
+            read_watcher(&host, c, &mut watcher);
+            lock().watchers.insert(pos, watcher);
+        }
+    } else if let (Some(c), Some(diode)) = (child(c, "Diode"), lock().diodes.get_mut(&pos)) {
+        diode.set_interval(int(c, "ScrollValue").unwrap_or(diode.interval));
+        diode.state = int(c, "State").unwrap_or(0);
+    }
+}
+
+/// All but the redstone, which is not in `st`.
+pub fn restore_ghost(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compound) {
     if let Some(b) = child(c, "Bracket") {
         let read = text(b, "State").zip(text(b, "On"));
         if let Some(bracket) = read.and_then(|(state, on)| crate::brackets::Bracket::read(&state, on)) {
             st.storage.brackets.insert(pos, bracket);
         }
+    }
+    if let (Some(vault), Some(axis)) = (child(c, "Vault"), st.storage.vaults.get(pos).map(|p| p.axis)) {
+        st.storage.vaults.restore(pos, read_vault(&host, vault, axis));
+        st.storage.vaults.unsaved.insert(pos);
     }
     if let Some(k) = child(c, "Kinetic") {
         if let Some(node) = st.kinetics.nodes.get_mut(&pos) {
@@ -1519,6 +1806,10 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
             st.kinetics.dirty = true;
         }
     }
+    if let Some(Tag::IntArray(halves)) = get(c, "Owner") {
+        let owner = halves.iter().fold(0, |all, half| all << 32 | u128::from(*half as u32));
+        st.storage.owners.insert(pos, owner);
+    }
     match id {
         "create:mechanical_drill" | crate::saw::ID => {
             if let Some(d) = child(c, "Drill") {
@@ -1534,29 +1825,11 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
                 st.storage.crushers.insert(pos, read_crusher(&host, crusher));
             }
         }
-        crate::observers::THRESHOLD | crate::observers::SMART => {
-            let old = redstone().watchers.get(&pos).cloned();
-            if let (Some(c), Some(mut watcher)) = (child(c, "Watcher"), old) {
-                read_watcher(&host, c, &mut watcher);
-                redstone().watchers.insert(pos, watcher);
-            }
-        }
-        crate::redstone::LINK => {
-            let old = redstone().links.get(&pos).cloned();
-            if let (Some(c), Some(mut link)) = (child(c, "Link"), old) {
-                read_link(host, c, &mut link);
-                redstone().links.insert(pos, link);
-            }
-        }
-        "create:pulse_repeater" | "create:pulse_extender" | "create:pulse_timer" => {
-            if let (Some(c), Some(diode)) = (child(c, "Diode"), redstone().diodes.get_mut(&pos)) {
-                diode.set_interval(int(c, "ScrollValue").unwrap_or(diode.interval));
-                diode.state = int(c, "State").unwrap_or(0);
-            }
-        }
         crate::windmills::ID | crate::windmills::MECHANICAL => {
             if let (Some(c), Some(bearing)) = (child(c, "Windmill"), st.storage.windmills.get_mut(&pos)) {
-                read_windmill(c, bearing);
+                if let Some(body) = read_windmill(c, pos, bearing) {
+                    st.storage.bodies.insert(Owner::Bearing(pos), body);
+                }
                 if bearing.mech.is_some() {
                     st.saves.waking.insert(pos, st.tick_counter + WAKE_TICKS);
                 }
@@ -1573,9 +1846,33 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
                 engine.ccw = int(c, "ScrollValue") == Some(1);
             }
         }
-        "create:mechanical_piston" | "create:sticky_mechanical_piston" => {
-            if let Some(piston) = child(c, "Piston").and_then(read_piston) {
-                st.moving_pistons.insert(pos, piston);
+        gantries::SHAFT => {
+            if let (Some(c), Some(rail)) = (child(c, "GantryShaft"), st.storage.gantries.rails.get_mut(&pos)) {
+                rail.seen = (float(c, "Speed").unwrap_or(0.0), float(c, "EffectiveSpeed").unwrap_or(0.0));
+                st.saves.waking.insert(pos, st.tick_counter + WAKE_TICKS);
+            }
+            let saved = child(c, GANTRIES).into_iter().flat_map(|c| children(c, "Contraptions"));
+            for (gantry, body) in saved.filter_map(|c| read_gantry(c, pos)) {
+                let id = st.storage.gantries.insert(gantry);
+                st.storage.bodies.insert(Owner::Gantry(id), body);
+            }
+        }
+        gantries::CARRIAGE => {
+            if let (Some(c), Some(carriage)) = (child(c, "GantryCarriage"), st.storage.gantries.carriages.get_mut(&pos)) {
+                carriage.error = text(c, "LastException");
+            }
+        }
+        actuators::PISTON | actuators::STICKY | actuators::PULLEY => {
+            if let Some(actuator) = st.storage.actuators.get_mut(&pos) {
+                let body = match (child(c, "Actuator"), child(c, "Piston")) {
+                    (Some(c), _) => read_actuator(c, pos, actuator),
+                    (None, Some(old)) => read_old_piston(old, pos, actuator),
+                    _ => None,
+                };
+                let owner = actuator.kind.owner(pos);
+                if let Some(body) = body {
+                    st.storage.bodies.insert(owner, body);
+                }
                 st.saves.waking.insert(pos, st.tick_counter + WAKE_TICKS);
             }
         }
@@ -1685,6 +1982,29 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
         crate::arm_hooks::ID => {
             if let (Some(saved), Some(arm)) = (child(c, "Arm"), st.storage.arms.get_mut(&pos)) {
                 read_arm(host, pos, saved, arm);
+            }
+        }
+        crate::stock_hooks::LINK => {
+            if let Some((c, freq)) = child(c, "StockLink").and_then(|c| Some((c, read_id(c, "Freq")?))) {
+                let network = Network { owner: read_id(c, "Owner"), locked: flag(c, "Locked") };
+                st.stock.restore_link(pos, freq, read_id(c, "PlacedBy"), network);
+            }
+        }
+        crate::requester::ID => {
+            if let (Some(c), Some(it)) = (child(c, "RedstoneRequester"), st.stock.requesters.get_mut(&pos)) {
+                *it = crate::requester::Requester {
+                    freq: read_id(c, "Freq").unwrap_or(it.freq),
+                    order: crate::requester::read_order(host, c),
+                    partial: flag(c, "AllowPartial"),
+                    powered: flag(c, "Powered"),
+                    success: flag(c, "Success"),
+                };
+            }
+        }
+        crate::stock_hooks::TICKER => {
+            if let (Some(saved), Some(ticker)) = (child(c, "StockTicker"), st.stock.tickers.get_mut(&pos)) {
+                ticker.freq = read_id(saved, "Freq").unwrap_or(ticker.freq);
+                ticker.address = text(saved, "PreviousAddress").unwrap_or_default();
             }
         }
         crate::packager::ID => {
@@ -1850,7 +2170,7 @@ fn store_vaults(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState
 }
 
 /// Copies the machines whose state changed into their chunks. Done every tick: once the last player
-/// has gone to another dimension the Overworld can't be written to, and a copy that is behind its
+/// has gone to another dimension this one can't be written to, and a copy that is behind its
 /// chunk would lose or double items.
 pub fn store(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState) {
     let tick = st.tick_counter;

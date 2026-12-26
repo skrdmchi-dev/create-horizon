@@ -136,6 +136,7 @@ impl BlockPart for PipePart {
         level: &dyn LevelHost,
         event: &mut StateForPlacementEvent<'_>,
     ) -> Option<Option<BlockState>> {
+        let _in = crate::dims::enter(event.dimension);
         let own = level.state_string(event.state)?;
         let id = own.split('[').next()?;
         let ctx = event.context;
@@ -367,7 +368,7 @@ fn hits_slot(state: &str, local: [f64; 3]) -> bool {
 
 /// The filter slot of a Smart Fluid Pipe under the crosshair.
 pub fn aimed_slot(host: &dyn ClientHost) -> Option<(Pos, Slot)> {
-    let CrosshairTarget::Block { pos, hit, state, .. } = host.crosshair_target()? else { return None };
+    let CrosshairTarget::Block { pos, hit, state, .. } = crate::contraptions::crosshair(host)? else { return None };
     let pos = [pos.x, pos.y, pos.z];
     let state = host.block_state_string(state)?;
     let aimed = hits_slot(&state, std::array::from_fn(|i| hit.point[i] - f64::from(pos[i])));

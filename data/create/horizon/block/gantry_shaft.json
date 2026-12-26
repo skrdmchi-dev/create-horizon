@@ -5,7 +5,7 @@
     "hardness": 1.5,
     "explosion_resistance": 6,
     "occludes": false,
-    "render_shape": "MODEL",
+    "render_shape": "ENTITYBLOCK_ANIMATED",
     "requires_tool": true,
     "sounds": "minecraft:andesite"
   },

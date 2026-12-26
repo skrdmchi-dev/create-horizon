@@ -417,6 +417,16 @@ impl<T: Clone + PartialEq + SameItem> BeltWorld<T> {
         out
     }
 
+    /// Lets go of belts that are carried away with all they hold. They take whole chains along.
+    pub fn forget(&mut self, cells: impl IntoIterator<Item = Pos>) {
+        for pos in cells {
+            self.dirty.remove(&pos);
+            self.segments.remove(&pos);
+            self.index.remove(&pos);
+            self.chains.remove(&pos);
+        }
+    }
+
     /// Drops segments the world no longer has, without touching the world. Covers a different
     /// save being opened while this process still remembers the last one.
     pub fn forget_missing(&mut self, read: impl Fn(Pos) -> Lookup) -> Vec<Pos> {

@@ -179,6 +179,12 @@ pub struct QuarterTurn {
     steps: u8,
 }
 
+impl Default for QuarterTurn {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
 impl QuarterTurn {
     pub const IDENTITY: Self = Self {
         axis: Axis::Y,

@@ -3,10 +3,12 @@ use mod_api::{Compound, Host, ItemStack, Tag};
 
 use crate::belt_hooks::{to_item, to_stack};
 use crate::engine::transport::Stack;
-use crate::persistence::{child, children, get, int, list, put, put_int, put_text, text};
+use crate::stock::OrderData;
+use crate::persistence::{child, children, get, int, list, put, put_bool, put_int, put_text, text};
 
 pub const CONTENTS: &str = "create:package_contents";
 pub const ADDRESS: &str = "create:package_address";
+pub const ORDER: &str = "create:package_order_data";
 
 const STANDARD: [&str; 4] = [
     "create:cardboard_package_12x12",
@@ -100,6 +102,35 @@ pub fn addressed(host: &dyn Host, package: &ItemStack, address: &str) -> Option<
     if !address.trim().is_empty() {
         put_text(&mut components, ADDRESS, address);
     }
+    put(&mut saved, "components", Tag::Compound(components));
+    ItemStack::from_saved_nbt(host, &saved)
+}
+
+/// `PackageItem.setOrder`
+pub fn ordered(host: &dyn Host, package: &ItemStack, data: &OrderData<ItemStack>) -> Option<ItemStack> {
+    let mut order = Compound::new();
+    put_int(&mut order, "order_id", data.order);
+    put_int(&mut order, "link_index", data.link);
+    put_bool(&mut order, "is_final_link", data.final_link);
+    put_int(&mut order, "fragment_index", data.fragment);
+    put_bool(&mut order, "is_final", data.last);
+    if let Some(items) = &data.context {
+        let entries = items.iter().filter_map(|stack| {
+            let mut entry = Compound::new();
+            put(&mut entry, "item_stack", Tag::Compound(stack.payload.to_saved_nbt(host)?));
+            put_int(&mut entry, "count", stack.count as i32);
+            Some(entry)
+        });
+        let mut stacks = Compound::new();
+        put(&mut stacks, "entries", list(entries));
+        let mut context = Compound::new();
+        put(&mut context, "ordered_stacks", Tag::Compound(stacks));
+        put(&mut context, "ordered_crafts", Tag::List(Vec::new()));
+        put(&mut order, "order_context", Tag::Compound(context));
+    }
+    let mut saved = package.to_saved_nbt(host)?;
+    let mut components = child(&saved, "components").cloned().unwrap_or_default();
+    put(&mut components, ORDER, Tag::Compound(order));
     put(&mut saved, "components", Tag::Compound(components));
     ItemStack::from_saved_nbt(host, &saved)
 }

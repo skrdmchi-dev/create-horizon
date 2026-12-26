@@ -196,7 +196,7 @@ fn is_open(host: &dyn ClientHost, st: &CreateState) -> bool {
 
 /// `ThresholdSwitchBlock.useItemOn` on the client. True when it opens the screen.
 pub fn click_client(host: &dyn ClientHost) -> bool {
-    let Some(CrosshairTarget::Block { pos, state: block, .. }) = host.crosshair_target() else { return false };
+    let Some(CrosshairTarget::Block { pos, state: block, .. }) = crate::contraptions::crosshair(host) else { return false };
     let Some(text) = host.block_state_string(block).filter(|t| t.starts_with(THRESHOLD)) else { return false };
     if aimed_slot(host).is_some() || prop(&text, "level").is_none() {
         return false;

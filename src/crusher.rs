@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
+use crate::dims::PerLevel;
 use crate::belt_hooks::{self, block_string};
 use crate::crushing_recipes::{CRUSHING, CrushingRecipe, MILLING};
 use crate::engine::crushing::{self, Action, Cycle};
@@ -185,10 +186,10 @@ pub struct CrusherWrites {
 }
 
 /// The players being crushed, for their own client, which moves them.
-static HELD_PLAYERS: Mutex<Vec<(u128, [f64; 3])>> = Mutex::new(Vec::new());
+static HELD_PLAYERS: PerLevel<Vec<(u128, [f64; 3])>> = PerLevel::new([const { Mutex::new(Vec::new()) }; crate::dims::SLOTS]);
 
 pub fn forget_world() {
-    HELD_PLAYERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    HELD_PLAYERS.lock().clear();
 }
 
 /// `CrushingWheelBlock.updateControllers` for every pair of wheels.
@@ -317,7 +318,7 @@ pub(crate) fn tick(
             hold_back(host, entity, pos, facing, writes);
         }
     }
-    *HELD_PLAYERS.lock().unwrap_or_else(|e| e.into_inner()) = held_players;
+    *HELD_PLAYERS.lock() = held_players;
 }
 
 /// Where things come out, and one half block further for mobs.
@@ -546,7 +547,7 @@ pub fn still_drops(event: &mut LivingDropsEvent<'_>) {
 pub fn client_tick(host: &mut dyn ClientHost, crit: ParticleKey) {
     if let Some(player) = host.local_player() {
         let id = player.uuid();
-        let held = HELD_PLAYERS.lock().unwrap_or_else(|e| e.into_inner());
+        let held = HELD_PLAYERS.lock();
         let motion = held.iter().find(|(p, _)| *p == id).map(|h| h.1);
         drop(held);
         if let Some(motion) = motion {

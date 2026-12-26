@@ -43,6 +43,12 @@ def find_create_jar(repo_root: str) -> str:
     )
 
 
+BELT_SCROLL_FRAMES = 128
+BELT_FLAT_PARTS = ["start", "middle", "end", "start_bottom", "middle_bottom", "end_bottom"]
+BELT_DIAGONAL_PARTS = ["diagonal_start", "diagonal_middle", "diagonal_end"]
+ROPE_COIL_FRAMES = 64
+
+
 def scroll_belt_model(model, texture, shift_px):
     """Retarget a belt model onto a 16x32 scroll strip, `shift_px` pixels along it."""
     out = {
@@ -86,6 +92,20 @@ def generate_belt_frames(create_assets: str) -> int:
                     json.dump(body, f, separators=(",", ":"))
                 written += 1
     return written
+
+
+def generate_rope_coils(create_assets: str) -> int:
+    """`AbstractPulleyRenderer.scrollCoil`: the coil of a Rope Pulley at every step of its scroll."""
+    folder = os.path.join(create_assets, "models", "block", "rope_pulley")
+    with open(os.path.join(folder, "rope_coil.json"), "r", encoding="utf-8") as f:
+        model = json.load(f)
+    out = os.path.join(folder, "coil_scroll")
+    os.makedirs(out, exist_ok=True)
+    for frame in range(ROPE_COIL_FRAMES):
+        body = scroll_belt_model(model, "create:block/rope_pulley_coil_scroll", 16.0 * frame / ROPE_COIL_FRAMES)
+        with open(os.path.join(out, f"{frame}.json"), "w", encoding="utf-8") as f:
+            json.dump(body, f, separators=(",", ":"))
+    return ROPE_COIL_FRAMES
 
 
 def generate_crafter_belts(create_assets: str) -> int:
@@ -472,7 +492,8 @@ TUNNEL_MODES = [
 ARM_MODES = ("round_robin", "forced_round_robin", "prefer_first")
 # `WindmillBearingBlockEntity.RotationDirection`: the icon's column and row.
 ROTATION_MODES = {"clockwise": (3, 1), "counter_clockwise": (4, 5)}
-MOVEMENT_MODES = {"rotate_place": (6, 1), "rotate_place_returned": (7, 1), "rotate_never_place": (8, 1)}
+MOVEMENT_MODES = {"rotate_place": (6, 1), "rotate_place_returned": (7, 1), "rotate_never_place": (8, 1),
+                  "move_place": (9, 1), "move_place_returned": (10, 1), "move_never_place": (11, 1)}
 
 
 def write_mode_icon(write, icons, folder, name, column, row):
@@ -663,6 +684,49 @@ def import_packages(source: str, create_assets: str) -> int:
         with open(os.path.join(create_assets, "items", f"{name}.json"), "w") as f:
             json.dump({"model": {"type": "minecraft:model", "model": f"create:item/{name}"}}, f)
     return len(copies) + len(items)
+
+
+def import_stock(source: str, create_assets: str) -> int:
+    """`--stock <Create source>`: the order screen, the bulb and rings of a Stock Link, the hat of
+    a Stock Keeper, and the network's sounds."""
+    main = os.path.join(source, "src", "main", "resources", "assets", "create")
+    frames = range(16)
+    copies = [
+        ("textures/gui/stock_keeper.png", "textures/gui/sprites/gui/stock_keeper.png"),
+        ("textures/gui/requester.png", "textures/gui/sprites/gui/requester.png"),
+        ("textures/gui/player_inventory.png", "textures/gui/sprites/gui/player_inventory.png"),
+        ("textures/entity/logistics_hat.png", "textures/block/logistics_hat.png"),
+        ("textures/block/link_details.png", None),
+        ("models/block/display_link/tube.json", None),
+        ("models/block/display_link/glow.json", None),
+    ]
+    copies += [(f"sounds/{n}.ogg", None) for n in ("stock_link", "stock_ticker_request", "stock_ticker_trade")]
+    copies += [(f"textures/particle/wifi_{n}.png", f"textures/block/wifi/{n}.png") for n in frames]
+    for name, to in copies:
+        target = os.path.join(create_assets, *(to or name).split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copy(os.path.join(main, *name.split("/")), target)
+
+    def write(name, model):
+        path = os.path.join(create_assets, "models", "block", *f"{name}.json".split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(model, f)
+
+    with open(os.path.join(main, "models", "entity", "train_hat.json")) as f:
+        hat = json.load(f)
+    hat["textures"] = {"0": "create:block/logistics_hat", "particle": "create:block/logistics_hat"}
+    # Create turns some boxes inside out to show their inner faces, which the game refuses.
+    hat["elements"] = [e for e in hat["elements"] if all(a <= b for a, b in zip(e["from"], e["to"]))]
+    write("logistics_hat", hat)
+    face = {"uv": [0, 0, 16, 16], "texture": "#ring"}
+    for n in frames:
+        texture = f"create:block/wifi/{n}"
+        # quadSize is 0.5: a sheet one block wide, seen from both sides.
+        sheet = {"from": [0, 0, 8], "to": [16, 16, 8], "shade": False, "faces": {"north": face, "south": face}}
+        write(f"wifi/{n}", {"ambientocclusion": False, "textures": {"ring": texture, "particle": texture},
+                            "elements": [sheet]})
+    return len(copies) + len(frames) + 1
 
 
 def import_tunnels(jar_path: str, create_assets: str) -> int:
@@ -867,6 +931,7 @@ def import_jei_pages(repo_root, source=None):
         ("gui/sequencer.png", "gui/sprites/gui/sequencer.png"),
         ("gui/threshold_switch.png", "gui/sprites/gui/threshold_switch.png"),
         ("gui/widgets.png", "gui/sprites/gui/widgets.png"),
+        ("gui/advancements.png", "gui/advancements.png"),
         ("fluid/potion_still.png", "fluid/potion_still.png"),
         ("fluid/potion_still.png.mcmeta", "fluid/potion_still.png.mcmeta"),
     ):
@@ -883,6 +948,16 @@ def main():
         # Only needs an `assets/` folder that was already imported, not the JAR.
         n = generate_belt_frames(os.path.join(repo_root, "assets", "create"))
         print(f"Generated {n} belt scroll models in assets/create/models/block/belt_scroll/")
+        return
+    if "--gantry" in sys.argv[1:]:
+        # `--gantry <Create source>`: the cogs of a Gantry Carriage, `AllPartialModels.GANTRY_COGS`
+        source = os.path.join(sys.argv[sys.argv.index("--gantry") + 1], "src/main/resources/assets/create")
+        name = "models/block/gantry_carriage/wheels.json"
+        shutil.copy(os.path.join(source, name), os.path.join(repo_root, "assets", "create", name))
+        print("Copied the Gantry Carriage cogs")
+        return
+    if "--pulley" in sys.argv[1:]:
+        print(f"Generated {generate_rope_coils(os.path.join(repo_root, 'assets', 'create'))} rope coil models")
         return
     if "--crafter" in sys.argv[1:]:
         n = generate_crafter_belts(os.path.join(repo_root, "assets", "create"))
@@ -946,6 +1021,10 @@ def main():
     if "--steam" in sys.argv[1:]:
         n = import_steam(sys.argv[sys.argv.index("--steam") + 1], os.path.join(repo_root, "assets", "create"))
         print(f"Wrote {n} Steam Engine files")
+        return
+    if "--stock" in sys.argv[1:]:
+        n = import_stock(sys.argv[sys.argv.index("--stock") + 1], os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote {n} stock network files")
         return
     if "--packages" in sys.argv[1:]:
         n = import_packages(sys.argv[sys.argv.index("--packages") + 1], os.path.join(repo_root, "assets", "create"))
@@ -1070,6 +1149,7 @@ def main():
 
     print(f"  Generated {generate_item_models(create_assets)} item models + the fluid surface models")
     print(f"  Generated {generate_belt_frames(create_assets)} belt scroll models")
+    print(f"  Generated {generate_rope_coils(create_assets)} rope coil models")
     print(f"  Generated {generate_crafter_belts(create_assets)} Mechanical Crafter models")
     print(f"  Generated {generate_vault_models(create_assets)} Item Vault models")
     print(f"  Generated {generate_tank_models(create_assets)} Fluid Tank models")

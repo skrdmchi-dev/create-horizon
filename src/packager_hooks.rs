@@ -1,5 +1,5 @@
 //! Horizon side of the Packager: signals, clicks, comparators and the inventory behind it.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use mod_api::{
@@ -7,6 +7,7 @@ use mod_api::{
     NeighbourUpdate, ServerHost, SoundSource,
 };
 
+use crate::dims::{self, PerLevel};
 use crate::belt_hooks::{block_string, to_item, to_stack};
 use crate::belts::BeltWorld;
 use crate::engine::kinetics::Pos;
@@ -16,18 +17,17 @@ use crate::funnel_hooks::Target;
 use crate::packager::{self, ID, Kind, Packed, Sound};
 use crate::packages;
 use crate::recipes::MachineStorage;
+use crate::stock::{self, Request};
 use crate::tunnels::add;
 use crate::{CreateState, state};
 
 pub type Packager = packager::Packager<ItemStack>;
 
 /// What comparators read, apart from the mod's state: they ask while it may be in use.
-static SIGNALS: Mutex<Option<HashMap<Pos, u8>>> = Mutex::new(None);
+static SIGNALS: PerLevel<Option<HashMap<Pos, u8>>> = PerLevel::new([const { Mutex::new(None) }; dims::SLOTS]);
 
 pub fn forget_world() {
-    if let Ok(mut signals) = SIGNALS.lock() {
-        *signals = None;
-    }
+    *SIGNALS.lock() = None;
 }
 
 pub struct PackagerPart;
@@ -42,8 +42,9 @@ impl BlockPart for PackagerPart {
     }
 
     fn analog_output(&self, _level: &dyn LevelHost, event: &mut AnalogOutputEvent) {
+        let _in = dims::enter(event.dimension);
         let pos = [event.pos.x, event.pos.y, event.pos.z];
-        let signal = SIGNALS.lock().ok().and_then(|s| s.as_ref()?.get(&pos).copied());
+        let signal = SIGNALS.lock().as_ref().and_then(|s| s.get(&pos).copied());
         event.output = signal.unwrap_or(0).into();
     }
 }
@@ -57,12 +58,15 @@ pub fn layout(state: &str) -> Option<(Dir, bool)> {
 }
 
 /// Follows the block at `pos`: what it held when it is gone.
-pub fn set_state(storage: &mut MachineStorage, pos: Pos, now: Option<(Dir, bool)>) -> Option<Stack<ItemStack>> {
-    let Some((facing, powered)) = now else { return storage.packagers.remove(&pos)?.held };
+pub fn set_state(storage: &mut MachineStorage, pos: Pos, now: Option<(Dir, bool)>) -> Vec<Stack<ItemStack>> {
+    let Some((facing, powered)) = now else {
+        let gone = storage.packagers.remove(&pos);
+        return gone.into_iter().flat_map(|p| p.held.into_iter().chain(p.queue)).collect();
+    };
     let packager = storage.packagers.entry(pos).or_insert_with(|| Packager::new(facing, powered));
     packager.facing = facing;
     packager.powered = powered;
-    None
+    Vec::new()
 }
 
 /// Blocks with an item handler, as far as `getStateForPlacement` turns to them.
@@ -162,6 +166,53 @@ fn sign_address(host: &dyn Host, level: LevelRef, pos: Pos) -> String {
     signs.last().unwrap_or_default()
 }
 
+fn kind(names: &HashMap<ItemKey, String>, stack: &Stack<ItemStack>) -> Kind {
+    match names.get(&stack.payload.item()).map(String::as_str) {
+        Some(id) if packages::is_package(id) => Kind::Package,
+        Some(id) if id.ends_with("shulker_box") => Kind::Bulky,
+        _ => Kind::Normal,
+    }
+}
+
+/// `attemptToSend` with requests: false once there is nothing left to do.
+pub fn send_request(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    st: &mut CreateState,
+    pos: Pos,
+    queue: &mut VecDeque<Request<ItemStack>>,
+) -> bool {
+    if queue.is_empty() {
+        return false;
+    }
+    let Some(facing) = st.storage.packagers.get(&pos).map(|p| p.facing) else { return false };
+    let CreateState { storage, belts, item_names, belt_random, .. } = st;
+    let Some(mut target) =
+        Target::find(host, level, storage, Some(belts), item_names, 0, pos, facing).filter(|t| !t.is_packager())
+    else {
+        return false;
+    };
+    let packed = stock::pack(&mut target, |stack| kind(item_names, stack), queue);
+    target.finish();
+    let Some((packed, address, data)) = packed else { return true };
+    let package = match packed {
+        Packed::Package(stack) => to_item(&stack),
+        Packed::Items(items) => packages::containing(&*host, packages::random_style(|n| belt_random.next(n)), &items),
+    };
+    let stack = package
+        .and_then(|p| packages::addressed(&*host, &p, &address))
+        .and_then(|p| packages::ordered(&*host, &p, &data))
+        .and_then(|p| to_stack(&*host, &p));
+    let Some(stack) = stack else {
+        eprintln!("[create] the Packager at {pos:?} could not make a package for an order");
+        return true;
+    };
+    if let Some(packager) = storage.packagers.get_mut(&pos) {
+        packager.enqueue(stack);
+    }
+    true
+}
+
 /// `attemptToSend(null)`
 fn send(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, pos: Pos) {
     let Some(facing) = st.storage.packagers.get(&pos).filter(|p| p.idle()).map(|p| p.facing) else { return };
@@ -172,13 +223,7 @@ fn send(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, pos: P
     else {
         return;
     };
-    let packed = packager::pack(&mut target, |stack| {
-        match item_names.get(&stack.payload.item()).map(String::as_str) {
-            Some(id) if packages::is_package(id) => Kind::Package,
-            Some(id) if id.ends_with("shulker_box") => Kind::Bulky,
-            _ => Kind::Normal,
-        }
-    });
+    let packed = packager::pack(&mut target, |stack| kind(item_names, stack));
     target.finish();
     let package = match packed {
         None => return,
@@ -199,7 +244,8 @@ fn send(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, pos: P
 
 #[derive(Default)]
 pub struct PackagerWrites {
-    powered: Vec<(Pos, bool)>,
+    /// Its state's property, and what that becomes.
+    states: Vec<(Pos, &'static str, bool)>,
     sounds: Vec<(Pos, Sound)>,
     comparators: Vec<Pos>,
 }
@@ -212,26 +258,34 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, wr
     let all: Vec<Pos> = st.storage.packagers.keys().copied().collect();
     for pos in all {
         let powered = level.has_neighbor_signal(&*host, pos);
+        // `recheckIfLinksPresent`
+        let linked = st.stock.link_on(pos).is_some();
         let Some(packager) = st.storage.packagers.get_mut(&pos) else { continue };
+        if std::mem::replace(&mut packager.linked, linked) != linked {
+            writes.states.push((pos, "linked", linked));
+        }
         writes.sounds.extend(packager.tick().map(|s| (pos, s)));
         let changed = packager.powered != powered;
         if changed {
             packager.powered = powered;
-            writes.powered.push((pos, powered));
+            writes.states.push((pos, "powered", powered));
         }
         let again = packager.lazy_tick();
         // `activate`
         if changed && powered {
             packager.active = true;
+            if linked {
+                continue;
+            }
             send(host, level, st, pos);
             if let Some(p) = st.storage.packagers.get_mut(&pos).filter(|p| p.cooldown <= 0) {
                 p.cooldown = 40;
             }
-        } else if again {
+        } else if again && !linked {
             send(host, level, st, pos);
         }
     }
-    let Ok(mut signals) = SIGNALS.lock() else { return };
+    let mut signals = SIGNALS.lock();
     let signals = signals.get_or_insert_default();
     signals.retain(|pos, _| st.storage.packagers.contains_key(pos));
     for (&pos, packager) in &st.storage.packagers {
@@ -243,9 +297,9 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, wr
 }
 
 pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: PackagerWrites) {
-    for (pos, powered) in writes.powered {
+    for (pos, key, on) in writes.states {
         if let Some(state) = block_string(host, level, pos).filter(|s| s.starts_with(ID)) {
-            let new = crate::replace_prop_in_state_str(&state, "powered", if powered { "true" } else { "false" });
+            let new = crate::replace_prop_in_state_str(&state, key, if on { "true" } else { "false" });
             crate::belt_hooks::set_state(host, level, pos, &new);
         }
     }

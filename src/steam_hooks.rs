@@ -495,7 +495,7 @@ pub fn slot_active(steam: &Steam, kinetics: &KineticWorld, pos: Pos) -> bool {
 
 /// The engine whose value box is under the crosshair: where, `out`, `facing` and the side.
 pub fn aimed_slot(host: &dyn ClientHost) -> Option<(Pos, Dir, Dir, Dir)> {
-    let CrosshairTarget::Block { pos, hit, state, .. } = host.crosshair_target()? else {
+    let CrosshairTarget::Block { pos, hit, state, .. } = crate::contraptions::crosshair(host)? else {
         return None;
     };
     let text = host.block_state_string(state).filter(|s| id_of(s) == ID)?;

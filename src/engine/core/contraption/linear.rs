@@ -87,6 +87,14 @@ impl LinearActuator {
         })
     }
 
+    pub fn initial(&self) -> u32 {
+        self.initial
+    }
+
+    pub fn limit(&self) -> u32 {
+        self.limit
+    }
+
     pub fn offset(&self) -> f32 {
         self.offset
     }

@@ -75,7 +75,10 @@ pub fn is_kinetic_block(id: &str) -> bool {
             | "create:adjustable_chain_gearshift"
             | "create:mechanical_piston"
             | "create:sticky_mechanical_piston"
+            | "create:rope_pulley"
             | "create:mechanical_bearing"
+            | "create:gantry_shaft"
+            | "create:gantry_carriage"
             | "create:powered_shaft"
             | "create:windmill_bearing"
             | crate::boards::ID
@@ -340,7 +343,9 @@ impl KineticRecord {
                 facing: self.facing.opposite().vector(),
                 impact: 2.0,
             },
-            "create:mechanical_piston" | "create:sticky_mechanical_piston" => Kind::LinearActuator,
+            "create:mechanical_piston" | "create:sticky_mechanical_piston" | "create:rope_pulley" => Kind::LinearActuator,
+            "create:gantry_shaft" => Kind::GantryShaft { facing: self.facing, powered: self.powered },
+            "create:gantry_carriage" => Kind::GantryCarriage { facing: self.facing },
             _ => Kind::Shaft,
         };
         let axis = match self.block_id.as_str() {
@@ -449,6 +454,7 @@ impl KineticWorld {
                 "create:mechanical_piston"
                 | "create:sticky_mechanical_piston"
                 | "create:deployer"
+                | "create:gantry_carriage"
                 | "create:fluid_valve"
                 | "create:stressometer"
                 | "create:speedometer" => directional_axis(facing, along_first),
