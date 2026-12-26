@@ -133,7 +133,7 @@ pub fn tick(
         let stock = crate::stock_hooks::fresh_summary(host, level, st, freq);
         let Some((send, any)) = check(&order.items, &stock, partial) else { continue };
         if send {
-            crate::stock_hooks::request(host, level, st, freq, &order.items, &order.address, BUSY, flashes);
+            crate::stock_hooks::request(host, level, st, freq, (&order.items, &[]), &order.address, BUSY, flashes);
             if let Some(requester) = st.stock.requesters.get_mut(&pos) {
                 requester.success = true;
             }

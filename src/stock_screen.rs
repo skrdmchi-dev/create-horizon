@@ -1,13 +1,14 @@
 //! `StockKeeperRequestScreen` from Create 6.0.10: orders items from a network of Stock Links.
 use mod_api::{
     GuiEntity, GuiEntityLook, GuiEntityView,
-    ClientHost, DrawContext, ItemResource, ItemStack, ScreenRenderPostEvent, ScreenView, SoundPlay, Text,
+    ClientHost, DrawContext, ItemKey, ItemResource, ItemStack, ScreenRenderPostEvent, ScreenView, SoundPlay, Text,
     TooltipElement, text::TextStyle,
 };
 
 use crate::engine::kinetics::Pos;
 use crate::engine::transport::Stack;
 use crate::state;
+use crate::craftables::{Craftable, Orders};
 use crate::stock::{INF, Summary};
 use crate::requester::{self, Order};
 use crate::stock_hooks::{Ask, burner_beside};
@@ -110,6 +111,44 @@ enum Slot {
     /// In which category, and which of its items.
     Stock(usize, usize),
     Order(usize),
+    Recipe(usize),
+}
+
+/// A recipe, with the items each ingredient can be.
+type Recipe = Craftable<ItemStack, Vec<ItemKey>>;
+
+/// What the "+" of the recipe viewer hands over.
+pub struct Chosen {
+    pub id: String,
+    pub output: Option<ItemStack>,
+    pub makes: u32,
+    pub ingredients: Vec<Vec<ItemKey>>,
+    /// For crafting recipes, the crafter each ingredient belongs in.
+    pub cells: Option<Vec<usize>>,
+    pub max: bool,
+}
+
+/// `convertRecipeToPackageOrderContext`: narrow recipes move towards the middle of the grid.
+/// `used` are the cells the recipe viewer puts the ingredients in.
+pub fn crafter_cells(used: &[usize], shapeless: bool) -> Vec<usize> {
+    let count = used.len();
+    let (w, h) = if shapeless {
+        (count.min(3), (count / 3 + 1).min(3))
+    } else {
+        let most = |by: fn(usize) -> usize| used.iter().map(|c| by(*c)).max().map_or(0, |m| m + 1);
+        (most(|c| c % 3), most(|c| c / 3))
+    };
+    let at = |x: usize, y: usize| (y + usize::from(h == 1)) * 3 + x + usize::from(w == 1);
+    if shapeless {
+        (0..count).map(|i| at(i % w, i / w)).collect()
+    } else {
+        used.iter().map(|c| at(c % 3, c / 3)).collect()
+    }
+}
+
+/// `Ingredient.test`
+fn serves(ingredient: &Vec<ItemKey>, item: &ItemStack) -> bool {
+    ingredient.contains(&item.item())
 }
 
 /// `CategoryEntry` and its `displayedItems`.
@@ -155,6 +194,8 @@ pub struct Ui {
     /// Whether the categories have headers.
     headers: bool,
     order: Vec<Stack<ItemStack>>,
+    /// `recipesToOrder`
+    recipes: Vec<Recipe>,
     /// `forcedEntries`: what to show at most until the stock updates.
     forced: Vec<(ItemStack, u32)>,
     search: Field,
@@ -241,6 +282,7 @@ impl Ui {
             shown: Vec::new(),
             headers: false,
             order: Vec::new(),
+            recipes: Vec::new(),
             forced: Vec::new(),
             search: Field::new(String::new(), 50),
             address: Field::new(address, 25),
@@ -280,6 +322,24 @@ impl Ui {
         }
         order.retain(|e| e.count > 0);
         self.order = order;
+        self.recount();
+    }
+
+    /// `updateCraftableAmounts`: whether only what the recipes need is ordered.
+    fn recount(&mut self) -> bool {
+        Orders { order: &mut self.order, test: &serves }.update(&mut self.recipes)
+    }
+
+    /// `requestCraftable`
+    fn change_recipe(&mut self, at: usize, by: i64) {
+        if let Some(stock) = &self.stock {
+            Orders { order: &mut self.order, test: &serves }.change(&mut self.recipes, at, by, stock, COLS);
+        }
+    }
+
+    /// Where the first recipe is drawn.
+    fn recipes_at(&self, place: Place) -> [f32; 2] {
+        [place.x + ((WIDTH - CELL * self.recipes.len() as f32) / 2.0).trunc() + 1.0, place.order_y() - 31.0]
     }
 
     fn ordered(&self, item: &ItemStack) -> Option<usize> {
@@ -333,6 +393,13 @@ impl Ui {
         if y >= place.order_y() && y < place.order_y() + CELL {
             return (col < self.order.len()).then_some(Slot::Order(col));
         }
+        let [recipes_x, recipes_y] = self.recipes_at(place);
+        if y >= recipes_y && y < recipes_y + CELL {
+            let col = ((x - recipes_x) / CELL).floor();
+            if col >= 0.0 && (col as usize) < self.recipes.len() {
+                return Some(Slot::Recipe(col as usize));
+            }
+        }
         if y < place.y + 16.0 || y > place.y + place.height - 80.0 || !self.settled() {
             return None;
         }
@@ -352,6 +419,7 @@ impl Ui {
     fn entry(&self, slot: Slot) -> Option<&Stack<ItemStack>> {
         match slot {
             Slot::Order(i) => self.order.get(i),
+            Slot::Recipe(i) => self.recipes.get(i).map(|r| &r.output),
             Slot::Stock(c, i) => self.stock.as_ref()?.entries.get(*self.shown.get(c)?.items.get(i)?),
         }
     }
@@ -418,6 +486,12 @@ impl Ui {
             .map(|((item, n), o)| (item, n.saturating_sub(o.count)))
             .collect();
         self.success_ticks = 1;
+        let mut crafts = Vec::new();
+        if !self.recipes.is_empty() && self.recount() {
+            let crafting: Vec<Recipe> = self.recipes.iter().filter(|r| !r.cells.is_empty()).cloned().collect();
+            crafts = Orders { order: &mut self.order, test: &serves }.crafts(&crafting);
+        }
+        self.recipes.clear();
         let items = std::mem::take(&mut self.order);
         if let Some((_, player)) = self.program {
             // `closeContainer`
@@ -425,11 +499,19 @@ impl Ui {
             let order = Order { items, address: self.address.text.clone() };
             return Some(Ask::Program { ticker: self.ticker, player, order });
         }
-        Some(Ask::Order { ticker: self.ticker, player: self.player, items, address: self.address.text.clone() })
+        Some(Ask::Order { ticker: self.ticker, player: self.player, items, crafts, address: self.address.text.clone() })
     }
 
     /// Changes how much of the item in `slot` is ordered, by `by`. The sounds that makes.
     fn change(&mut self, slot: Slot, by: i64, scrolling: bool) -> Vec<(&'static str, f32, f32)> {
+        if let Slot::Recipe(i) = slot {
+            if by < 0 && !scrolling && self.recipes[i].output.count == 0 {
+                self.recipes.remove(i);
+            } else {
+                self.change_recipe(i, by);
+            }
+            return Vec::new();
+        }
         let Some(entry) = self.entry(slot).cloned() else { return Vec::new() };
         let mut sounds = Vec::new();
         let at = match self.ordered(&entry.payload) {
@@ -446,6 +528,7 @@ impl Ui {
         let count = if by < 0 { current + by } else { current + by.min(i64::from(self.in_stock(&entry.payload)) - current) };
         if count <= 0 {
             self.order.remove(at);
+            self.recount();
             if by < 0 {
                 sounds.push(("minecraft:block.wool.step", 0.75, 1.8));
                 sounds.push(("minecraft:block.bamboo_wood.step", 0.75, 1.8));
@@ -453,6 +536,7 @@ impl Ui {
             return sounds;
         }
         self.order[at].count = count as u32;
+        self.recount();
         if scrolling && count != current && current != 0 {
             sounds.push(("create:scroll_value", 0.25, 1.2));
         }
@@ -531,8 +615,78 @@ pub fn open(host: &dyn ClientHost, pos: Pos) -> bool {
 fn finish(st: &mut CreateState) {
     if let Some(ui) = st.stock_ui.take() {
         st.stock.asks.push(Ask::Hide { ticker: ui.ticker, player: ui.player, hidden: ui.hidden });
-        st.stock.asks.push(Ask::Order { ticker: ui.ticker, player: ui.player, items: Vec::new(), address: ui.address.text });
+        st.stock.asks.push(Ask::Order { ticker: ui.ticker, player: ui.player, items: Vec::new(), crafts: Vec::new(), address: ui.address.text });
     }
+}
+
+/// Whether the recipe viewer belongs beside the open window.
+pub fn is_shown(host: &dyn ClientHost) -> bool {
+    state().lock().is_ok_and(|st| is_open(host, &st))
+}
+
+/// The window as the recipe viewer sees it, and whether one of its own boxes has the keys.
+pub fn beside<'a>(host: &dyn ClientHost, screen: &ScreenView<'a>) -> Option<(ScreenView<'a>, bool)> {
+    let st = state().lock().ok()?;
+    let ui = st.stock_ui.as_ref().filter(|_| is_open(host, &st))?;
+    let place = Place::new([screen.rect[2], screen.rect[3]]);
+    let mut view = screen.clone();
+    view.id = "inventory";
+    view.menu = Some(crate::jei::STOCK_KEEPER);
+    view.rect = [place.x, place.y, WIDTH, place.height];
+    Some((view, ui.focus != Focus::None))
+}
+
+/// The recipe viewer took a click.
+pub fn unfocus(host: &dyn ClientHost) {
+    with_ui(host, |ui, _| ui.focus = Focus::None);
+}
+
+/// `getHoveredIngredient`
+pub fn hovered_item(host: &dyn ClientHost, mouse: [f32; 2]) -> Option<ItemKey> {
+    let scale = host.gui_scale()?.max(1) as f32;
+    let window = host.window_size()?.map(|v| (v as f32 / scale).ceil());
+    with_ui(host, |ui, _| {
+        let slot = ui.hovered(Place::new(window), mouse)?;
+        ui.entry(slot).map(|e| e.payload.item())
+    })?
+}
+
+/// What the network has.
+pub fn stocked() -> Vec<(ItemKey, u32)> {
+    let Ok(st) = state().lock() else { return Vec::new() };
+    let stock = st.stock_ui.as_ref().and_then(|ui| ui.stock.as_ref());
+    stock.into_iter().flat_map(|s| &s.entries).map(|e| (e.payload.item(), e.count)).collect()
+}
+
+/// Why this recipe can't be ordered now, as a key.
+pub fn refuses(id: &str) -> Option<&'static str> {
+    let st = state().lock().ok()?;
+    let ui = st.stock_ui.as_ref()?;
+    if ui.recipes.iter().any(|r| r.id == id) {
+        return Some("create.gui.stock_keeper.already_ordering_recipe");
+    }
+    (ui.order.len() >= COLS).then_some("create.gui.stock_keeper.slots_full")
+}
+
+/// `StockKeeperTransferHandler.transferRecipe`
+pub fn add_recipe(host: &dyn ClientHost, chosen: Chosen) {
+    if refuses(&chosen.id).is_some() {
+        return;
+    }
+    with_ui(host, |ui, _| {
+        let Some(output) = chosen.output else { return };
+        let maximum = host.max_stack_size(output.item()).unwrap_or(64);
+        ui.recipes.push(Craftable {
+            output: Stack { payload: output, count: 0, maximum },
+            makes: chosen.makes,
+            id: chosen.id,
+            ingredients: chosen.ingredients,
+            cells: chosen.cells.unwrap_or_default(),
+        });
+        ui.search = Field::new(String::new(), ui.search.limit);
+        ui.refresh = true;
+        ui.change_recipe(ui.recipes.len() - 1, if chosen.max { i64::from(maximum) } else { 1 });
+    });
 }
 
 pub fn client_tick(host: &mut dyn ClientHost) {
@@ -608,8 +762,8 @@ pub fn centred(draw: &mut dyn DrawContext, text: &str, x: f32, y: f32, color: u3
     draw.text(text, [x - half, y], color, false);
 }
 
-fn draw_entry(draw: &mut dyn DrawContext, stack: &Stack<ItemStack>, count: u32, [x, y]: [f32; 2], hovered: bool) {
-    if count == 0 {
+fn draw_entry(draw: &mut dyn DrawContext, stack: &Stack<ItemStack>, count: u32, [x, y]: [f32; 2], hovered: bool, recipe: bool) {
+    if count == 0 && !recipe {
         return;
     }
     let scale = if hovered { 1.075 } else { 1.0 };
@@ -617,7 +771,7 @@ fn draw_entry(draw: &mut dyn DrawContext, stack: &Stack<ItemStack>, count: u32, 
     let at = |v: f32| v + 1.0 + 9.0 - 9.0 * scale;
     draw.item_stack(&stack.payload, [at(x), at(y)], 16.0 * scale);
     draw.gui_draw_item_decorations_with(&stack.payload, [x + 1.0, y + 1.0], Some(""));
-    if count < 2 {
+    if count < 2 && !recipe {
         return;
     }
     let text = count_text(count);
@@ -706,7 +860,7 @@ pub fn screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPostEve
 
     for (i, entry) in ui.order.iter().enumerate() {
         let at = [items_x + i as f32 * CELL, order_y];
-        draw_entry(draw, entry, entry.count, at, hovered == Some(Slot::Order(i)));
+        draw_entry(draw, entry, entry.count, at, hovered == Some(Slot::Order(i)), false);
     }
 
     let sent = ui.order.is_empty() && ui.success_ticks > 0;
@@ -798,7 +952,7 @@ pub fn screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPostEve
         }
         let at = [items_x + (i % COLS) as f32 * CELL, top];
         image(draw, [32.0, 200.0, 18.0, 18.0], at[0], at[1]);
-        draw_entry(draw, entry, count, at, hovered == Some(slot));
+        draw_entry(draw, entry, count, at, hovered == Some(slot), false);
     }
     if ui.admin {
         let u = if ui.locked { 16.0 } else { 32.0 };
@@ -818,10 +972,34 @@ pub fn screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPostEve
         image(draw, [219.0, 207.0, 5.0, 5.0], at[0], at[1] + size - 5.0);
     }
 
+    if !ui.recipes.is_empty() {
+        let [left, top] = ui.recipes_at(place);
+        image(draw, [28.0, 220.0, 10.0, 25.0], left - 3.0, top - 3.0);
+        let middle = (ui.recipes.len() - 1) * 5 + 1;
+        for i in 0..middle {
+            image(draw, [38.0, 220.0, 4.0, 25.0], left + 7.0 + 4.0 * i as f32, top - 3.0);
+        }
+        image(draw, [42.0, 220.0, 10.0, 25.0], left + 7.0 + 4.0 * middle as f32, top - 3.0);
+        for (i, recipe) in ui.recipes.iter().enumerate() {
+            let at = [left + CELL * i as f32, top];
+            draw_entry(draw, &recipe.output, recipe.output.count, at, hovered == Some(Slot::Recipe(i)), true);
+        }
+    }
+
+    if crate::jei::is_viewing() {
+        return;
+    }
     if let Some(stack) = hovered.and_then(|slot| ui.entry(slot)).map(|e| e.payload.clone()) {
+        let recipe = matches!(hovered, Some(Slot::Recipe(_)));
         // The game asks every mod for tooltip lines, this one too: not while the state is locked.
         drop(st);
-        let _ = draw.gui_tooltip(&tooltip(host, &stack), mouse);
+        let mut lines = tooltip(host, &stack);
+        if let Some(name) = lines.first_mut().filter(|_| recipe) {
+            let craft = words(host, "craft", "Craft %1$s");
+            let (before, after) = craft.split_once("%1$s").unwrap_or((&craft, ""));
+            *name = Text::literal(before.to_owned()).append(name.clone()).append(Text::literal(after.to_owned()));
+        }
+        let _ = draw.gui_tooltip(&lines, mouse);
     } else if ui.admin && scroll < 1.0 && inside(mouse, lock(place)) {
         let (key, plain) =
             if ui.locked { ("network_locked", "Network is locked") } else { ("network_open", "Network is open") };
@@ -937,7 +1115,7 @@ pub fn screen_scrolled(host: &dyn ClientHost, screen: &ScreenView<'_>, by: f32, 
     let sounds = with_ui(host, |ui, _| {
         let max = ui.max_scroll(place);
         match ui.hovered(place, screen.mouse) {
-            Some(slot) if matches!(slot, Slot::Order(_)) || shift || max == 0.0 => {
+            Some(slot) if matches!(slot, Slot::Order(_) | Slot::Recipe(_)) || shift || max == 0.0 => {
                 ui.change(slot, steps as i64 * if control { 10 } else { 1 }, true)
             }
             _ => {

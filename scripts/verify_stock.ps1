@@ -5,13 +5,15 @@
 param(
     [Parameter(Mandatory)][string]$Build,
     [string]$Tag = "after",
-    [ValidateSet("", "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes", "categories")][string]$Part = "",
+    [ValidateSet("", "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes", "categories", "crafting")][string]$Part = "",
+    # Where the "+" of the recipe is, for the part "crafting".
+    [int[]]$Plus = @(),
     [string]$Version = "nightly-2026-12-20-c666da0"
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "stock-verify\$Tag"
-$parts = "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes", "categories"
+$parts = "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes", "categories", "crafting"
 if (-not $Part) {
     $children = foreach ($p in $parts) {
         Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $Build -Tag $Tag -Part $p"
@@ -433,6 +435,22 @@ try {
         $script:x = [math]::Truncate(($w - 192) / 2); $script:y = [math]::Truncate(($h - 131) / 2)
         Do-Ctl command "clear @s"; Click 8.5 120.5 3.6; Do-Ctl wait 10; Tap 170 33; Shot "11_deleted"; Tap 176 115; Do-Ctl wait 10; Carries "a deleted category gives its filter back" "Food"
         Do-Ctl command "clear @s"; Do-Ctl command "setblock 8 120 3 air destroy"; Do-Ctl wait 4; Has "the other drops with the ticker" "entity @e[type=item,nbt={Item:{id:'create:filter'}}]"
+    }
+    if ($Part -eq "crafting") {
+        # Iron swords, asked for with the "+" of the recipe viewer.
+        Store 2 2 @("minecraft:iron_ingot 40", "minecraft:stick 10", "minecraft:iron_sword", "minecraft:wheat 20")
+        Hold "create:stock_link" 1; Stand 4.0 121 5.0; Shot "00_size"; Screen-Size; Aim 2 121 2 south
+        Hold "create:stock_ticker" 1; Aim 2 121 3 south; Stand 7.0 120 5.5; Aim 8 119 3 up; Do-Ctl setblock 9 120 3 "create:blaze_burner[blaze=smouldering,facing=south]"; Do-Ctl wait 10
+        Do-Ctl command "clear @s"; Do-Ctl select 1; Stand 8.5 120 6.5; Click 9.5 120.5 3.9; Do-Ctl wait 45; Shot "01_beside"
+        $rest = ($h - 10 - 116) % 20; $tall = [math]::Min($h - 10 - $rest, 456); $x = [math]::Floor(($w - 226) / 2); $y = [math]::Floor(($h - $tall) / 2)
+        # Most first: iron, wheat, sticks, the sword.
+        Do-Ctl scroll-at ($x + 24 + 60 + 9) ($y + 46) 1; Do-Ctl wait 3; Do-Ctl key r tap; Do-Ctl wait 15; Shot "02_recipe"
+        if ($plus) { Do-Ctl scroll-at $plus[0] $plus[1] 0.01; Do-Ctl wait 3; Shot "03_plus"; Do-Ctl click-at $plus[0] $plus[1]; Do-Ctl wait 10; Shot "04_ordered" }
+        $rx = $x + 113 - 10 + 10; $ry = $y + $tall - 72 - 31 + 9
+        Do-Ctl click-at $rx $ry; Do-Ctl click-at $rx $ry; Do-Ctl wait 3; Shot "05_three"
+        Do-Ctl click-at ($x + 40) ($y + $tall - 31); Do-Ctl type "Main Base"; Do-Ctl wait 3; Do-Ctl click-at ($x + 180) ($y + $tall - 30); Do-Ctl wait 40; Shot "06_sent"; Do-Ctl key esc tap; Do-Ctl wait 5
+        Holds "six iron and three sticks left" '"count":34,"item":"minecraft:iron_ingot".*"count":7,"item":"minecraft:stick"' 2 120 2
+        Stand 4.0 121 5.0; Click 2.5 122.0 2.5; Do-Ctl wait 4; Carries "the package knows the recipe" "ordered_crafts.*count.*iron_ingot"; Add-Content $log ((Ctl inventory).Trim())
     }
 }
 catch { Note "FAILED: $_" }

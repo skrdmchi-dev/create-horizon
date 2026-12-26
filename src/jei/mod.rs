@@ -33,6 +33,7 @@ mod search;
 mod sort;
 mod subtypes;
 mod transfer;
+pub use transfer::STOCK_KEEPER;
 
 use index::{Disp, Entry, RecipeIndex};
 use bookmarks::{Bookmarks, Mark, RecipeMark};
@@ -232,6 +233,8 @@ enum Out {
     Notice(&'static str, Vec<String>, bool),
     /// The "+" on a crafting recipe: the game's own viewer transfer by recipe id.
     Transfer { recipe: String, max: bool },
+    /// The "+" at the Stock Keeper: what the recipe needs is ordered.
+    Order(crate::stock_screen::Chosen),
     /// The "+" on a one-input recipe (furnaces, stonecutter): container clicks.
     SingleInput { target: Target, alts: Vec<ItemKey>, max: bool },
     /// 0.4.1: open the chat box with this text (Share Item to Chat).
@@ -1079,6 +1082,9 @@ impl State {
         match self.hit_at(mouse) {
             Some(Hit::Stack(d)) | Some(Hit::Catalyst(d, _)) | Some(Hit::RecipeOutput(d, _)) | Some(Hit::Bookmark(d, _, _)) => Some(Subject::of(&d)),
             Some(_) => None,
+            None if self.view.is_none() && self.target == Some(Target::StockKeeper) => {
+                crate::stock_screen::hovered_item(host, mouse).map(Subject::plain)
+            }
             None if self.view.is_none() => host.screen_hovered_item().map(Subject::plain),
             None => None,
         }
@@ -1148,7 +1154,18 @@ impl State {
         if !transfer::recipe_transferable(target, rec.transfer, rec.server_recipe) || !self.transfer_accepts(target, uid, &cells) {
             return;
         }
-        let out = if transfer::single_input_slots(target).is_some() {
+        let out = if target == Target::StockKeeper {
+            let Some(made) = rec.outputs.first().and_then(|o| o.first()) else { return };
+            let ingredient = |i: usize| rec.inputs[i].iter().map(|d| d.key).collect();
+            Out::Order(crate::stock_screen::Chosen {
+                id: rec.id.clone(),
+                output: made.stack.clone().or_else(|| ItemStack::new(made.key, 1)),
+                makes: made.count.max(1),
+                ingredients: cells.iter().map(|i| ingredient(*i)).collect(),
+                cells: (uid == "minecraft:crafting").then(|| crate::stock_screen::crafter_cells(&cells, rec.shape.shapeless)),
+                max,
+            })
+        } else if transfer::single_input_slots(target).is_some() {
             let alts = rec.inputs.first().map(|a| a.iter().map(|d| d.key).collect()).unwrap_or_default();
             Out::SingleInput { target, alts, max }
         } else {
@@ -1537,7 +1554,7 @@ impl State {
             let view_panel = self.frame.as_ref().map(recipe_panel);
             let panel = view_panel.unwrap_or_else(|| Rect::from_array(screen.rect));
             let published = self.published.clone();
-            let exclusions: Vec<Rect> = if view_panel.is_some() {
+            let exclusions: Vec<Rect> = if view_panel.is_some() || self.target == Some(Target::StockKeeper) {
                 Vec::new()
             } else {
                 let raw: Vec<Rect> = host.screen_exclusion().into_iter().filter(|a| !published.iter().any(|p| p == a)).map(Rect::from_array).collect();
@@ -2475,7 +2492,8 @@ impl State {
             let too_large = handled && !self.target.is_some_and(|t| self.transfer_accepts(t, cat_uid, &cells));
             let keys_of: Vec<Vec<ItemKey>> = rec.inputs.iter().map(|a| a.iter().map(|d| d.key).collect()).collect();
             let lacking = if handled && !too_large && !matches!(self.target, Some(Target::Custom(_))) { transfer::missing(&keys_of, &avail) } else { Vec::new() };
-            let can_move = handled && !too_large && lacking.is_empty();
+            let refused = self.target.filter(|t| *t == Target::StockKeeper).and_then(|_| crate::stock_screen::refuses(&rec.id));
+            let can_move = handled && !too_large && lacking.is_empty() && refused.is_none();
             let mut button = 0;
             let over_slot = self.hits.iter().rev().take(rec.inputs.len() + rec.outputs.len()).any(|(r, h)| r.contains(mouse) && matches!(h, Hit::Stack(_) | Hit::RecipeOutput(..)));
             // JEI shows what is missing while the pointer is on the recipe (not on a slot).
@@ -2497,8 +2515,12 @@ impl State {
                     let mut lines = Vec::new();
                     if too_large {
                         lines.push(styled(tr(host, "jei.tooltip.error.recipe.transfer.too.large.player.inventory", &[]), "red", false));
+                    } else if let Some(why) = refused {
+                        lines.push(Text::literal(tr(host, why, &[])));
                     } else if !lacking.is_empty() {
-                        lines.push(styled(tr(host, "jei_horizon.transfer.missing", &[]), "red", false));
+                        let ordering = self.target == Some(Target::StockKeeper);
+                        let why = if ordering { "create.gui.stock_keeper.not_in_stock" } else { "jei_horizon.transfer.missing" };
+                        lines.push(styled(tr(host, why, &[]), "red", false));
                         for &i in &lacking {
                             if let Some(pos) = lay.inputs.get(i) {
                                 let inset = if pos.big { 5.0 } else { 1.0 };
@@ -3365,6 +3387,7 @@ fn client_tick(host: &mut dyn ClientHost) {
         match out {
             Out::Notice(key, args, error) => notice(host, key, &args, error),
             Out::Transfer { recipe, max } => host.transfer_recipe_id(&recipe, max),
+            Out::Order(chosen) => crate::stock_screen::add_recipe(&*host, chosen),
             Out::SingleInput { target, alts, max } => single_input_transfer(host, target, &alts, max),
             Out::GiveToSlot { req, fallback_command } => give_to_slot(host, req, fallback_command),
             Out::Chat(text) => {
@@ -3527,6 +3550,9 @@ fn slot_place(host: &dyn ServerHost, player: PlayerRef, req: &CheatSlotRequest, 
 /// What the local player has for a recipe: the main inventory, plus what already sits in the
 /// target's grid or input slot (the transfer takes it back first).
 fn available_items(host: &dyn ClientHost, target: Target) -> Vec<(ItemKey, u32)> {
+    if target == Target::StockKeeper {
+        return crate::stock_screen::stocked();
+    }
     let mut avail = Vec::new();
     let Some(player) = host.local_player() else { return avail };
     for s in player.inventory(host).unwrap_or_default() {
@@ -3665,6 +3691,49 @@ pub fn screen_render_foreground(host: &dyn ClientHost, event: &mut ScreenRenderF
         return;
     }
     with_state(|s| if s.view.is_none() && !s.press.as_ref().is_some_and(|p| p.dragging) { s.draw(host, &mut *event.draw, event.screen) });
+}
+
+/// Create's Stock Keeper is a window of this mod's own, with the list beside it. `view` describes
+/// its panel. Drawn after it.
+pub fn beside_render(host: &dyn ClientHost, draw: &mut dyn DrawContext, view: &ScreenView<'_>) {
+    if on() {
+        with_state(|s| s.draw(host, draw, view));
+    }
+}
+
+/// `typing`: one of the window's own boxes has the keys.
+pub fn beside_key(host: &dyn ClientHost, view: &ScreenView<'_>, key: &str, modifiers: u32, typing: bool) -> bool {
+    on() && with_state(|s| (!typing || s.view.is_some() || s.search_focused) && s.on_key(host, view, key, modifiers)) == Some(true)
+}
+
+pub fn beside_char(c: char) -> bool {
+    on() && with_state(|s| {
+        if s.search_focused && !c.is_control() && s.search.chars().count() < 128 {
+            s.search.push(c);
+        }
+        s.search_focused || s.view.is_some()
+    }) == Some(true)
+}
+
+pub fn beside_click(host: &dyn ClientHost, mouse: [f32; 2], button: i32, modifiers: u32) -> bool {
+    on() && with_state(|s| s.on_click(host, mouse, button, modifiers)) == Some(true)
+}
+
+pub fn beside_drag(mouse: [f32; 2]) -> bool {
+    on() && with_state(|s| s.on_drag(mouse)) == Some(true)
+}
+
+pub fn beside_release(host: &dyn ClientHost, mouse: [f32; 2], button: i32) -> bool {
+    on() && with_state(|s| s.on_release(host, mouse, button)) == Some(true)
+}
+
+pub fn beside_scroll(mouse: [f32; 2], dy: f64, shift: bool) -> bool {
+    on() && with_state(|s| s.on_scroll(mouse, dy, shift)) == Some(true)
+}
+
+/// Whether a recipe covers the screen.
+pub fn is_viewing() -> bool {
+    with_state(|s| s.view.is_some()) == Some(true)
 }
 
 /// The recipe view is modal: it draws over everything, the screen's tooltips included.

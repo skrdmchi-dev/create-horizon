@@ -745,7 +745,7 @@ pub fn check_out(host: &mut dyn ServerHost, level: LevelRef, ticker: Pos, player
             at.address.clone_from(&shopping.address);
         }
         let mut flashes = Vec::new();
-        stock_hooks::request(host, level, &mut st, shopping.network, &order, &shopping.address, BUSY, &mut flashes);
+        stock_hooks::request(host, level, &mut st, shopping.network, (&order, &[]), &shopping.address, BUSY, &mut flashes);
         stock_hooks::flash(&mut st, flashes, &mut sounds);
     }
     let _ = who.set_inventory_slot(host, hand, None);

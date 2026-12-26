@@ -12,7 +12,7 @@ use crate::engine::placement::Direction as Dir;
 use crate::engine::transport::Stack;
 use crate::funnel_hooks::{Target, dir_to_api};
 use crate::persistence::{child, get, put};
-use crate::stock::{self, Source, Summary};
+use crate::stock::{self, Craft, Source, Summary};
 use crate::tunnels::add;
 use crate::requester::{self, Order, Requester};
 use crate::{CreateState, packager_hooks, resolve_item_id, state};
@@ -135,7 +135,7 @@ pub enum Ask {
     /// `LogisticalStockRequestPacket`
     Stock { ticker: Pos },
     /// `PackageOrderRequestPacket`
-    Order { ticker: Pos, player: u128, items: Vec<Stack<ItemStack>>, address: String },
+    Order { ticker: Pos, player: u128, items: Vec<Stack<ItemStack>>, crafts: Vec<Craft<ItemStack>>, address: String },
     /// The same, for the Redstone Requester in the player's hand.
     Program { ticker: Pos, player: u128, order: Order },
     /// `RedstoneRequesterConfigurationPacket`
@@ -622,7 +622,7 @@ pub fn request(
     level: LevelRef,
     st: &mut CreateState,
     freq: u128,
-    order: &[Stack<ItemStack>],
+    (order, crafts): (&[Stack<ItemStack>], &[Craft<ItemStack>]),
     address: &str,
     busy: usize,
     flashes: &mut Vec<Pos>,
@@ -630,7 +630,7 @@ pub fn request(
     if order.is_empty() {
         return false;
     }
-    let Some(plan) = plan(host, level, st, freq, (order, &[]), address, None, busy) else { return false };
+    let Some(plan) = plan(host, level, st, freq, (order, crafts), address, None, busy) else { return false };
     send(host, level, st, plan, flashes);
     true
 }
@@ -663,7 +663,7 @@ pub fn plan(
     level: LevelRef,
     st: &mut CreateState,
     freq: u128,
-    (order, craft): (&[Stack<ItemStack>], &[Option<ItemStack>]),
+    (order, crafts): (&[Stack<ItemStack>], &[Craft<ItemStack>]),
     address: &str,
     except: Option<Pos>,
     busy: usize,
@@ -689,7 +689,7 @@ pub fn plan(
             group.swap_remove(n)
         })
         .collect();
-    let plan = stock::plan(order, craft, &sources, address, random_id() as i32);
+    let plan = stock::plan(order, crafts, &sources, address, random_id() as i32);
     let full = |p: &Pos| st.storage.packagers.get(p).is_none_or(|p| p.queue.len() >= busy);
     (!plan.iter().any(|(p, _)| full(p))).then_some(plan)
 }
@@ -764,7 +764,7 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, wr
                     ui.receive(summary);
                 }
             }
-            Ask::Order { ticker, player, items, address } => {
+            Ask::Order { ticker, player, items, crafts, address } => {
                 let Some(at) = st.stock.tickers.get_mut(&ticker) else { continue };
                 let freq = at.freq;
                 at.address.clone_from(&address);
@@ -774,7 +774,7 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, wr
                 writes.sounds.push((ticker, "create:stock_ticker_request", 1.0, 1.0));
                 st.awards.push((player, "stock_ticker"));
                 flashes.push(ticker);
-                request(host, level, st, freq, &items, &address, BUSY, &mut flashes);
+                request(host, level, st, freq, (&items, &crafts), &address, BUSY, &mut flashes);
             }
             Ask::Program { ticker, player, order } => {
                 let Some(at) = st.stock.tickers.get_mut(&ticker) else { continue };

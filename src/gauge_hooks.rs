@@ -817,10 +817,11 @@ fn request(
     if failed {
         return;
     }
+    let crafts = if craft.is_empty() { Vec::new() } else { vec![crate::stock::Craft { pattern: craft, count: 1 }] };
     let mut plans = Vec::new();
     for (network, order) in orders {
         // A busy Packager stops them all.
-        match stock_hooks::plan(host, level, st, network, (&order, &craft), &address, None, BUSY) {
+        match stock_hooks::plan(host, level, st, network, (&order, &crafts), &address, None, BUSY) {
             Some(plan) => plans.push(plan),
             None => return,
         }

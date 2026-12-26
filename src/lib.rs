@@ -72,6 +72,7 @@ mod links;
 mod link_screen;
 mod nixie;
 mod category_screen;
+mod craftables;
 mod filter_screen;
 mod filters;
 mod fixtures;
@@ -2401,6 +2402,11 @@ impl Hooks for CreateMod {
 
     fn screen_key_pressed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenKeyPressedPreEvent<'_>) -> Flow {
         let _in = dims::at(&*host);
+        if let Some((view, typing)) = stock_screen::beside(host, event.screen)
+            && jei::beside_key(host, &view, event.key, event.modifiers, typing)
+        {
+            return Flow::Cancel;
+        }
         if frogport_screen::screen_key(host, event.key)
             || gauge_screen::screen_key(host, event.key)
             || stock_screen::screen_key(host, event.key, event.modifiers) || gearshifts::screen_key(host, event.key)
@@ -2416,6 +2422,9 @@ impl Hooks for CreateMod {
 
     fn screen_char_typed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenCharTypedPreEvent<'_>) -> Flow {
         let _in = dims::at(&*host);
+        if stock_screen::is_shown(host) && jei::beside_char(event.c) {
+            return Flow::Cancel;
+        }
         if gauge_screen::screen_char(host, event.c) || frogport_screen::screen_char(host, event.c) || stock_screen::screen_char(host, event.c)
             || link_screen::screen_char(host, event.c)
             || filter_screen::screen_char(host, event.c)
@@ -2428,6 +2437,10 @@ impl Hooks for CreateMod {
 
     fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
         let _in = dims::at(&*host);
+        if stock_screen::is_shown(host) && jei::beside_click(host, event.screen.mouse, event.button, event.modifiers) {
+            stock_screen::unfocus(host);
+            return Flow::Cancel;
+        }
         if frogport_screen::screen_pressed(host, event.screen, event.button, event.modifiers)
             || gauge_screen::screen_pressed(host, event.screen, event.button, event.modifiers)
             || stock_screen::screen_pressed(host, event.screen, event.button, event.modifiers)
@@ -2444,6 +2457,9 @@ impl Hooks for CreateMod {
 
     fn screen_mouse_dragged_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenMouseDraggedPreEvent<'_>) -> Flow {
         let _in = dims::at(&*host);
+        if stock_screen::is_shown(host) && jei::beside_drag(event.screen.mouse) {
+            return Flow::Cancel;
+        }
         if stock_screen::screen_dragged(host, event.screen) {
             return Flow::Cancel;
         }
@@ -2971,6 +2987,9 @@ impl Hooks for CreateMod {
         threshold_screen::screen_render_post(host, event);
         link_screen::screen_render_post(host, event);
         stock_screen::screen_render_post(host, event);
+        if let Some((view, _)) = stock_screen::beside(host, event.screen) {
+            jei::beside_render(host, &mut *event.draw, &view);
+        }
         frogport_screen::screen_render_post(host, event);
         gauge_screen::screen_render_post(host, event);
         if host.mod_screen() != Some("create") {
@@ -2993,6 +3012,9 @@ impl Hooks for CreateMod {
         event: &mut ScreenMouseButtonReleasedPreEvent<'_>,
     ) -> Flow {
         let _in = dims::at(&*host);
+        if stock_screen::is_shown(host) && jei::beside_release(host, event.screen.mouse, event.button) {
+            return Flow::Cancel;
+        }
         if stock_screen::screen_released(host) {
             return Flow::Cancel;
         }
@@ -3036,6 +3058,9 @@ impl Hooks for CreateMod {
         let shift = host.is_key_down("key.keyboard.left.shift")
             || host.is_key_down("key.keyboard.right.shift");
         let control = host.is_key_down("key.keyboard.left.control");
+        if stock_screen::is_shown(host) && jei::beside_scroll(event.screen.mouse, dy, shift) {
+            return Flow::Cancel;
+        }
         if stock_screen::screen_scrolled(host, event.screen, dy as f32, shift, control)
             || gearshifts::screen_scrolled(host, event.screen, dy > 0.0, shift)
             || gauge_screen::screen_scrolled(host, event.screen, dy > 0.0, shift)
