@@ -205,13 +205,17 @@ try {
         Shot "4-dropped"
     }
     if ($Part -eq "hands") {
+        # In creative, where tracks underfoot are no matter.
         function Turn($z) {
+            Do-Ctl command "gamemode creative"; Hold "create:track" 64
+            Do-Ctl fill -2 120 $z 15 120 ($z + 14) minecraft:air; Do-Ctl wait 4; Do-Ctl command "kill @e[type=item]"
             Track xo 0 120 $z; Track zo 12 120 ($z + 12)
             At -2.5 120 ($z + 0.5) 0.5 120.1 ($z + 0.5); Use
             At 12.5 120 ($z + 9.5) 12.5 120.1 ($z + 12.5); Use
+            State "a turn at $z" "turn=true" 4 120 $z; State "its end" "turn=true" 12 120 ($z + 8)
         }
         # In creative nothing falls.
-        Turn 0; State "turn" "turn=true" 4 120 0
+        Turn 0
         At 4.5 120 -2 4.5 120.1 0.5; Do-Ctl mouse left click; Do-Ctl wait 10
         State "broken" "minecraft:air" 4 120 0; State "other end" "turn=false" 12 120 8
         Hasnt "nothing falls" "entity @e[type=item,nbt={Item:{id:'create:track'}},x=-2,y=118,z=-2,dx=18,dy=6,dz=18]"
@@ -227,8 +231,14 @@ try {
         State "let go" "turn=false" 12 120 28
         Hasnt "nothing falls there" "entity @e[type=item,nbt={Item:{id:'create:track'}},x=-2,y=118,z=18,dx=18,dy=6,dz=18]"
         Do-Ctl command "kill @e[type=item]"
+        # A wrench gives them to the player.
+        Turn 20; Do-Ctl command "gamemode survival"; Hold "create:wrench" 1; Do-Ctl command "clear @s create:track"
+        At 4.5 120 18 4.5 120.1 20.5; Do-Ctl key shift down; Do-Ctl wait 4; Use; Do-Ctl key shift up
+        Do-Ctl wait 10; State "wrenched" "minecraft:air" 4 120 20; State "wrenched, other end" "turn=false" 12 120 28
+        Has "given" "items entity @s container.* create:track"; Hasnt "none on the ground" "entity @e[type=item,nbt={Item:{id:'create:track'}},x=-2,y=118,z=18,dx=18,dy=6,dz=18]"
+        Shot "1b-wrenched"
         # Too few of them.
-        Hold "create:track" 5
+        Do-Ctl command "clear @s"; Hold "create:track" 5
         Track xo 20 120 0; Track xo 34 120 0
         At 17.5 120 0.5 20.5 120.1 0.5; Use
         At 31.5 120 0.5 34.5 120.1 0.5; Shot "2-too-few"; Use

@@ -41,6 +41,7 @@ const TURNING: &[&str] = &[
 const STILL: &[&str] = &[
     "large_water_wheel", "chain_conveyor", "nozzle", "mechanical_harvester", "mechanical_plough", "mechanical_roller", "andesite_casing",
     "brass_casing", "copper_casing", "shadow_steel_casing", "refined_radiance_casing", "railway_casing", "metal_girder",
+    "track",
 ];
 
 /// `WrenchableDirectionalBlock`: one step, and never past an axis.
@@ -231,6 +232,7 @@ pub fn click_server(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, old: &
     match click {
         Click::Nothing => false,
         Click::PickUp => {
+            crate::tracks::wrenched(host, level, pos, player);
             crate::funnel_hooks::dismantle(host, level, pos, player);
             true
         }

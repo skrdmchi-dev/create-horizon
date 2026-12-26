@@ -559,9 +559,33 @@ fn store(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, curves: Curves) {
     SERVER.lock().insert(pos, curves);
 }
 
+/// `TrackBlock.onSneakWrenched`: the player gets what its curves are made of.
+pub fn wrenched(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, player: u128) {
+    let Some(who) = host.player(player).filter(|p| p.is_creative(&*host) == Some(false)) else { return };
+    if block_string(&*host, level, pos).is_none_or(|t| id_of(&t) != ID || prop(&t, "turn") != Some("true")) {
+        return;
+    }
+    KEPT.lock().push(pos);
+    for curve in curves_at(&*host, level, pos) {
+        for (id, mut due) in [(ID, curve.tracks()), (GIRDER, curve.girders())] {
+            while due > 0 {
+                let some = due.min(64);
+                due -= some;
+                if let Some(stack) = make_stack(&*host, id, some as _) {
+                    let _ = who.give_stack(host, stack);
+                }
+            }
+        }
+    }
+}
+
 /// `removeInboundConnections` for the tracks that went, and `removeConnection` at the other end.
 pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
-    let gone = std::mem::take(&mut *GONE.lock());
+    let mut gone = std::mem::take(&mut *GONE.lock());
+    // The game tells nothing of a track that stays and only turns no more.
+    let known: Vec<Pos> = SERVER.lock().keys().copied().collect();
+    let straight = |pos: &Pos| block_string(&*host, level, *pos).is_some_and(|t| prop(&t, "turn") != Some("true"));
+    gone.extend(known.into_iter().filter(straight));
     let kept = std::mem::take(&mut *KEPT.lock());
     for pos in gone {
         let curves = SERVER.lock().remove(&pos).unwrap_or_default();
