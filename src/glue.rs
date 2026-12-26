@@ -169,8 +169,13 @@ fn status(key: &str, plain: &str, color: u32) -> Text {
 }
 
 fn holding(host: &dyn ClientHost) -> bool {
+    holds(host, ID)
+}
+
+/// Whether this client's player has `id` in the main hand.
+pub fn holds(host: &dyn ClientHost, id: &str) -> bool {
     let held = host.local_held_stack(Hand::Main).and_then(|s| resolve_item_id(host, s.item()));
-    held.as_deref() == Some(ID)
+    held.as_deref() == Some(id)
 }
 
 fn looking_at(host: &dyn ClientHost) -> Option<(Pos, Option<Dir>)> {
@@ -184,13 +189,13 @@ fn sneaking(host: &dyn ClientHost) -> bool {
     host.local_player().and_then(|p| p.entity().is_shift_key_down(host)).unwrap_or(false)
 }
 
-fn look(rotation: [f32; 2]) -> [f64; 3] {
+pub fn look(rotation: [f32; 2]) -> [f64; 3] {
     let [yaw, pitch] = rotation.map(|d| f64::from(d).to_radians());
     [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()]
 }
 
 /// `BLOCK_INTERACTION_RANGE`
-fn reach(host: &dyn Host, player: PlayerRef) -> f64 {
+pub fn reach(host: &dyn Host, player: PlayerRef) -> f64 {
     if player.is_creative(host).unwrap_or(false) { 5.0 } else { 4.5 }
 }
 

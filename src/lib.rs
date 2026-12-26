@@ -2416,6 +2416,11 @@ impl Hooks for CreateMod {
             event.cancelled = true;
             return Flow::Cancel;
         }
+        if event.hand == Hand::Main && event.key == mod_api::InteractionKey::Use && seats::click_structure(host) {
+            event.cancelled = true;
+            event.swing_hand = false;
+            return Flow::Cancel;
+        }
         if package_entity::click(host, event) {
             event.cancelled = true;
             return Flow::Cancel;
@@ -2610,6 +2615,7 @@ impl Hooks for CreateMod {
         jei::client_tick_post(host, event);
         belt_hooks::carry_local_player(host);
         contraptions::push_local_player(host);
+        seats::turn_view(host);
         fan_hooks::push_local_player(host);
         fan_hooks::emit_particles(host);
         let crit = state().lock().ok().and_then(|st| st.crit_particle_key);
