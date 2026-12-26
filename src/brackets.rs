@@ -99,7 +99,7 @@ pub fn look<'a>(id: &str, get: impl Fn(&'static str) -> Option<&'a str>) -> Stri
     text
 }
 
-fn look_of(state: &str) -> String {
+pub fn look_of(state: &str) -> String {
     look(state.split('[').next().unwrap_or_default(), |key| prop(state, key))
 }
 

@@ -1493,6 +1493,9 @@ fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut Funne
                 }
             }
             FilterChange::BearingSetting(index) => {
+                if st.storage.actuators.get_mut(&pos).is_some_and(|a| a.set_mode(index)) {
+                    writes.amount_sounds.push(pos);
+                }
                 if st.storage.windmills.get_mut(&pos).is_some_and(|m| m.set_setting(index)) {
                     writes.amount_sounds.push(pos);
                 }

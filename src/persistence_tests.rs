@@ -93,18 +93,20 @@ fn an_unknown_item_does_not_take_the_others_with_it() {
 
 #[test]
 fn a_moving_piston_keeps_the_blocks_it_carries() {
-    let piston = MovingPiston {
-        facing: Dir::South,
-        sticky: true,
-        extension_length: 4,
-        offset: 1.75,
-        prev_offset: 1.5,
-        pushed_blocks: vec![(1, "minecraft:stone".into()), (2, "minecraft:oak_log[axis=x]".into())],
-    };
-    let read = read_piston(&write_piston(&piston)).unwrap();
-    assert_eq!(read.pushed_blocks, piston.pushed_blocks);
-    assert_eq!((read.facing, read.sticky, read.extension_length), (Dir::South, true, 4));
-    assert_eq!((read.offset, read.prev_offset), (1.75, 1.75));
+    let kind = Drives::Piston { facing: Dir::South, sticky: true };
+    let mut piston = Actuator::new(kind);
+    piston.set_mode(1);
+    let run = Run { initial: 1, limit: 4, offset: 1.75, waiting: false, sequence_left: Some(0.5), payload: true };
+    piston.resume(run);
+    let held = Held { at: [0, 1, 0], state: "minecraft:oak_log[axis=x]".into(), ..Held::default() };
+    let body = Body::loaded(vec![held], Vec::new(), kind.place([1, 2, 3], 1.75));
+    let saved = write_actuator(&piston, Some(&body)).unwrap();
+    let mut read = Actuator::new(kind);
+    let loaded = read_actuator(&saved, [1, 2, 3], &mut read).unwrap();
+    assert_eq!((read.run(), read.setting()), (Some(run), 1));
+    assert_eq!(loaded.blocks[0].state, "minecraft:oak_log[axis=x]");
+    assert_eq!(loaded.base.map(|b| b.pos), Some([1, 2, 3]));
+    assert!(write_actuator(&Actuator::new(kind), None).is_none());
 }
 
 #[test]

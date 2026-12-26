@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use crate::dims::PerLevel;
 use crate::CreateState;
 use crate::belt_hooks::block_string;
 use crate::engine::kinetics::Pos;
@@ -14,11 +15,11 @@ use crate::tunnels::add;
 use mod_api::*;
 
 /// Hoppers whose turn it was since the last tick.
-static READY: Mutex<Vec<Pos>> = Mutex::new(Vec::new());
+static READY: PerLevel<Vec<Pos>> = PerLevel::new([const { Mutex::new(Vec::new()) }; crate::dims::SLOTS]);
 
 /// `HopperBlockEntity.tryMoveItems` starts, past its own cooldown.
 pub fn ready(pos: Pos) {
-    if let Ok(mut ready) = READY.lock() {
+    if let Ok(mut ready) = READY.here().lock() {
         ready.push(pos);
     }
 }
@@ -46,7 +47,7 @@ fn facing(state: &str) -> Option<Dir> {
 }
 
 pub(crate) fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState) {
-    let Ok(ready) = READY.lock().map(|mut r| std::mem::take(&mut *r)) else { return };
+    let Ok(ready) = READY.here().lock().map(|mut r| std::mem::take(&mut *r)) else { return };
     let now = st.tick_counter;
     st.hoppers.0.retain(|_, until| now < *until);
     for pos in ready {

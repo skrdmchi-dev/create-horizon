@@ -12,6 +12,7 @@ pub mod cart_assembler;
 pub mod cart_coupling;
 pub mod chassis;
 pub mod clockwork;
+pub mod collider;
 pub mod contact;
 pub mod gantry;
 pub mod glue;

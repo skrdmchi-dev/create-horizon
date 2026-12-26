@@ -11,6 +11,7 @@ use mod_api::{
 };
 
 use crate::belt_hooks::block_string;
+use crate::dims::{self, PerLevel};
 use crate::engine::kinetics::Pos;
 use crate::engine::transport::Stack;
 use crate::belt_hooks::to_stack;
@@ -70,7 +71,7 @@ fn check<T: Clone + PartialEq>(order: &[Stack<T>], stock: &Summary<T>, partial: 
 // ---------------------------------------------------------------------------------------------
 
 /// The comparator signal of each Requester.
-static SIGNALS: Mutex<Option<HashMap<Pos, u8>>> = Mutex::new(None);
+static SIGNALS: PerLevel<Option<HashMap<Pos, u8>>> = PerLevel::new([const { Mutex::new(None) }; dims::SLOTS]);
 
 pub struct RequesterPart;
 
@@ -84,8 +85,9 @@ impl BlockPart for RequesterPart {
     }
 
     fn analog_output(&self, _level: &dyn LevelHost, event: &mut AnalogOutputEvent) {
+        let _in = dims::enter(event.dimension);
         let pos = [event.pos.x, event.pos.y, event.pos.z];
-        let signal = SIGNALS.lock().ok().and_then(|s| s.as_ref()?.get(&pos).copied());
+        let signal = SIGNALS.lock().as_ref().and_then(|s| s.get(&pos).copied());
         event.output = signal.unwrap_or(0).into();
     }
 
@@ -95,9 +97,7 @@ impl BlockPart for RequesterPart {
 }
 
 pub fn forget_world() {
-    if let Ok(mut signals) = SIGNALS.lock() {
-        *signals = None;
-    }
+    *SIGNALS.lock() = None;
 }
 
 #[derive(Default)]
@@ -147,7 +147,7 @@ pub fn tick(
             st.stock.denied.push(pos);
         }
     }
-    let Ok(mut signals) = SIGNALS.lock() else { return };
+    let mut signals = SIGNALS.lock();
     let signals = signals.get_or_insert_default();
     signals.retain(|pos, _| st.stock.requesters.contains_key(pos));
     for (&pos, requester) in &st.stock.requesters {

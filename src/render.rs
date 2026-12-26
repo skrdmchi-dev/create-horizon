@@ -25,19 +25,6 @@ pub struct BurnerRecord {
     pub above_basin: bool,
 }
 
-/// Live smoothly-moving Mechanical Piston contraption (`MechanicalPistonBlockEntity.java` +
-/// `LinearActuatorBlockEntity.java`) interpolated at full frame rate with `partial_tick`!
-#[derive(Clone, Debug)]
-pub struct MovingPiston {
-    pub facing: Dir,
-    pub sticky: bool,
-    pub extension_length: i32,
-    pub offset: f32,
-    pub prev_offset: f32,
-    /// `(distance_ahead_of_head_1_based, block_state_string)`
-    pub pushed_blocks: Vec<(i32, String)>,
-}
-
 #[derive(Default, Clone)]
 pub struct CreateModels {
     pub cogwheel: Option<ModelRef>,
@@ -67,6 +54,11 @@ pub struct CreateModels {
     pub arm_modes: [Option<ModelRef>; 3],
     rotation_modes: [Option<ModelRef>; 2],
     movement_modes: [Option<ModelRef>; 3],
+    actuator_modes: [Option<ModelRef>; 3],
+    /// Half the magnet, the magnet, half a rope, a rope.
+    rope_parts: [Option<ModelRef>; 4],
+    /// Still, then every step of the scroll.
+    rope_coils: Vec<Option<ModelRef>>,
     wooden_top: Option<ModelRef>,
     bearing_top: Option<ModelRef>,
     glue_face: Option<ModelRef>,
@@ -98,9 +90,9 @@ pub struct CreateModels {
     pub gauge_head_speed: Option<ModelRef>,
     pub gauge_head_stress: Option<ModelRef>,
     pub pump_cog: Option<ModelRef>,
-    pub piston_head_normal: Option<ModelRef>,
-    pub piston_head_sticky: Option<ModelRef>,
     pub piston_pole: Option<ModelRef>,
+    pub gantry_shafts: Vec<Option<ModelRef>>,
+    pub gantry_cogs: Option<ModelRef>,
     pub blaze_idle: Option<ModelRef>,
     pub blaze_active: Option<ModelRef>,
     pub blaze_super: Option<ModelRef>,
@@ -185,12 +177,21 @@ const STEAM_PARTS: [&str; 6] = [
     "create:block/steam_engine/gauge_dial",
     "create:block/powered_shaft",
 ];
+const ROPE_MODELS: [&str; 5] = [
+    "create:block/rope_pulley/rope_half_magnet",
+    "create:block/rope_pulley/pulley_magnet",
+    "create:block/rope_pulley/rope_half",
+    "create:block/rope_pulley/rope",
+    "create:block/rope_pulley/rope_coil",
+];
+const COIL_FRAMES: usize = 64;
 /// In the order of `WhistleSize`.
 const WHISTLE_MOUTHS: [&str; 3] = [
     "create:block/steam_whistle/small_mouth",
     "create:block/steam_whistle/medium_mouth",
     "create:block/steam_whistle/large_mouth",
 ];
+const GANTRY_COGS: &str = "create:block/gantry_carriage/wheels";
 const DIODE_INDICATOR: &str = "create:block/diodes/indicator";
 /// The tray, and the hatch when it is shut and open.
 const PACKAGER_PARTS: [&str; 3] =
@@ -207,7 +208,11 @@ const STOCK_PARTS: [&str; 3] =
 
 pub fn belt_model_ids() -> Vec<String> {
     let mut ids = vec!["create:block/belt_pulley".to_owned()];
-    ids.extend(ARM_PARTS.iter().chain(&ARM_MODES).chain(&PACKAGER_PARTS).chain(&WINDMILL_MODELS).chain(&STEAM_PARTS).chain(&WHISTLE_MOUTHS).chain(&STOCK_PARTS).chain(&[DIODE_INDICATOR]).map(|id| (*id).to_owned()));
+    ids.extend(ARM_PARTS.iter().chain(&ARM_MODES).chain(&PACKAGER_PARTS).chain(&WINDMILL_MODELS).chain(&STEAM_PARTS).chain(&ROPE_MODELS).chain(&WHISTLE_MOUTHS).chain(&STOCK_PARTS).chain(&[DIODE_INDICATOR]).map(|id| (*id).to_owned()));
+    ids.push(GANTRY_COGS.to_owned());
+    ids.extend(crate::gantries::shaft_models());
+    ids.extend(crate::actuators::MODES.map(|(name, _)| format!("create:block/movement_mode/{name}")));
+    ids.extend((0..COIL_FRAMES).map(|n| format!("create:block/rope_pulley/coil_scroll/{n}")));
     ids.extend((0..crate::steam_hooks::JET_FRAMES).map(|n| format!("create:block/steam_jet/{n}")));
     ids.extend((0..crate::stock_hooks::WIFI_FRAMES).map(|n| format!("create:block/wifi/{n}")));
     for part in BELT_PARTS {
@@ -285,8 +290,6 @@ pub const STANDALONE_MODEL_IDS: &[&str] = &[
     "create:block/gauge/speedometer/head",
     "create:block/gauge/stressometer/head",
     "create:block/mechanical_pump/cog",
-    "create:block/mechanical_piston/normal/head",
-    "create:block/mechanical_piston/sticky/head",
     "create:block/piston_extension_pole",
     "create:block/blaze_burner/blaze/idle",
     "create:block/blaze_burner/blaze/active",
@@ -304,55 +307,6 @@ pub const STANDALONE_MODEL_IDS: &[&str] = &[
     "create:block/fluid_surface/tea",
     "create:block/fluid_surface/milk",
     "minecraft:block/andesite",
-    // Common vanilla & Create blocks preloaded for smooth sliding Mechanical Piston contraptions!
-    "minecraft:block/gold_block",
-    "minecraft:block/iron_block",
-    "minecraft:block/diamond_block",
-    "minecraft:block/emerald_block",
-    "minecraft:block/copper_block",
-    "minecraft:block/redstone_block",
-    "minecraft:block/slime_block",
-    "minecraft:block/honey_block",
-    "minecraft:block/stone",
-    "minecraft:block/cobblestone",
-    "minecraft:block/deepslate",
-    "minecraft:block/stone_bricks",
-    "minecraft:block/bricks",
-    "minecraft:block/oak_planks",
-    "minecraft:block/spruce_planks",
-    "minecraft:block/oak_log",
-    "minecraft:block/stripped_oak_log",
-    "minecraft:block/spruce_log",
-    "minecraft:block/stripped_spruce_log",
-    "minecraft:block/birch_log",
-    "minecraft:block/stripped_birch_log",
-    "minecraft:block/birch_planks",
-    "minecraft:block/jungle_log",
-    "minecraft:block/stripped_jungle_log",
-    "minecraft:block/jungle_planks",
-    "minecraft:block/acacia_log",
-    "minecraft:block/stripped_acacia_log",
-    "minecraft:block/acacia_planks",
-    "minecraft:block/dark_oak_log",
-    "minecraft:block/stripped_dark_oak_log",
-    "minecraft:block/dark_oak_planks",
-    "minecraft:block/mangrove_log",
-    "minecraft:block/stripped_mangrove_log",
-    "minecraft:block/mangrove_planks",
-    "minecraft:block/cherry_log",
-    "minecraft:block/stripped_cherry_log",
-    "minecraft:block/cherry_planks",
-    "minecraft:block/pale_oak_log",
-    "minecraft:block/stripped_pale_oak_log",
-    "minecraft:block/pale_oak_planks",
-    "minecraft:block/dirt",
-    "minecraft:block/sand",
-    "minecraft:block/glass",
-    "create:block/andesite_casing",
-    "create:block/brass_casing",
-    "create:block/copper_casing",
-    "create:block/linear_chassis/block",
-    "create:block/radial_chassis/block",
 ];
 
 /// How one item is drawn in the world.
@@ -466,6 +420,11 @@ impl CreateModels {
         self.rotation_modes = [get(WINDMILL_MODELS[0]), get(WINDMILL_MODELS[1])];
         self.wooden_top = get(WINDMILL_MODELS[2]);
         self.movement_modes = [get(WINDMILL_MODELS[5]), get(WINDMILL_MODELS[6]), get(WINDMILL_MODELS[7])];
+        self.actuator_modes = crate::actuators::MODES.map(|(name, _)| get(&format!("create:block/movement_mode/{name}")));
+        self.rope_parts = std::array::from_fn(|i| get(ROPE_MODELS[i]));
+        self.rope_coils = std::iter::once(get(ROPE_MODELS[4]))
+            .chain((0..COIL_FRAMES).map(|n| get(&format!("create:block/rope_pulley/coil_scroll/{n}"))))
+            .collect();
         self.bearing_top = get(WINDMILL_MODELS[8]);
         self.glue_face = get(WINDMILL_MODELS[9]);
         self.diode_indicator = get(DIODE_INDICATOR);
@@ -499,9 +458,9 @@ impl CreateModels {
         self.gauge_head_speed = get("create:block/gauge/speedometer/head");
         self.gauge_head_stress = get("create:block/gauge/stressometer/head");
         self.pump_cog = get("create:block/mechanical_pump/cog");
-        self.piston_head_normal = get("create:block/mechanical_piston/normal/head");
-        self.piston_head_sticky = get("create:block/mechanical_piston/sticky/head");
         self.piston_pole = get("create:block/piston_extension_pole");
+        self.gantry_shafts = crate::gantries::shaft_models().map(|id| get(&id)).collect();
+        self.gantry_cogs = get(GANTRY_COGS);
         self.blaze_idle = get("create:block/blaze_burner/blaze/idle");
         self.blaze_active = get("create:block/blaze_burner/blaze/active");
         self.blaze_super = get("create:block/blaze_burner/blaze/super");
@@ -718,6 +677,8 @@ pub fn draw_kinetics(
     let mut shafts = Vec::new();
     let mut half_shafts = Vec::new();
     let mut powered_shafts = Vec::new();
+    let mut gantry_cogs = Vec::new();
+    let mut gantry_shafts: Vec<Vec<ModelInstance>> = vec![Vec::new(); models.gantry_shafts.len()];
     let mut water_wheels = Vec::new();
     let mut large_water_wheels = Vec::new();
     let mut large_water_wheels_ext = Vec::new();
@@ -994,6 +955,44 @@ pub fn draw_kinetics(
                 let turn = crate::steam_hooks::shaft_angle(time_ticks, rec.rpm, pos, axis);
                 powered_shafts.push(make_instance(pos, world_spin_y(axis_dir, turn, [0.0; 3]), light));
             }
+            crate::gantries::SHAFT => {
+                // `OrientedRotatingVisual.gantryShaft`
+                let model = storage.gantries.rails.get(&pos).map(crate::gantries::shaft_model);
+                if let Some(list) = model.and_then(|m| gantry_shafts.get_mut(m)) {
+                    list.push(make_instance(pos, world_spin_y(rec.facing, shaft_deg, [0.0; 3]), light));
+                }
+            }
+            crate::gantries::CARRIAGE => {
+                shafts.push(make_instance(pos, world_spin_y(axis_dir, shaft_deg, [0.0; 3]), light));
+                // `GantryCarriageVisual.animateCogs`
+                let facing = rec.facing;
+                let positive = facing.vector().iter().sum::<i32>() > 0;
+                let from = if positive { pos } else { crate::tunnels::add(pos, facing.opposite().vector()) };
+                let turn = create_angle(time_ticks, rec.rpm, rotation_offset(from, rec.axis, false));
+                let rail = [Axis::X, Axis::Y, Axis::Z].into_iter().find(|a| *a != rec.axis && *a != facing.axis());
+                let back = rail == Some(Axis::X) && facing == Dir::Up
+                    || rail == Some(Axis::Y) && matches!(facing, Dir::North | Dir::East);
+                let along_first = match facing.axis() {
+                    Axis::X => rec.axis == Axis::Y,
+                    _ => rec.axis == Axis::X,
+                };
+                let pose = Pose::IDENTITY
+                    .translate([0.5; 3])
+                    .rotate(Axis::Y, crate::funnels::horizontal_angle(facing))
+                    .rotate(Axis::X, match facing {
+                        Dir::Up => 0.0,
+                        Dir::Down => 180.0,
+                        _ => 90.0,
+                    })
+                    .rotate(Axis::Y, if along_first ^ (facing.axis() == Axis::X) { 0.0 } else { 90.0 })
+                    .translate([0.0, -9.0 / 16.0, 0.0])
+                    .rotate(Axis::X, if back { turn } else { -turn })
+                    .translate([-0.5, 9.0 / 16.0 - 0.5, -0.5]);
+                gantry_cogs.push(make_instance(pos, pose.transform(), light));
+            }
+            crate::actuators::PISTON | crate::actuators::STICKY | crate::actuators::PULLEY => {
+                shafts.push(make_instance(pos, world_spin_y(axis_dir, shaft_deg, [0.0; 3]), light));
+            }
             crate::windmills::ID | crate::windmills::MECHANICAL => {
                 let back = rec.facing.opposite();
                 half_shafts.push(make_instance(
@@ -1071,7 +1070,7 @@ pub fn draw_kinetics(
                     light,
                 ));
             }
-            "create:mechanical_piston" | "create:sticky_mechanical_piston" | crate::pipes::VALVE | crate::hoses::ID => {
+            crate::pipes::VALVE | crate::hoses::ID => {
                 shafts.push(make_instance(
                     pos,
                     world_spin_y(axis_dir, shaft_deg, [0.0; 3]),
@@ -1151,6 +1150,10 @@ pub fn draw_kinetics(
     submit(draw, models.large_cogwheel_shaftless, &large_cogs_shaftless);
     submit(draw, models.shaft, &shafts);
     submit(draw, models.steam_parts[5], &powered_shafts);
+    submit(draw, models.gantry_cogs, &gantry_cogs);
+    for (model, list) in models.gantry_shafts.iter().zip(&gantry_shafts) {
+        submit(draw, *model, list);
+    }
     submit(draw, models.shaft_half, &half_shafts);
     submit(draw, models.water_wheel, &water_wheels);
     submit(draw, models.large_water_wheel, &large_water_wheels);
@@ -1545,130 +1548,6 @@ pub fn draw_ghost_preview(
     let _ = draw.draw_model_instances(m, &[inst]);
 }
 
-/// Render smoothly-interpolated Mechanical Piston contraptions (`MechanicalPistonBlockEntity` +
-/// `ControlledContraptionEntity`): piston head, continuous sliding poles passing through the
-/// housing, and every pushed block sliding smoothly at full frame rate (`partial_tick`)!
-pub fn draw_moving_pistons(
-    host: &dyn ClientHost,
-    models: &CreateModels,
-    moving: &HashMap<[i32; 3], MovingPiston>,
-    partial: f32,
-    draw: &mut dyn WorldDrawContext,
-) {
-    if moving.is_empty() {
-        return;
-    }
-    let client_level = host.client_session().client_level();
-    let assets = host.render_assets();
-
-    let mut heads_normal = Vec::new();
-    let mut heads_sticky = Vec::new();
-    let mut poles = Vec::new();
-
-    for (&ppos, mp) in moving {
-        let interp = mp.prev_offset + (mp.offset - mp.prev_offset) * partial;
-        let fv = mp.facing.vector();
-        let fx = fv[0] as f64;
-        let fy = fv[1] as f64;
-        let fz = fv[2] as f64;
-        let base_rot = orient_y(mp.facing);
-        let head_xf = affine_centered(base_rot, [0.0; 3]);
-
-        // 1. Smoothly sliding Piston Head at `ppos + fv * interp`
-        let h_origin = [
-            ppos[0] as f64 + fx * interp as f64,
-            ppos[1] as f64 + fy * interp as f64,
-            ppos[2] as f64 + fz * interp as f64,
-        ];
-        let h_cell = [
-            h_origin[0].round() as i32,
-            h_origin[1].round() as i32,
-            h_origin[2].round() as i32,
-        ];
-        let h_light = sample_light(host, client_level, h_cell);
-        let h_inst = ModelInstance::new(h_origin, head_xf, 0xFFFF_FFFF, h_light, Overlay::NONE);
-        if mp.sticky {
-            heads_sticky.push(h_inst);
-        } else {
-            heads_normal.push(h_inst);
-        }
-
-        // 2. Smoothly sliding Extension Poles at `ppos + fv * (interp - k)` for `k = 1..=extension_length`
-        for k in 1..=mp.extension_length {
-            let d = interp as f64 - k as f64;
-            let o = [
-                ppos[0] as f64 + fx * d,
-                ppos[1] as f64 + fy * d,
-                ppos[2] as f64 + fz * d,
-            ];
-            let cell = [o[0].round() as i32, o[1].round() as i32, o[2].round() as i32];
-            let l = sample_light(host, client_level, cell);
-            poles.push(ModelInstance::new(o, head_xf, 0xFFFF_FFFF, l, Overlay::NONE));
-        }
-
-        // 3. Smoothly sliding Pushed Blocks at `ppos + fv * (interp + dist)`!
-        //    Resolve block model directly by `<ns>:block/<name>` so any vanilla or Create block slides smoothly!
-        let id_xf = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-        for (dist, state_str) in &mp.pushed_blocks {
-            let base_id = state_str.split('[').next().unwrap_or(state_str);
-            let model_str = if let Some((ns, name)) = base_id.split_once(':') {
-                format!("{ns}:block/{name}")
-            } else {
-                format!("minecraft:block/{base_id}")
-            };
-            let resolved = Identifier::parse(&model_str)
-                .ok()
-                .and_then(|id| assets.model(&id).ok())
-                .or_else(|| {
-                    // Fallback to `block/<name>/block` for Create multi-part block models
-                    base_id.split_once(':').and_then(|(ns, name)| {
-                        Identifier::parse(&format!("{ns}:block/{name}/block"))
-                            .ok()
-                            .and_then(|id| assets.model(&id).ok())
-                    })
-                });
-            let d = interp as f64 + *dist as f64;
-            let o = [
-                ppos[0] as f64 + fx * d,
-                ppos[1] as f64 + fy * d,
-                ppos[2] as f64 + fz * d,
-            ];
-            if let Some(model) = resolved {
-                let cell = [o[0].round() as i32, o[1].round() as i32, o[2].round() as i32];
-                let l = sample_light(host, client_level, cell);
-                let inst = ModelInstance::new(o, id_xf, 0xFFFF_FFFF, l, Overlay::NONE);
-                let _ = draw.draw_model_instances(model, &[inst]);
-            } else {
-                // Universal shaded 3D cube fallback for any exotic/un-preloaded block
-                let mut fb_quads = Vec::with_capacity(12);
-                push_mini_box(
-                    &mut fb_quads,
-                    [o[0] + 0.5, o[1] + 0.5, o[2] + 0.5],
-                    [0.498, 0.498, 0.498],
-                    0xFF9A_9A9A,
-                );
-                let _ = draw.quads(&fb_quads);
-            }
-        }
-    }
-
-    if let Some(m) = models.piston_head_normal {
-        if !heads_normal.is_empty() {
-            let _ = draw.draw_model_instances(m, &heads_normal);
-        }
-    }
-    if let Some(m) = models.piston_head_sticky {
-        if !heads_sticky.is_empty() {
-            let _ = draw.draw_model_instances(m, &heads_sticky);
-        }
-    }
-    if let Some(m) = models.piston_pole {
-        if !poles.is_empty() {
-            let _ = draw.draw_model_instances(m, &poles);
-        }
-    }
-}
-
 /// `PoseStack`: each call applies in local space, like Create's renderers.
 #[derive(Clone, Copy)]
 struct Pose {
@@ -1831,7 +1710,7 @@ pub fn draw_saw_items(
         let filled = storage.pipes.get(pos).is_some_and(|p| p.filter.is_some());
         push_slot_corners(&mut quads, pos, slot_pose(slot), filled);
     }
-    if let Some(mod_api::CrosshairTarget::Block { pos, hit, state, .. }) = host.crosshair_target() {
+    if let Some(mod_api::CrosshairTarget::Block { pos, hit, state, .. }) = crate::contraptions::crosshair(host) {
         let pos = [pos.x, pos.y, pos.z];
         let state = host.block_state_string(state).unwrap_or_default();
         if !host.is_key_down("key.keyboard.left.shift")
@@ -1933,7 +1812,7 @@ pub fn draw_deployer_items(
             }
         }
     }
-    if let Some(mod_api::CrosshairTarget::Block { pos, hit, state, .. }) = host.crosshair_target() {
+    if let Some(mod_api::CrosshairTarget::Block { pos, hit, state, .. }) = crate::contraptions::crosshair(host) {
         let pos = [pos.x, pos.y, pos.z];
         let state = host.block_state_string(state).unwrap_or_default();
         if !host.is_key_down("key.keyboard.left.shift")
@@ -2076,7 +1955,7 @@ pub fn draw_basins(
     for (model, instances) in batches.iter().chain(&fluids) {
         let _ = draw.draw_model_instances(*model, instances);
     }
-    if let Some(mod_api::CrosshairTarget::Block { pos, hit, state, .. }) = host.crosshair_target() {
+    if let Some(mod_api::CrosshairTarget::Block { pos, hit, state, .. }) = crate::contraptions::crosshair(host) {
         let pos = [pos.x, pos.y, pos.z];
         let state = host.block_state_string(state).unwrap_or_default();
         if let Some(side) = Dir::from_vector(hit.face)
@@ -2581,7 +2460,7 @@ pub fn draw_arms(
     // The points of the arm in hand, or of the one a wrench is aimed at.
     let aimed = || {
         let held = host.local_held_stack(mod_api::Hand::Main)?;
-        let mod_api::CrosshairTarget::Block { pos, .. } = host.crosshair_target()? else { return None };
+        let mod_api::CrosshairTarget::Block { pos, .. } = crate::contraptions::crosshair(host)? else { return None };
         let arm = storage.arms.get(&[pos.x, pos.y, pos.z])?;
         (names.get(&held.item())? == crate::crafter_hooks::WRENCH).then_some(arm)
     };
@@ -2789,7 +2668,7 @@ pub fn draw_windmills(
         Some(crate::engine::sail::WHITE) => models.sails[1],
         _ => return,
     };
-    let Some(mod_api::CrosshairTarget::Block { pos, hit, state, .. }) = host.crosshair_target() else {
+    let Some(mod_api::CrosshairTarget::Block { pos, hit, state, .. }) = crate::contraptions::crosshair(host) else {
         return;
     };
     let next = host.block_state_string(state).zip(level).and_then(|(text, level)| {
@@ -2802,61 +2681,145 @@ pub fn draw_windmills(
     }
 }
 
+/// Where the next extension pole or gantry shaft would go, after the one it goes on.
+pub fn draw_pole_ghost(models: &CreateModels, pos: [i32; 3], like: &str, draw: &mut dyn WorldDrawContext) {
+    let Some(facing) = crate::contraptions::facing_of(like) else { return };
+    let model = match crate::gantries::of_state(like) {
+        Some(crate::gantries::Kind::Shaft { facing, powered, .. }) => {
+            let single = crate::gantries::single_model(facing, powered);
+            models.gantry_shafts.get(single).copied().flatten()
+        }
+        _ => models.piston_pole,
+    };
+    let transform = affine_centered(orient_y(facing), [0.0; 3]);
+    let ghost = make_instance(pos, transform, LightCoords::FULL_BRIGHT).with_color(0x82FF_C860);
+    submit_parts(draw, model, &[ghost]);
+}
+
+/// `AbstractPulleyRenderer`, and the movement mode of a piston or pulley.
+pub fn draw_actuators(
+    host: &dyn ClientHost,
+    models: &CreateModels,
+    storage: &MachineStorage,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    let level = host.client_session().client_level();
+    let mut coils: Vec<Vec<ModelInstance>> = vec![Vec::new(); models.rope_coils.len()];
+    let mut parts: [Vec<ModelInstance>; 4] = Default::default();
+    for (&pos, actuator) in &storage.actuators {
+        let crate::actuators::Kind::Pulley { axis } = actuator.kind else { continue };
+        let away: f64 = [0, 2].map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).iter().sum();
+        if away > 256.0 * 256.0 {
+            continue;
+        }
+        // One that is only held to the structure of another goes with it.
+        let pulling = actuator.parent.and_then(|p| storage.actuators.get(&p)).unwrap_or(actuator);
+        let offset = pulling.offset(partial);
+        let running = actuator.draws_rope();
+        let turned = (offset / 2.0 + 3.0 / 16.0) * -2.0;
+        let frame = if offset == 0.0 { 0 } else { 1 + ((turned - turned.floor()) * COIL_FRAMES as f32) as usize % COIL_FRAMES };
+        let yaw = crate::funnels::horizontal_angle(if axis == Axis::X { Dir::East } else { Dir::South });
+        let coil = Pose::IDENTITY.translate([0.5; 3]).rotate(Axis::Y, yaw).translate([-0.5; 3]);
+        if let Some(list) = coils.get_mut(frame) {
+            list.push(make_instance(pos, coil.transform(), sample_light(host, level, pos)));
+        }
+        let mut hang = |part: usize, down: f32| {
+            let light = sample_light(host, level, [pos[0], pos[1] - down as i32, pos[2]]);
+            parts[part].push(make_instance(pos, Pose::IDENTITY.translate([0.0, -down, 0.0]).transform(), light));
+        };
+        if running || offset == 0.0 {
+            hang(usize::from(offset > 0.25), offset);
+        }
+        let over = offset % 1.0;
+        if offset > 0.75 && !(0.25..=0.75).contains(&over) {
+            hang(2, if over > 0.75 { over - 1.0 } else { over });
+        }
+        if running {
+            let mut below = 0.0;
+            while below < offset - 1.25 {
+                hang(3, offset - below - 1.0);
+                below += 1.0;
+            }
+        }
+    }
+    for (model, list) in models.rope_coils.iter().zip(&coils) {
+        submit_parts(draw, *model, list);
+    }
+    for (model, list) in models.rope_parts.iter().zip(&parts) {
+        submit_parts(draw, *model, list);
+    }
+
+    if host.current_screen().is_some() || host.is_key_down("key.keyboard.left.shift") {
+        return;
+    }
+    if let Some((pos, slot)) = crate::actuators::aimed_slot(host)
+        && let Some(actuator) = storage.actuators.get(&pos)
+    {
+        let slot = slot_pose(slot);
+        let icon = slot.translate([-0.25, -0.25, -5.0 / 64.0]).scale(0.5);
+        let icon = make_instance(pos, icon.transform(), LightCoords::FULL_BRIGHT);
+        submit_parts(draw, models.actuator_modes[actuator.setting() as usize], &[icon]);
+        let mut quads = Vec::new();
+        push_slot_corners(&mut quads, pos, slot.translate([0.0, 0.0, -0.01]), true);
+        let _ = draw.quads(&quads);
+    }
+}
+
 /// `AABBOutline` with lines a sixteenth of a block wide.
 fn push_outline(quads: &mut Vec<WorldQuad>, low: [f64; 3], high: [f64; 3], color: u32) {
     push_box_lines(quads, low, high, 1.0 / 16.0, color);
 }
 
-/// `SuperGlueSelectionHandler`'s outlines while glue is in the main hand.
-pub fn draw_glue(
-    host: &dyn ClientHost,
+/// `Outliner.renderOutlines`
+pub fn draw_outlines(
     models: &CreateModels,
-    storage: &MachineStorage,
-    glue: &crate::glue::Handler,
+    outliner: &crate::outliner::Outliner,
+    view: &WorldRenderView,
+    partial: f32,
     draw: &mut dyn WorldDrawContext,
 ) {
-    use crate::glue::{HIGHLIGHT, PASSIVE};
-    if !glue.holding {
-        return;
-    }
-    let opaque = |color: u32| 0xFF00_0000 | color;
-    let bounds = |v: &crate::engine::contraption::glue::Volume| {
-        let [low, high] = v.corners();
-        (low.map(f64::from), high.map(|c| f64::from(c) + 1.0))
-    };
+    use crate::outliner::Shape;
     let mut quads = Vec::new();
-    let mut faces: Vec<([i32; 3], Dir, u32)> = Vec::new();
-    let mut boxes = Vec::new();
-    for volume in glue.nearby(host, &storage.glue) {
-        let chosen = glue.selected.is_some_and(|(v, _)| v == *volume);
-        boxes.push((*volume, if chosen { HIGHLIGHT } else { PASSIVE }, chosen));
-    }
-    boxes.extend(glue.shown.map(|(volume, color)| (volume, color, true)));
-    for (volume, color, chosen) in boxes {
-        let (low, high) = bounds(&volume);
-        push_box_lines(&mut quads, low, high, if chosen { 1.0 / 16.0 } else { 1.0 / 64.0 }, opaque(color));
-        if chosen {
-            faces.extend(crate::glue::box_faces(volume).map(|(pos, side)| (pos, side, color)));
-        }
-    }
-    if let Some((cluster, color, done)) = glue.shown_cluster() {
-        let width = if done { 1.0 / 24.0 } else { 1.0 / 64.0 };
-        for (low, high) in crate::glue::cluster_edges(cluster) {
-            push_line(&mut quads, low.map(f64::from), high.map(f64::from), width, opaque(color));
-        }
-        if done {
-            faces.extend(crate::glue::cluster_faces(cluster).map(|(pos, side)| (pos, side, color)));
-        }
-    }
-    let tiles: Vec<ModelInstance> = faces
-        .into_iter()
-        .map(|(pos, side, color)| {
-            // Just outside of the blocks' own faces.
-            let out = side.vector().map(|v| v as f32 / 128.0);
+    let mut tiles = Vec::new();
+    for (outline, alpha) in outliner.shown(partial) {
+        let (solid, width) = (0xFF00_0000 | outline.color, outline.width * f64::from(alpha));
+        // Its faces lie just outside of the blocks' own, or just inside for who stands in the box.
+        let mut face = |pos: [i32; 3], side: Dir, share: f32, inside: bool| {
+            let out = side.vector().map(|v| v as f32 / if inside { -128.0 } else { 128.0 });
+            let (pos, side, out) = if inside {
+                // The far side of the block next to it, seen from here.
+                let step = side.vector();
+                (std::array::from_fn(|i| pos[i] + step[i]), side.opposite(), out)
+            } else {
+                (pos, side, out)
+            };
+            let color = ((share * alpha * 255.0).round() as u32) << 24 | outline.color;
             let transform = affine_centered(orient_y(side), out);
-            make_instance(pos, transform, LightCoords::FULL_BRIGHT).with_color(opaque(color))
-        })
-        .collect();
+            tiles.push(make_instance(pos, transform, LightCoords::FULL_BRIGHT).with_color(color));
+        };
+        match &outline.shape {
+            Shape::Box(volume) => {
+                let [low, high] = volume.corners();
+                let (low, high) = (low.map(f64::from), high.map(|c| f64::from(c) + 1.0));
+                let inside = (0..3).all(|i| (low[i]..high[i]).contains(&view.camera[i]));
+                if outline.faces {
+                    crate::glue::box_faces(*volume).for_each(|(pos, side)| face(pos, side, 0.5, inside));
+                }
+                let grow = if inside { -1.0 / 128.0 } else { 1.0 / 128.0 };
+                push_box_lines(&mut quads, low.map(|c| c - grow), high.map(|c| c + grow), width, solid);
+            }
+            Shape::Cluster(cluster) => {
+                if outline.faces {
+                    crate::glue::cluster_faces(cluster).for_each(|(pos, side)| face(pos, side, 1.0, false));
+                }
+                for (low, high) in crate::glue::cluster_edges(cluster) {
+                    push_line(&mut quads, low.map(f64::from), high.map(f64::from), width, solid);
+                }
+            }
+        }
+    }
     submit_parts(draw, models.glue_face, &tiles);
     if !quads.is_empty() {
         let _ = draw.quads(&quads);
@@ -2889,16 +2852,17 @@ pub fn draw_redstone(
     host: &dyn ClientHost,
     models: &mut CreateModels,
     names: &HashMap<mod_api::ItemKey, String>,
+    all: &std::sync::Mutex<crate::redstone::Redstone>,
     view: &WorldRenderView,
     draw: &mut dyn WorldDrawContext,
 ) {
-    use crate::redstone::{Aimed, LINK_SCALE, aimed, link_slot, redstone};
+    use crate::redstone::{Aimed, LINK_SCALE, aimed, link_slot};
     let level = host.client_session().client_level();
     let away = |pos: &[i32; 3]| -> f64 {
         (0..3).map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).sum()
     };
     let (diodes, links): (Vec<_>, Vec<_>) = {
-        let r = redstone();
+        let r = all.lock().unwrap_or_else(|e| e.into_inner());
         (
             r.diodes.iter().filter(|(p, _)| away(p) < 64.0 * 64.0).map(|(p, d)| (*p, *d)).collect(),
             r.links.iter().filter(|(p, _)| away(p) <= 100.0).map(|(p, l)| (*p, l.clone())).collect(),
@@ -2934,7 +2898,7 @@ pub fn draw_redstone(
     }
     if host.current_screen().is_none() {
         // `ScrollValueRenderer.addBox` shows the interval of any pulse block that is looked at.
-        if let Some(mod_api::CrosshairTarget::Block { pos, .. }) = host.crosshair_target()
+        if let Some(mod_api::CrosshairTarget::Block { pos, .. }) = crate::contraptions::crosshair(host)
             && let Some((pos, diode)) = diodes.iter().find(|(p, _)| *p == [pos.x, pos.y, pos.z])
         {
             push_value_text(&mut quads, *pos, slot_pose(diode.slot()), &diode.label(), 0xFF59_2424);
@@ -3388,7 +3352,7 @@ pub fn draw_chutes(
         let _ = draw.draw_model_instances(model, &instances);
     }
 
-    if let Some(mod_api::CrosshairTarget::Block { pos, hit, .. }) = host.crosshair_target() {
+    if let Some(mod_api::CrosshairTarget::Block { pos, hit, .. }) = crate::contraptions::crosshair(host) {
         let pos = [pos.x, pos.y, pos.z];
         let side = Dir::from_vector(hit.face).filter(|d| d.axis() != Axis::Y);
         let smart = chutes.get(pos).filter(|c| c.state.smart);
@@ -3477,7 +3441,7 @@ pub fn draw_tunnels(
     };
     let mut quads = Vec::new();
     let sneaking = host.is_key_down("key.keyboard.left.shift");
-    let target = match host.crosshair_target() {
+    let target = match crate::contraptions::crosshair(host) {
         Some(mod_api::CrosshairTarget::Block { pos, hit, .. }) if !sneaking => {
             Dir::from_vector(hit.face).map(|side| ([pos.x, pos.y, pos.z], side, hit.point))
         }
@@ -3629,7 +3593,7 @@ fn draw_targeted_slot(
     if host.is_key_down("key.keyboard.left.shift") {
         return;
     }
-    let Some(mod_api::CrosshairTarget::Block { pos, hit, .. }) = host.crosshair_target() else {
+    let Some(mod_api::CrosshairTarget::Block { pos, hit, .. }) = crate::contraptions::crosshair(host) else {
         return;
     };
     let pos = [pos.x, pos.y, pos.z];

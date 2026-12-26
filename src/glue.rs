@@ -8,15 +8,16 @@ use mod_api::*;
 
 use crate::engine::contraption::DEFAULT_MAX_BLOCKS;
 use crate::engine::contraption::glue::{OffhandPlacement, Search, Volume, offhand_placement, selection};
+use crate::outliner::{Outline, Outliner, Shape, Slot};
 use crate::engine::kinetics::Pos;
 use crate::engine::placement::Direction as Dir;
 use crate::tunnels::add;
-use crate::windmills::View;
+use crate::contraptions::View;
 use crate::{resolve_item_id, state};
 
 const ID: &str = "create:super_glue";
-pub const PASSIVE: u32 = 0x4D9162;
-pub const HIGHLIGHT: u32 = 0x68C586;
+const PASSIVE: u32 = 0x4D9162;
+const HIGHLIGHT: u32 = 0x68C586;
 const FAIL: u32 = 0xC5B548;
 const DONE: u32 = 0xB5F2C6;
 const OFF_HAND: u32 = 40;
@@ -31,17 +32,12 @@ pub enum Request {
 /// `SuperGlueSelectionHandler`
 #[derive(Default)]
 pub struct Handler {
-    pub holding: bool,
     first: Option<Pos>,
     hovered: Option<Pos>,
     cluster: Option<HashSet<Pos>>,
     /// The box looked at, and the block its removal is heard from.
-    pub selected: Option<(Volume, Pos)>,
-    /// The box being drawn up, and its colour.
-    pub shown: Option<(Volume, u32)>,
-    showing_cluster: bool,
-    /// The blocks just glued, shown while the cooldown lasts.
-    done: HashSet<Pos>,
+    selected: Option<(Volume, Pos)>,
+    pub outlines: Outliner,
     cooldown: u32,
     pub requests: Vec<Request>,
     /// `GlueEffectPacket`
@@ -56,25 +52,15 @@ impl Handler {
     }
 
     /// The boxes within 32 blocks of the player, 16 up and down.
-    pub fn nearby<'a>(&self, host: &dyn ClientHost, glue: &'a [Volume]) -> impl Iterator<Item = &'a Volume> {
+    fn nearby<'a>(&self, host: &dyn ClientHost, glue: &'a [Volume]) -> impl Iterator<Item = &'a Volume> {
         let player = host.local_player().filter(|_| self.first.is_none());
         let bounds = player.and_then(|p| p.entity().bounding_box(host));
         glue.iter().filter(move |v| bounds.is_some_and(|b| is_near(**v, b)))
     }
 
-    /// The cluster to outline, its colour, and whether it was just glued.
-    pub fn shown_cluster(&self) -> Option<(&HashSet<Pos>, u32, bool)> {
-        if self.showing_cluster {
-            return self.cluster.as_ref().map(|c| (c, PASSIVE, false));
-        }
-        (self.cooldown > 0 && !self.done.is_empty()).then_some((&self.done, DONE, true))
-    }
-
     fn discard(&mut self) {
         self.cluster = None;
         self.first = None;
-        self.shown = None;
-        self.showing_cluster = false;
         self.cooldown = 0;
     }
 }
@@ -215,6 +201,9 @@ pub fn client_tick(host: &mut dyn ClientHost) {
         slime_crumbs(host, pos, side);
     }
     let message = tick_selection(&*host);
+    if let Ok(mut st) = state().lock() {
+        st.glue.outlines.tick();
+    }
     if let Some(message) = message {
         let _ = host.show_action_bar(message);
     }
@@ -226,9 +215,6 @@ fn tick_selection(host: &dyn ClientHost) -> Option<Text> {
     let (first, before) = {
         let Ok(mut st) = state().lock() else { return None };
         let crate::CreateState { glue, storage, .. } = &mut *st;
-        glue.holding = holds;
-        glue.shown = None;
-        glue.showing_cluster = false;
         glue.selected = None;
         if !holds {
             let discard = glue.first.is_some();
@@ -242,6 +228,7 @@ fn tick_selection(host: &dyn ClientHost) -> Option<Text> {
             if glue.cooldown == 25 {
                 message = Some(Text::literal(""));
             }
+            glue.outlines.keep(Slot::Cluster);
             glue.cooldown -= 1;
         }
         if glue.first.is_none()
@@ -254,9 +241,13 @@ fn tick_selection(host: &dyn ClientHost) -> Option<Text> {
             let hits = glue.nearby(host, &storage.glue).filter_map(|v| Some((*v, enters(*v, eye, end)?)));
             let nearest = hits.min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)));
             glue.selected = nearest.map(|(v, at)| (v, at.map(|c| c.floor() as i32)));
-            // Create picks it, but shows it as unselected until the last glue has settled.
-            if glue.cooldown > 0 {
-                glue.selected = None;
+            let boxes: Vec<Volume> = glue.nearby(host, &storage.glue).copied().collect();
+            for volume in boxes {
+                // Unselected until the last glue has settled.
+                let chosen = glue.cooldown == 0 && glue.selected.is_some_and(|(v, _)| v == volume);
+                let (color, width) = if chosen { (HIGHLIGHT, 1.0 / 16.0) } else { (PASSIVE, 1.0 / 64.0) };
+                let outline = Outline { shape: Shape::Box(volume), color, width, faces: chosen };
+                glue.outlines.show(Slot::Glue(volume), outline);
             }
         }
         (glue.first, glue.hovered)
@@ -301,8 +292,11 @@ fn tick_selection(host: &dyn ClientHost) -> Option<Text> {
     } else {
         (HIGHLIGHT, "click_to_confirm", "Click again to confirm")
     };
-    st.glue.shown = Some((Volume::span(from, to), color));
-    st.glue.showing_cluster = true;
+    let cluster = Shape::Cluster(cluster.clone());
+    let area = Shape::Box(Volume::span(from, to));
+    let outlines = &mut st.glue.outlines;
+    outlines.show(Slot::Selection, Outline { shape: area, color, width: 1.0 / 16.0, faces: true });
+    outlines.show(Slot::Cluster, Outline { shape: cluster, color: PASSIVE, width: 1.0 / 64.0, faces: false });
     Some(status(key, plain, color))
 }
 
@@ -344,7 +338,8 @@ pub fn click_client(host: &mut dyn ClientHost, key: InteractionKey) -> bool {
                 }
                 glue.requests.push(Request::Glue { player: uuid, from, to: hovered });
                 glue.discard();
-                glue.done = cluster;
+                let shape = Shape::Cluster(cluster);
+                glue.outlines.show(Slot::Cluster, Outline { shape, color: DONE, width: 1.0 / 24.0, faces: true });
                 glue.cooldown = 40;
                 (Some(hovered), status("success", "Applying Glue...", 0xFFFFFF), 0.95, None)
             } else {
@@ -407,6 +402,7 @@ pub fn answer(host: &mut dyn ServerHost, level: LevelRef, requests: Vec<Request>
                     st.storage.glue.push(volume);
                 }
                 spawn_particles(host, level, volume);
+                crate::advancements::give(host, vec![(player.uuid(), "super_glue")]);
             }
             Request::Remove { player, volume, sound } => {
                 let feet = host.player(player).and_then(|p| p.entity().position(host));
@@ -502,7 +498,7 @@ fn spawn_particles(host: &mut dyn ServerHost, level: LevelRef, volume: Volume) {
 /// `SuperGlueHandler.glueListensForBlockPlacement`. True to refuse the block.
 pub fn block_placed(host: &mut dyn ServerHost, event: &EntityPlaceEvent) -> bool {
     let Some(placer) = event.placer else { return false };
-    let Some(level) = host.levels().list_levels().into_iter().next() else { return false };
+    let Some(level) = crate::current_level(host) else { return false };
     if placer.level(host) != Some(level) {
         return false;
     }

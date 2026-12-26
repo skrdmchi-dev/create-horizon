@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use mod_api::text::{Text, TextStyle};
 use mod_api::*;
 
+use crate::dims::{self, PerLevel};
 use crate::chain_drive::{self, Part, State};
 use crate::engine::kinetics::{Axis, Pos};
 use crate::engine::placement::Direction as Dir;
@@ -126,17 +127,10 @@ pub fn follow<'a>(st: &mut CreateState, pos: Pos, id: &str, prop: impl Fn(&str) 
 // Parts
 // ---------------------------------------------------------------------------------------------
 
-/// What blocks were told since the machines last ticked.
-enum Told {
-    /// `ChainGearshiftBlockEntity.neighbourChanged`
-    Neighbour(Pos),
-    /// `SequencedGearshiftBlockEntity.onRedstoneUpdate`
-    Redstone { pos: Pos, powered: bool, shown: bool },
-}
-
-fn told() -> MutexGuard<'static, Vec<Told>> {
-    static TOLD: Mutex<Vec<Told>> = Mutex::new(Vec::new());
-    TOLD.lock().unwrap_or_else(|e| e.into_inner())
+/// `ChainGearshiftBlockEntity.neighbourChanged` since the machines last ticked.
+fn told() -> MutexGuard<'static, Vec<Pos>> {
+    static TOLD: PerLevel<Vec<Pos>> = PerLevel::new([const { Mutex::new(Vec::new()) }; crate::dims::SLOTS]);
+    TOLD.lock()
 }
 
 pub fn forget_world() {
@@ -167,11 +161,12 @@ impl BlockPart for PoweredPart {
     }
 
     fn neighbor_changed(&self, level: &mut dyn LevelWriteHost, event: &mut NeighborChangedEvent) {
+        let _in = dims::enter(event.dimension);
         let pos = at(event.pos);
         let Some(text) = level.state_string(event.state) else { return };
         let mut flags = BlockUpdateFlags::CLIENTS;
         if id_of(&text) == ADJUSTABLE {
-            told().push(Told::Neighbour(pos));
+            told().push(pos);
         }
         if id_of(&text) != GEARSHIFT {
             flags = flags | BlockUpdateFlags::KNOWN_SHAPE;
@@ -217,13 +212,25 @@ impl BlockPart for SequencedPart {
     }
 
     fn neighbor_changed(&self, level: &mut dyn LevelWriteHost, event: &mut NeighborChangedEvent) {
+        let _in = dims::enter(event.dimension);
         level.schedule_block_tick(at(event.pos), event.state.block(), 1);
     }
 
     fn tick_block(&self, level: &mut dyn LevelWriteHost, event: &mut TickBlockEvent) -> Flow {
+        let _in = dims::enter(event.dimension);
         let pos = at(event.pos);
         let shown = level.state_string(event.state).is_some_and(|t| prop(&t, "state") != Some("0"));
-        told().push(Told::Redstone { pos, powered: level.has_neighbor_signal(pos), shown });
+        let powered = level.has_neighbor_signal(pos);
+        // `SequencedGearshiftBlockEntity.onRedstoneUpdate`
+        let new = state().lock().ok().and_then(|mut st| {
+            let CreateState { storage, kinetics, .. } = &mut *st;
+            let (speed, effective) = kinetics.nodes.get(&pos).map_or((0.0, 0.0), |n| (n.theoretical, n.rpm));
+            storage.sequencers.get_mut(&pos)?.redstone(powered, shown, speed, effective)
+        });
+        let text = level.state_string(event.state);
+        if let Some(new) = new.zip(text).and_then(|(s, text)| level.block_state_id(&with(&text, "state", &s.to_string()))) {
+            level.set_block(pos, new, BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS);
+        }
         Flow::Cancel
     }
 
@@ -253,19 +260,9 @@ pub struct Writes(Vec<(Pos, u8)>);
 pub fn before_shafts(host: &dyn Host, level: LevelRef, st: &mut CreateState, writes: &mut Writes) {
     let CreateState { storage, kinetics, sequencer_edits, tick_counter, .. } = st;
     let sequencers = &mut storage.sequencers;
-    for told in std::mem::take(&mut *told()) {
-        match told {
-            Told::Neighbour(pos) => {
-                if let Some(rec) = kinetics.nodes.get_mut(&pos) {
-                    rec.shift.signal_changed = true;
-                }
-            }
-            Told::Redstone { pos, powered, shown } => {
-                let Some(sequencer) = sequencers.get_mut(&pos) else { continue };
-                let (speed, effective) = kinetics.nodes.get(&pos).map_or((0.0, 0.0), |n| (n.theoretical, n.rpm));
-                let state = sequencer.redstone(powered, shown, speed, effective);
-                writes.0.extend(state.map(|s| (pos, s)));
-            }
+    for pos in std::mem::take(&mut *told()) {
+        if let Some(rec) = kinetics.nodes.get_mut(&pos) {
+            rec.shift.signal_changed = true;
         }
     }
     for (player, pos, instructions) in std::mem::take(sequencer_edits) {

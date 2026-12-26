@@ -7,6 +7,7 @@ use mod_api::{
     NeighbourUpdate, ServerHost, SoundSource,
 };
 
+use crate::dims::{self, PerLevel};
 use crate::belt_hooks::{block_string, to_item, to_stack};
 use crate::belts::BeltWorld;
 use crate::engine::kinetics::Pos;
@@ -23,12 +24,10 @@ use crate::{CreateState, state};
 pub type Packager = packager::Packager<ItemStack>;
 
 /// What comparators read, apart from the mod's state: they ask while it may be in use.
-static SIGNALS: Mutex<Option<HashMap<Pos, u8>>> = Mutex::new(None);
+static SIGNALS: PerLevel<Option<HashMap<Pos, u8>>> = PerLevel::new([const { Mutex::new(None) }; dims::SLOTS]);
 
 pub fn forget_world() {
-    if let Ok(mut signals) = SIGNALS.lock() {
-        *signals = None;
-    }
+    *SIGNALS.lock() = None;
 }
 
 pub struct PackagerPart;
@@ -43,8 +42,9 @@ impl BlockPart for PackagerPart {
     }
 
     fn analog_output(&self, _level: &dyn LevelHost, event: &mut AnalogOutputEvent) {
+        let _in = dims::enter(event.dimension);
         let pos = [event.pos.x, event.pos.y, event.pos.z];
-        let signal = SIGNALS.lock().ok().and_then(|s| s.as_ref()?.get(&pos).copied());
+        let signal = SIGNALS.lock().as_ref().and_then(|s| s.get(&pos).copied());
         event.output = signal.unwrap_or(0).into();
     }
 }
@@ -285,7 +285,7 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, wr
             send(host, level, st, pos);
         }
     }
-    let Ok(mut signals) = SIGNALS.lock() else { return };
+    let mut signals = SIGNALS.lock();
     let signals = signals.get_or_insert_default();
     signals.retain(|pos, _| st.storage.packagers.contains_key(pos));
     for (&pos, packager) in &st.storage.packagers {

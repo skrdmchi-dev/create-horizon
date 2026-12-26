@@ -111,6 +111,11 @@ impl Windmill {
         self.last_generated_rpm
     }
 
+    /// Whether it assembles again as soon as it can.
+    pub fn will_assemble(&self) -> bool {
+        self.queued_reassembly || self.assembly_requested
+    }
+
     pub fn queued_reassembly(&self) -> bool {
         self.queued_reassembly
     }

@@ -11,6 +11,7 @@ use mod_api::{
 };
 
 use crate::belt_hooks::{block_string, to_item};
+use crate::dims::{self, PerLevel};
 use crate::engine::kinetics::Pos;
 use crate::packages;
 
@@ -70,10 +71,10 @@ struct Packages {
     random: u32,
 }
 
-static PACKAGES: Mutex<Option<Packages>> = Mutex::new(None);
+static PACKAGES: PerLevel<Option<Packages>> = PerLevel::new([const { Mutex::new(None) }; dims::SLOTS]);
 
 fn with<R>(f: impl FnOnce(&mut Packages) -> R) -> R {
-    let mut all = PACKAGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut all = PACKAGES.lock();
     f(all.get_or_insert_default())
 }
 
@@ -134,12 +135,12 @@ pub fn register(registrar: &mut dyn Registrar) {
         registrar.attach_item_part(key, "create_package", Arc::clone(&part));
     }
     let particle = registrar.particle_key("minecraft:item");
-    with(|p| p.particle = Some(particle));
+    dims::each(|| with(|p| p.particle = Some(particle)));
 }
 
 pub fn set_models(mut find: impl FnMut(&str) -> Option<ModelRef>) {
-    let models = packages::all().filter_map(|id| Some((id.to_owned(), find(id)?))).collect();
-    with(|p| p.models = models);
+    let models: HashMap<_, _> = packages::all().filter_map(|id| Some((id.to_owned(), find(id)?))).collect();
+    dims::each(|| with(|p| p.models = models.clone()));
 }
 
 /// `PackageRenderer`: the game keeps a mod's own entities from its window, so they are drawn here.
@@ -191,7 +192,7 @@ fn aimed(host: &dyn ClientHost) -> Option<u32> {
     let ray = look(player.entity().rotation(host)?);
     let mut reach = if player.is_creative(host) == Some(true) { 5.0 } else { 3.0 };
     let far = |to: Vec3| (0..3).map(|i| (to[i] - eye[i]).powi(2)).sum::<f64>().sqrt();
-    match host.crosshair_target() {
+    match crate::contraptions::crosshair(host) {
         Some(CrosshairTarget::Block { hit, .. }) => reach = far(hit.point).min(reach),
         Some(CrosshairTarget::Entity { entity, .. }) => {
             let its = entity.bounding_box(host).and_then(|b| hit(eye, ray, b));
@@ -322,9 +323,10 @@ struct PackagePart;
 
 #[mod_api::horizon_mod]
 impl EntityPart for PackagePart {
-    fn general_entity_tick(&self, _: &mut dyn ServerHost, event: &mut GeneralEntityTickEvent<'_>) {
+    fn general_entity_tick(&self, host: &mut dyn ServerHost, event: &mut GeneralEntityTickEvent<'_>) {
         // Out of the world for the length of this call, it cannot be moved yet.
         if event.kind == KIND {
+            let _in = dims::at(&*host);
             with(|p| p.due.push(event.entity));
         }
     }
@@ -690,6 +692,7 @@ struct PackageItemPart;
 
 impl PackageItemPart {
     fn open(host: &mut dyn ServerHost, player: u128, hand: Hand, stack: &ItemStack) -> Option<()> {
+        let _in = dims::at(&*host);
         let player = host.player(player)?;
         let entity = player.entity();
         let (level, at) = (entity.level(&*host)?, entity.position(&*host)?);
@@ -716,6 +719,7 @@ impl PackageItemPart {
     }
 
     fn place(host: &mut dyn ServerHost, event: &UseOnEvent<'_>, hand: Hand) -> Option<()> {
+        let _in = dims::at(&*host);
         let player = host.player(event.player)?;
         let entity = player.entity();
         let level = entity.level(&*host)?;

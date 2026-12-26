@@ -2,8 +2,9 @@
 //! (`EncasedFanBlockEntity`, `AirCurrent`, `AllFanProcessingTypes`, `FanProcessing`,
 //! `AirFlowParticle`).
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{MutexGuard, OnceLock};
 
+use crate::dims::PerLevel;
 use crate::depots::add_to_slots;
 use crate::belt_hooks::{BeltRandom, block_string, to_item, to_stack};
 use crate::engine::fan::{
@@ -81,8 +82,8 @@ struct Air {
 }
 
 fn air() -> MutexGuard<'static, Air> {
-    static AIR: OnceLock<Mutex<Air>> = OnceLock::new();
-    AIR.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
+    static AIR: OnceLock<PerLevel<Air>> = OnceLock::new();
+    AIR.get_or_init(PerLevel::default).lock()
 }
 
 pub fn forget_world() {
@@ -773,7 +774,6 @@ pub fn push_local_player(host: &mut dyn ClientHost) {
     if flows.is_empty() {
         return;
     }
-    // The fans are in the Overworld; the client's own level decides whether this is it.
     let Some(level) = host.client_session().client_level() else { return };
     let sneaking = entity.is_shift_key_down(host).unwrap_or(false);
     let Some(mut velocity) = entity.velocity(host) else { return };
@@ -881,6 +881,7 @@ fn mix(a: u32, b: u32, t: f32) -> [f32; 3] {
 
 impl ParticleProvider for AirFlowProvider {
     fn tick(&self, p: &mut ModParticle) {
+        let _in = crate::dims::client();
         // Every number a particle draws by chance comes from where and how old it is.
         let (at, age) = (p.position, f64::from(p.age));
         let noise = |salt: f64| {

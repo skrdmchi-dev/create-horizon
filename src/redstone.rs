@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use mod_api::*;
 
+use crate::dims::{self, PerLevel};
 use crate::engine::kinetics::{Axis, Pos};
 use crate::engine::placement::Direction as Dir;
 use crate::funnels::{Slot, horizontal_angle};
@@ -268,16 +269,25 @@ pub struct Redstone {
     pub clicked: Vec<(Pos, u128)>,
 }
 
-static REDSTONE: Mutex<Redstone> = Mutex::new(Redstone {
-    links: BTreeMap::new(),
-    diodes: BTreeMap::new(),
-    gone: Vec::new(),
-    clicked: Vec::new(),
-});
+static REDSTONE: PerLevel<Redstone> = PerLevel::new(
+    [const {
+        Mutex::new(Redstone {
+            links: BTreeMap::new(),
+            diodes: BTreeMap::new(),
+            gone: Vec::new(),
+            clicked: Vec::new(),
+        })
+    }; crate::dims::SLOTS],
+);
+
+/// This level's.
+pub fn here() -> &'static Mutex<Redstone> {
+    REDSTONE.here()
+}
 
 /// Don't call the game with the result in hand.
 pub fn redstone() -> MutexGuard<'static, Redstone> {
-    REDSTONE.lock().unwrap_or_else(|e| e.into_inner())
+    REDSTONE.lock()
 }
 
 pub fn forget_world() {
@@ -340,7 +350,7 @@ impl Redstone {
     }
 
     /// Follows the block at `pos`.
-    fn set_state(&mut self, pos: Pos, text: Option<&str>) {
+    pub fn set_state(&mut self, pos: Pos, text: Option<&str>) {
         let id = text.map(id_of);
         match text.filter(|_| id == Some(LINK)) {
             Some(text) => {
@@ -598,7 +608,7 @@ pub enum Aimed {
 }
 
 pub fn aimed(host: &dyn ClientHost) -> Option<Aimed> {
-    let CrosshairTarget::Block { pos, hit, state, .. } = host.crosshair_target()? else {
+    let CrosshairTarget::Block { pos, hit, state, .. } = crate::contraptions::crosshair(host)? else {
         return None;
     };
     let text = host.block_state_string(state)?;
@@ -683,9 +693,10 @@ impl BlockPart for LinkPart {
     }
 
     fn on_place(&self, level: &mut dyn LevelWriteHost, event: &mut OnPlaceEvent) -> Flow {
+        let _in = dims::enter(event.dimension);
         if event.state.block() != event.old.block()
             && !event.moved
-            && event.dimension == LevelDimension::Overworld
+            && dims::runs()
             && let Some(text) = level.state_string(event.state)
         {
             let pos = at(event.pos);
@@ -698,13 +709,15 @@ impl BlockPart for LinkPart {
     }
 
     fn neighbor_changed(&self, level: &mut dyn LevelWriteHost, event: &mut NeighborChangedEvent) {
+        let _in = dims::enter(event.dimension);
         level.schedule_block_tick(at(event.pos), event.state.block(), 1);
     }
 
     fn tick_block(&self, level: &mut dyn LevelWriteHost, event: &mut TickBlockEvent) -> Flow {
+        let _in = dims::enter(event.dimension);
         let pos = at(event.pos);
         let text = level.state_string(event.state).filter(|t| !flag(t, "receiver"));
-        if let Some(text) = text.filter(|_| event.dimension == LevelDimension::Overworld) {
+        if let Some(text) = text.filter(|_| dims::runs()) {
             Self::transmit(level, pos, &text);
             for cell in [pos, add(pos, facing_of(&text).opposite().vector())] {
                 if let Some(state) = level.block_state(cell) {
@@ -716,12 +729,13 @@ impl BlockPart for LinkPart {
     }
 
     fn block_signal(&self, level: &dyn LevelHost, event: &mut BlockSignalEvent) {
+        let _in = dims::enter(event.dimension);
         event.signal = 0;
         let Some(text) = level.state_string(event.state).filter(|t| flag(t, "receiver")) else {
             return;
         };
         let side = dir_from_api(event.face).opposite();
-        if event.dimension == LevelDimension::Overworld && (!event.direct || side == facing_of(&text)) {
+        if dims::runs() && (!event.direct || side == facing_of(&text)) {
             event.signal = redstone().links.get(&at(event.pos)).map_or(0, |l| l.received);
         }
     }
@@ -799,6 +813,7 @@ impl BlockPart for DiodePart {
 
     /// `checkTickOnNeighbor`. The template's own check follows and finds the tick scheduled.
     fn neighbor_changed(&self, level: &mut dyn LevelWriteHost, event: &mut NeighborChangedEvent) {
+        let _in = dims::enter(event.dimension);
         let Some(text) = level.state_string(event.state) else { return };
         let (pos, facing) = (at(event.pos), facing_of(&text));
         let back = input(level, pos, facing) != flag(&text, "powered");
@@ -810,6 +825,7 @@ impl BlockPart for DiodePart {
     }
 
     fn tick_block(&self, level: &mut dyn LevelWriteHost, event: &mut TickBlockEvent) -> Flow {
+        let _in = dims::enter(event.dimension);
         let Some(text) = level.state_string(event.state) else { return Flow::Cancel };
         let (pos, facing) = (at(event.pos), facing_of(&text));
         let (was, on) = (flag(&text, "powered"), input(level, pos, facing));
@@ -838,6 +854,7 @@ impl BlockPart for DiodePart {
     }
 
     fn block_signal(&self, level: &dyn LevelHost, event: &mut BlockSignalEvent) {
+        let _in = dims::enter(event.dimension);
         let on = level.state_string(event.state).is_some_and(|t| {
             dir_from_api(event.face).opposite() == facing_of(&t)
                 && flag(&t, "powering") != flag(&t, "inverted")

@@ -207,6 +207,11 @@ pub struct MachineStorage {
     pub arms: HashMap<BlockKey3, crate::arm_hooks::Arm>,
     pub vaults: crate::vault_hooks::Vaults,
     pub windmills: crate::windmills::Windmills,
+    pub actuators: crate::actuators::Actuators,
+    pub bodies: crate::contraptions::Bodies,
+    pub gantries: crate::gantries::Gantries,
+    /// Who placed a machine that gives advancements.
+    pub owners: HashMap<BlockKey3, u128>,
     pub sequencers: HashMap<BlockKey3, crate::sequenced_gearshift::Sequencer>,
     /// Boxes of Super Glue, `SuperGlueEntity` in Create.
     pub glue: Vec<crate::engine::contraption::glue::Volume>,

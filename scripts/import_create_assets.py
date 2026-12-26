@@ -43,6 +43,12 @@ def find_create_jar(repo_root: str) -> str:
     )
 
 
+BELT_SCROLL_FRAMES = 128
+BELT_FLAT_PARTS = ["start", "middle", "end", "start_bottom", "middle_bottom", "end_bottom"]
+BELT_DIAGONAL_PARTS = ["diagonal_start", "diagonal_middle", "diagonal_end"]
+ROPE_COIL_FRAMES = 64
+
+
 def scroll_belt_model(model, texture, shift_px):
     """Retarget a belt model onto a 16x32 scroll strip, `shift_px` pixels along it."""
     out = {
@@ -86,6 +92,20 @@ def generate_belt_frames(create_assets: str) -> int:
                     json.dump(body, f, separators=(",", ":"))
                 written += 1
     return written
+
+
+def generate_rope_coils(create_assets: str) -> int:
+    """`AbstractPulleyRenderer.scrollCoil`: the coil of a Rope Pulley at every step of its scroll."""
+    folder = os.path.join(create_assets, "models", "block", "rope_pulley")
+    with open(os.path.join(folder, "rope_coil.json"), "r", encoding="utf-8") as f:
+        model = json.load(f)
+    out = os.path.join(folder, "coil_scroll")
+    os.makedirs(out, exist_ok=True)
+    for frame in range(ROPE_COIL_FRAMES):
+        body = scroll_belt_model(model, "create:block/rope_pulley_coil_scroll", 16.0 * frame / ROPE_COIL_FRAMES)
+        with open(os.path.join(out, f"{frame}.json"), "w", encoding="utf-8") as f:
+            json.dump(body, f, separators=(",", ":"))
+    return ROPE_COIL_FRAMES
 
 
 def generate_crafter_belts(create_assets: str) -> int:
@@ -472,7 +492,8 @@ TUNNEL_MODES = [
 ARM_MODES = ("round_robin", "forced_round_robin", "prefer_first")
 # `WindmillBearingBlockEntity.RotationDirection`: the icon's column and row.
 ROTATION_MODES = {"clockwise": (3, 1), "counter_clockwise": (4, 5)}
-MOVEMENT_MODES = {"rotate_place": (6, 1), "rotate_place_returned": (7, 1), "rotate_never_place": (8, 1)}
+MOVEMENT_MODES = {"rotate_place": (6, 1), "rotate_place_returned": (7, 1), "rotate_never_place": (8, 1),
+                  "move_place": (9, 1), "move_place_returned": (10, 1), "move_never_place": (11, 1)}
 
 
 def write_mode_icon(write, icons, folder, name, column, row):
@@ -895,6 +916,7 @@ def import_jei_pages(repo_root, source=None):
         ("gui/icons.png", "gui/sprites/gui/icons.png"),
         ("gui/sequencer.png", "gui/sprites/gui/sequencer.png"),
         ("gui/widgets.png", "gui/sprites/gui/widgets.png"),
+        ("gui/advancements.png", "gui/advancements.png"),
         ("fluid/potion_still.png", "fluid/potion_still.png"),
         ("fluid/potion_still.png.mcmeta", "fluid/potion_still.png.mcmeta"),
     ):
@@ -911,6 +933,16 @@ def main():
         # Only needs an `assets/` folder that was already imported, not the JAR.
         n = generate_belt_frames(os.path.join(repo_root, "assets", "create"))
         print(f"Generated {n} belt scroll models in assets/create/models/block/belt_scroll/")
+        return
+    if "--gantry" in sys.argv[1:]:
+        # `--gantry <Create source>`: the cogs of a Gantry Carriage, `AllPartialModels.GANTRY_COGS`
+        source = os.path.join(sys.argv[sys.argv.index("--gantry") + 1], "src/main/resources/assets/create")
+        name = "models/block/gantry_carriage/wheels.json"
+        shutil.copy(os.path.join(source, name), os.path.join(repo_root, "assets", "create", name))
+        print("Copied the Gantry Carriage cogs")
+        return
+    if "--pulley" in sys.argv[1:]:
+        print(f"Generated {generate_rope_coils(os.path.join(repo_root, 'assets', 'create'))} rope coil models")
         return
     if "--crafter" in sys.argv[1:]:
         n = generate_crafter_belts(os.path.join(repo_root, "assets", "create"))
@@ -1098,6 +1130,7 @@ def main():
 
     print(f"  Generated {generate_item_models(create_assets)} item models + the fluid surface models")
     print(f"  Generated {generate_belt_frames(create_assets)} belt scroll models")
+    print(f"  Generated {generate_rope_coils(create_assets)} rope coil models")
     print(f"  Generated {generate_crafter_belts(create_assets)} Mechanical Crafter models")
     print(f"  Generated {generate_vault_models(create_assets)} Item Vault models")
     print(f"  Generated {generate_tank_models(create_assets)} Fluid Tank models")
