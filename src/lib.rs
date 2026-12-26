@@ -2329,6 +2329,9 @@ impl Hooks for CreateMod {
 
     fn entity_join_level(&self, host: &mut dyn ServerHost, event: &mut mod_api::EntityJoinLevelEvent<'_>) -> Flow {
         let _in = dims::enter(dims::named(event.dimension));
+        if event.kind == "minecraft:item_display" {
+            eprintln!("[seatdbg] join {} from disk {}", event.entity, event.loaded_from_disk);
+        }
         seats::joined(event.kind, event.entity);
         if event.kind == "minecraft:item" && package_entity::replaces(host, event.entity, event.pos) {
             event.cancelled = true;
@@ -2337,8 +2340,16 @@ impl Hooks for CreateMod {
         Flow::Continue
     }
 
+    fn entities_load(&self, _host: &mut dyn ServerHost, event: &mut mod_api::EntitiesLoadEvent<'_>) {
+        let _in = dims::enter(dims::named(event.dimension));
+        if event.count > 0 {
+            seats::loaded(event.chunk);
+        }
+    }
+
     fn entity_leave_level(&self, _host: &mut dyn ServerHost, event: &mut mod_api::EntityLeaveLevelEvent<'_>) {
         let _in = dims::enter(dims::named(event.dimension));
+        seats::left(event.kind, event.entity);
         if event.kind == package_entity::KIND {
             package_entity::left(event.entity);
         }
