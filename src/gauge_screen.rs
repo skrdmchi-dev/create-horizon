@@ -6,7 +6,8 @@ use mod_api::*;
 
 use crate::gauge_hooks::{Ask, ID, Settings, start_connecting};
 use crate::gauges::{At, Gauges};
-use crate::stock_screen::{Field, SHIFT, alpha, centred, inside, line, play, tooltip};
+use crate::addresses::{self, AddressBox};
+use crate::stock_screen::{SHIFT, alpha, centred, inside, line, play, tooltip};
 use crate::{CreateState, state};
 
 const SHEET: &str = "create:gui/factory_gauge";
@@ -45,7 +46,7 @@ struct Config {
     inputs: Vec<(At, Option<ItemStack>, u32)>,
     item: Option<ItemStack>,
     output: u32,
-    address: Field,
+    address: AddressBox,
     focused: bool,
     expiry: i32,
     /// `craftingActive`
@@ -109,6 +110,11 @@ fn part([x, y]: [f32; 2], restocker: bool, spot: Spot) -> [f32; 4] {
         _ => (167.0, h - 25.0, 18.0, 18.0),
     };
     [x + dx, y + dy, w, h]
+}
+
+fn address_spot(at: [f32; 2], restocker: bool) -> addresses::Spot {
+    let [x, y, w, h] = part(at, restocker, Spot::Address);
+    addresses::Spot { at: [x, y], size: [w, h], above: false }
 }
 
 const CHOOSE_SIZE: [f32; 2] = [184.0, 196.0];
@@ -175,21 +181,23 @@ impl Ui {
     }
 
     /// `FactoryPanelScreen`
-    pub fn settings(gauges: &Gauges<ItemStack>, at: At) -> Option<Self> {
+    /// `known` are the addresses to offer.
+    pub fn settings(gauges: &Gauges<ItemStack>, at: At, known: Vec<String>) -> Option<Self> {
         let gauge = gauges.get(at)?;
-        let config = Config {
+        let mut config = Config {
             restocker: gauges.0.get(&at.pos)?.restocker,
             stale: true,
             inputs: Vec::new(),
             item: gauge.filter.clone(),
             output: gauge.output,
-            address: Field::new(gauge.address.clone(), 25),
+            address: AddressBox::new(gauge.address.clone()),
             focused: false,
             expiry: gauge.expiry,
             crafting: !gauge.arrangement.is_empty(),
             recipe: None,
             reset: false,
         };
+        config.address.known = known;
         Some(Self::new(at, Kind::Settings(config)))
     }
 }
@@ -518,6 +526,8 @@ fn render_settings(
         draw.gui_draw_item_decorations_with(&package, [px, py], Some(&promised.to_string()));
     }
 
+    config.address.draw_over(host, draw, address_spot(at, restocker), mouse);
+
     let blue = |text: String| line(text, "#5391E1", false);
     let head = |key: &str, plain: &str| blue(say(key, plain));
     let gray = |key: &str, plain: &str| line(say(key, plain), "gray", false);
@@ -684,7 +694,12 @@ pub fn screen_pressed(host: &dyn ClientHost, screen: &ScreenView<'_>, button: i3
             }
             Kind::Settings(config) => {
                 let over = config.spot(corner(window, size(config.restocker)), screen.mouse);
+                let place = address_spot(corner(window, size(config.restocker)), config.restocker);
+                if config.focused && config.address.click(host, place, screen.mouse) {
+                    return true;
+                }
                 config.focused = over == Some(Spot::Address);
+                config.address.follow(config.focused);
                 let mut send = |change: &dyn Fn(&mut Settings)| {
                     let mut settings = config.settings();
                     change(&mut settings);
@@ -692,7 +707,7 @@ pub fn screen_pressed(host: &dyn ClientHost, screen: &ScreenView<'_>, button: i3
                 };
                 match over {
                     Some(Spot::Address) if button == 1 => {
-                        config.address = Field::new(String::new(), config.address.limit);
+                        config.address.clear();
                         false
                     }
                     Some(Spot::Input(i)) if !config.crafting && !config.restocker => {
@@ -744,6 +759,9 @@ pub fn screen_scrolled(host: &dyn ClientHost, screen: &ScreenView<'_>, up: bool,
         }
         let Some(Ui { kind: Kind::Settings(config), .. }) = &mut st.gauges.client.ui else { return true };
         let at = corner(window, size(config.restocker));
+        if config.address.scroll(host, address_spot(at, config.restocker), screen.mouse, up) {
+            return true;
+        }
         let change = |count: u32, stack: &ItemStack| {
             let step = if shift { 10 } else { 1 };
             let count = if up { count + step } else { count.saturating_sub(step) };
@@ -794,9 +812,16 @@ pub fn screen_key(host: &dyn ClientHost, key: &str) -> bool {
             Kind::Settings(config) if config.focused => Some(config),
             _ => None,
         };
+        let mut typing = typing;
+        if typing.as_mut().is_some_and(|c| c.address.steer(key)) {
+            return true;
+        }
         match (key, typing) {
             ("key.keyboard.escape", _) => return false,
-            ("key.keyboard.enter" | "key.keyboard.keypad.enter", Some(config)) => config.focused = false,
+            ("key.keyboard.enter" | "key.keyboard.keypad.enter", Some(config)) => {
+                config.focused = false;
+                config.address.follow(false);
+            }
             (_, Some(config)) => {
                 config.address.key(key);
             }
@@ -845,7 +870,7 @@ mod tests {
             inputs: vec![(At { pos: Pos::default(), slot: crate::gauges::Slot::TopLeft }, None, 1); 4],
             item: None,
             output: 1,
-            address: Field::default(),
+            address: AddressBox::default(),
             focused: false,
             expiry: -1,
             crafting: false,

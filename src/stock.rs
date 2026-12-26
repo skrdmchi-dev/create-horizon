@@ -100,7 +100,7 @@ pub struct Source<P, T> {
 /// `findPackagersForRequest`. The sources come in the order of their links' priority.
 pub fn plan<P: Copy + PartialEq, T: Clone + PartialEq>(
     order: &[Stack<T>],
-    craft: &[Option<T>],
+    crafts: &[Craft<T>],
     sources: &[Source<P, T>],
     address: &str,
     id: i32,
@@ -112,8 +112,7 @@ pub fn plan<P: Copy + PartialEq, T: Clone + PartialEq>(
     let mut looks: Vec<usize> = Vec::new();
     let mut tracker = None;
     let mut used: Vec<usize> = Vec::new();
-    let crafts = (!craft.is_empty()).then(|| Craft { pattern: craft.to_vec(), count: 1 });
-    let mut context = Some(Context { items: order.to_vec(), crafts: crafts.into_iter().collect() });
+    let mut context = Some(Context { items: order.to_vec(), crafts: crafts.to_vec() });
     for (i, entry) in stacks.iter().enumerate() {
         let mut remaining = entry.count;
         for (index, source) in sources.iter().enumerate() {

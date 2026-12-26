@@ -183,7 +183,7 @@ fn deposit(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, text: &str, pla
         let wanted = if all { (9..36).contains(&slot) } else { slot == hand };
         let id = crate::package_entity::item_id(&*host, stack.item()).unwrap_or_default();
         // `canFitInsideContainerItems`
-        if !wanted || id.ends_with("shulker_box") || !watcher.passes(stack.item()) {
+        if !wanted || id.ends_with("shulker_box") || !watcher.passes(&*host, &stack) {
             continue;
         }
         let Some(stack) = crate::belt_hooks::to_stack(&*host, &stack) else { continue };
@@ -589,7 +589,7 @@ impl BlockPart for HatchPart {
 }
 
 /// `ProperWaterloggedBlock.withWater`
-fn wet(level: &dyn LevelHost, pos: Pos) -> &'static str {
+pub fn wet(level: &dyn LevelHost, pos: Pos) -> &'static str {
     let there = level.block_state(pos).and_then(|s| level.state_string(s));
     if there.is_some_and(|s| s.starts_with("minecraft:water[level=0")) { "true" } else { "false" }
 }

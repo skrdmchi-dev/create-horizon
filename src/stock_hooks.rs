@@ -12,7 +12,7 @@ use crate::engine::placement::Direction as Dir;
 use crate::engine::transport::Stack;
 use crate::funnel_hooks::{Target, dir_to_api};
 use crate::persistence::{child, get, put};
-use crate::stock::{self, Source, Summary};
+use crate::stock::{self, Craft, Source, Summary};
 use crate::tunnels::add;
 use crate::requester::{self, Order, Requester};
 use crate::{CreateState, packager_hooks, resolve_item_id, state};
@@ -110,6 +110,10 @@ pub struct Ticker {
     pub freq: u128,
     /// `previouslyUsedAddress`
     pub address: String,
+    /// The filters that sort the items on the Stock Keeper's screen.
+    pub categories: Vec<ItemStack>,
+    /// `hiddenCategoriesByPlayer`: -1 is what no filter takes.
+    pub hidden: HashMap<u128, Vec<i32>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -131,13 +135,19 @@ pub enum Ask {
     /// `LogisticalStockRequestPacket`
     Stock { ticker: Pos },
     /// `PackageOrderRequestPacket`
-    Order { ticker: Pos, player: u128, items: Vec<Stack<ItemStack>>, address: String },
+    Order { ticker: Pos, player: u128, items: Vec<Stack<ItemStack>>, crafts: Vec<Craft<ItemStack>>, address: String },
     /// The same, for the Redstone Requester in the player's hand.
     Program { ticker: Pos, player: u128, order: Order },
     /// `RedstoneRequesterConfigurationPacket`
     Configure { requester: Pos, order: Order, partial: bool },
     /// `StockKeeperLockPacket`
     Lock { ticker: Pos, player: u128, locked: bool },
+    /// `StockKeeperCategoryEditPacket`
+    Categories { ticker: Pos, filters: Vec<ItemStack> },
+    /// `StockKeeperCategoryHidingPacket`
+    Hide { ticker: Pos, player: u128, hidden: Vec<i32> },
+    /// A filter taken from an inventory slot for the editor, and one given back there.
+    Filter { player: u128, slot: usize, take: Option<ItemStack>, give: Option<ItemStack> },
 }
 
 #[derive(Default)]
@@ -201,7 +211,7 @@ impl Stock {
             }
             Some(Block::Ticker) if !self.tickers.contains_key(&pos) => {
                 let freq = self.placing.remove(&pos).map_or_else(random_id, |p| p.0);
-                self.tickers.insert(pos, Ticker { freq, address: String::new() });
+                self.tickers.insert(pos, Ticker { freq, address: String::new(), categories: Vec::new(), hidden: HashMap::new() });
             }
             Some(Block::Requester) if !self.requesters.contains_key(&pos) => {
                 let freq = self.placing.remove(&pos).map_or_else(random_id, |p| p.0);
@@ -612,7 +622,7 @@ pub fn request(
     level: LevelRef,
     st: &mut CreateState,
     freq: u128,
-    order: &[Stack<ItemStack>],
+    (order, crafts): (&[Stack<ItemStack>], &[Craft<ItemStack>]),
     address: &str,
     busy: usize,
     flashes: &mut Vec<Pos>,
@@ -620,7 +630,7 @@ pub fn request(
     if order.is_empty() {
         return false;
     }
-    let Some(plan) = plan(host, level, st, freq, (order, &[]), address, None, busy) else { return false };
+    let Some(plan) = plan(host, level, st, freq, (order, crafts), address, None, busy) else { return false };
     send(host, level, st, plan, flashes);
     true
 }
@@ -653,7 +663,7 @@ pub fn plan(
     level: LevelRef,
     st: &mut CreateState,
     freq: u128,
-    (order, craft): (&[Stack<ItemStack>], &[Option<ItemStack>]),
+    (order, crafts): (&[Stack<ItemStack>], &[Craft<ItemStack>]),
     address: &str,
     except: Option<Pos>,
     busy: usize,
@@ -679,7 +689,7 @@ pub fn plan(
             group.swap_remove(n)
         })
         .collect();
-    let plan = stock::plan(order, craft, &sources, address, random_id() as i32);
+    let plan = stock::plan(order, crafts, &sources, address, random_id() as i32);
     let full = |p: &Pos| st.storage.packagers.get(p).is_none_or(|p| p.queue.len() >= busy);
     (!plan.iter().any(|(p, _)| full(p))).then_some(plan)
 }
@@ -722,6 +732,7 @@ pub struct StockWrites {
     sounds: Vec<(Pos, &'static str, f32, f32)>,
     programs: Vec<(u128, u128, Order, Pos)>,
     requesters: requester::Writes,
+    filters: Vec<(u128, usize, Option<ItemStack>, Option<ItemStack>)>,
 }
 
 pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, writes: &mut StockWrites) {
@@ -753,7 +764,7 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, wr
                     ui.receive(summary);
                 }
             }
-            Ask::Order { ticker, player, items, address } => {
+            Ask::Order { ticker, player, items, crafts, address } => {
                 let Some(at) = st.stock.tickers.get_mut(&ticker) else { continue };
                 let freq = at.freq;
                 at.address.clone_from(&address);
@@ -763,7 +774,7 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, wr
                 writes.sounds.push((ticker, "create:stock_ticker_request", 1.0, 1.0));
                 st.awards.push((player, "stock_ticker"));
                 flashes.push(ticker);
-                request(host, level, st, freq, &items, &address, BUSY, &mut flashes);
+                request(host, level, st, freq, (&items, &crafts), &address, BUSY, &mut flashes);
             }
             Ask::Program { ticker, player, order } => {
                 let Some(at) = st.stock.tickers.get_mut(&ticker) else { continue };
@@ -779,6 +790,21 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, wr
                     it.partial = partial;
                 }
             }
+            Ask::Categories { ticker, filters } => {
+                if let Some(at) = st.stock.tickers.get_mut(&ticker) {
+                    at.categories = filters;
+                }
+            }
+            Ask::Hide { ticker, player, hidden } => {
+                if let Some(at) = st.stock.tickers.get_mut(&ticker) {
+                    if hidden.is_empty() {
+                        at.hidden.remove(&player);
+                    } else {
+                        at.hidden.insert(player, hidden);
+                    }
+                }
+            }
+            Ask::Filter { player, slot, take, give } => writes.filters.push((player, slot, take, give)),
             Ask::Lock { ticker, player, locked } => {
                 let Some(freq) = st.stock.tickers.get(&ticker).map(|t| t.freq) else { continue };
                 if st.stock.may_administrate(freq, player)
@@ -812,6 +838,25 @@ pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: StockWri
             && let Some(stack) = requester::program(&*host, &stack, is_requester.then_some(freq), &order, ticker)
         {
             let _ = who.set_inventory_slot(host, slot, Some(stack));
+        }
+    }
+    for (player, slot, take, give) in writes.filters {
+        let Some(who) = host.player(player) else { continue };
+        let there = |host: &dyn Host| {
+            let all = who.inventory_slots(host).unwrap_or_default();
+            all.into_iter().find(|(i, _)| *i as usize == slot).map(|(_, s)| s)
+        };
+        if let Some(take) = take
+            && let Some(held) = there(&*host).filter(|h| h.same_item(&take) && h.same_components(&take))
+        {
+            let _ = who.set_inventory_slot(host, slot as u32, held.shrink(take.count()));
+        }
+        if let Some(give) = give {
+            if slot < 36 && there(&*host).is_none() {
+                let _ = who.set_inventory_slot(host, slot as u32, Some(give));
+            } else {
+                let _ = who.give_stack(host, give);
+            }
         }
     }
     for (pos, sound, volume, pitch) in writes.sounds {

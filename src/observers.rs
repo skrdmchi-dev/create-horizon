@@ -3,7 +3,6 @@
 //! redstone blocks (`Redstone::watchers`), where a signal can be read at any time.
 use mod_api::*;
 
-use crate::basin_hooks::emptied;
 use crate::belt_hooks::block_string;
 use crate::dims;
 use crate::engine::kinetics::{Axis, Pos};
@@ -14,7 +13,7 @@ use crate::fixtures::HATCH;
 use crate::gearshifts::prop;
 use crate::redstone::redstone;
 use crate::tunnels::add;
-use crate::{CreateState, dir_from_api, replace_prop_in_state_str as with, resolve_item_with_state};
+use crate::{CreateState, dir_from_api, filters, replace_prop_in_state_str as with};
 
 pub const THRESHOLD: &str = "create:stockpile_switch";
 pub const SMART: &str = "create:content_observer";
@@ -130,8 +129,8 @@ impl Watcher {
         self.lazy = 0;
     }
 
-    pub fn passes(&self, item: ItemKey) -> bool {
-        self.filter.as_ref().is_none_or(|f| f.item() == item)
+    pub fn passes(&self, host: &dyn Host, stack: &ItemStack) -> bool {
+        filters::test(host, self.filter.as_ref(), stack)
     }
 }
 
@@ -409,7 +408,6 @@ fn count(
     st: &mut CreateState,
     pos: Pos,
     watcher: &Watcher,
-    wanted: Option<&str>,
 ) -> (Holds, i32, i32) {
     let (mut now, mut max, mut holds) = (0, 0, Holds::Nothing);
     let state = block_string(&*host, level, pos).unwrap_or_default();
@@ -423,13 +421,13 @@ fn count(
             for slot in 0..target.slots() {
                 let stack = target.stack(slot);
                 max += fits(&state, stack.as_ref().map_or(64, |s| s.maximum));
-                now += stack.filter(|s| watcher.passes(s.payload.item())).map_or(0, |s| s.count);
+                now += stack.filter(|s| watcher.passes(target.host(), &s.payload)).map_or(0, |s| s.count);
             }
         }
         if holds == Holds::Items && id_of(&state) == "create:depot" {
             max += 8 * 64;
             let outputs = st.storage.depot_outputs.get(&pos).into_iter().flatten();
-            now += outputs.filter(|h| wanted.is_none_or(|w| w == h.item_id)).map(|h| h.count).sum::<u32>();
+            now += outputs.filter(|h| h.stack(&*host).is_some_and(|s| watcher.passes(&*host, &s))).map(|h| h.count).sum::<u32>();
         }
     }
     let (mut now, mut max) = (now as i32, max as i32);
@@ -439,15 +437,10 @@ fn count(
         }
         for (fluid, space) in tanks {
             max += space;
-            now += fluid.filter(|(id, _)| lets_fluid(wanted, id)).map_or(0, |f| f.1);
+            now += fluid.filter(|(id, _)| filters::test_fluid(&*host, watcher.filter.as_ref(), id)).map_or(0, |f| f.1);
         }
     }
     (holds, now, max)
-}
-
-/// `FilterItemStack.test(FluidStack)`: only what empties into a fluid lets that one through.
-pub fn lets_fluid(wanted: Option<&str>, fluid: &str) -> bool {
-    wanted.is_none_or(|item| emptied(item).is_some_and(|e| e.2 == fluid))
 }
 
 /// What a Smart Observer sees this tick: for how long it lights up.
@@ -457,36 +450,36 @@ fn seen(
     st: &mut CreateState,
     pos: Pos,
     watcher: &Watcher,
-    wanted: Option<&str>,
 ) -> Option<u8> {
     let state = block_string(&*host, level, pos)?;
-    if wanted == Some(id_of(&state)) {
+    let filter = watcher.filter.as_ref();
+    if filter.is_some() && filters::test_id(&*host, filter, id_of(&state)) {
         return Some(3);
     }
     if st.belts.segment(pos).is_some() {
-        return st.belts.any_centred(pos, 0.45, |item| watcher.passes(item.item())).then_some(DELAY);
+        return st.belts.any_centred(pos, 0.45, |item| watcher.passes(&*host, item)).then_some(DELAY);
     }
     if id_of(&state) == "create:depot" {
         let held = st.storage.depots.get(&pos).filter(|_| st.storage.depot_ready(pos));
-        return held.filter(|h| wanted.is_none_or(|w| w == h.item_id)).map(|_| DELAY);
+        return held.filter(|h| h.stack(&*host).is_some_and(|s| watcher.passes(&*host, &s))).map(|_| DELAY);
     }
     if let Some(pipe) = st.storage.pipes.get(pos) {
         let flows = pipe.sides.iter().flatten().filter_map(|c| c.flow.as_ref());
         let mut here = flows.filter(|f| f.inbound && f.complete);
-        return here.any(|f| lets_fluid(wanted, &f.fluid)).then_some(DELAY);
+        return here.any(|f| filters::test_fluid(&*host, filter, &f.fluid)).then_some(DELAY);
     }
     if let Some(conveyor) = st.chains.all.get(&pos) {
-        return conveyor.looping.iter().any(|p| watcher.passes(p.item.payload.item())).then_some(DELAY);
+        return conveyor.looping.iter().any(|p| watcher.passes(&*host, &p.item.payload)).then_some(DELAY);
     }
     let fluids = tanks(st, pos).unwrap_or_default();
-    if fluids.into_iter().any(|(f, _)| f.is_some_and(|f| f.1 > 0 && lets_fluid(wanted, &f.0))) {
+    if fluids.into_iter().any(|(f, _)| f.is_some_and(|f| f.1 > 0 && filters::test_fluid(&*host, filter, &f.0))) {
         return Some(DELAY);
     }
     let CreateState { storage, belts, item_names, .. } = st;
     let mut target = Target::whole(host, level, storage, Some(belts), item_names, pos)?;
     (0..target.slots())
         .any(|slot| {
-            target.stack(slot).is_some_and(|s| watcher.passes(s.payload.item())) && target.take(slot, 1, true) > 0
+            target.stack(slot).is_some_and(|s| watcher.passes(target.host(), &s.payload)) && target.take(slot, 1, true) > 0
         })
         .then_some(DELAY)
 }
@@ -500,10 +493,6 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, wr
     for (pos, mut watcher) in watchers {
         let Some(text) = block_string(&*host, level, pos).filter(|t| is(t)) else { continue };
         let target = add(pos, looks(&text).vector());
-        // An item without a name lets nothing through.
-        let filter = watcher.filter.as_ref().map(ItemStack::item);
-        let wanted = filter.map(|f| resolve_item_with_state(&*host, st, f).unwrap_or_default());
-        let wanted = wanted.as_deref();
         let mut scheduled = false;
         if let Some(left) = &mut watcher.scheduled {
             *left -= 1;
@@ -529,7 +518,7 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, wr
                 watcher.lazy -= 1;
             } else if level.block_state(&*host, target).is_some() {
                 watcher.lazy = 10;
-                let (holds, now, max) = count(host, level, st, target, &watcher, wanted);
+                let (holds, now, max) = count(host, level, st, target, &watcher);
                 threshold.holds = holds;
                 if let Some((shown, changed)) = threshold.read((holds != Holds::Nothing).then_some((now, max))) {
                     writes.states.push((pos, "level", shown.to_string(), changed));
@@ -550,8 +539,8 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, wr
                 }
             }
             // `onFunnelTransfer`
-            let through = passed.iter().any(|(at, item)| *at == target && watcher.passes(*item));
-            let sees = seen(host, level, st, target, &watcher, wanted);
+            let through = passed.iter().any(|(at, item)| *at == target && watcher.passes(&*host, item));
+            let sees = seen(host, level, st, target, &watcher);
             if let Some(stays) = sees.or(through.then_some(4)) {
                 (ticks, on) = (stays, true);
                 watcher.scheduled = None;

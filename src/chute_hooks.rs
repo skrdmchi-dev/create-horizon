@@ -22,6 +22,7 @@ use crate::engine::kinetics::{Axis, Pos};
 use crate::engine::placement::Direction as Dir;
 use crate::engine::transport::Stack;
 use crate::funnel_hooks::{self, FilterChange, Target};
+use crate::filters;
 use crate::funnels::{FunnelState, extract, insert_stacked};
 use crate::recipes::MachineStorage;
 use crate::tunnels::{add, above, below};
@@ -222,16 +223,20 @@ impl ChuteAccess<ItemStack> for Access<'_> {
             .map(|n| n.rpm)
     }
 
+    fn lets(&self, filter: &ItemStack, item: &ItemStack) -> bool {
+        filters::test(&*self.host, Some(filter), item)
+    }
+
     fn pull(
         &mut self,
         pos: Pos,
         side: Dir,
-        test: &dyn Fn(&ItemStack) -> bool,
+        filter: Option<&ItemStack>,
         amount: u32,
         exact: bool,
     ) -> Option<Stack<ItemStack>> {
         let mut target = self.target(pos, side)?;
-        let stack = extract(&mut target, |s| test(&s.payload), exact, amount, false);
+        let stack = extract(&mut target, |t, s| filters::test(t.host(), filter, &s.payload), exact, amount, false);
         target.finish();
         stack
     }
@@ -294,14 +299,14 @@ impl ChuteAccess<ItemStack> for Access<'_> {
     fn take_transported(
         &mut self,
         pos: Pos,
-        test: &dyn Fn(&ItemStack) -> bool,
+        filter: Option<&ItemStack>,
     ) -> Option<Stack<ItemStack>> {
         if self.belts.segment(pos).is_some() {
-            return self.belts.take_centred(pos, test);
+            return self.belts.take_centred(pos, &|i| filters::test(&*self.host, filter, i));
         }
         let held = self.storage.depots.get(&pos).filter(|h| h.count > 0)?;
         let item = held.stack(self.host)?;
-        let stack = to_stack(self.host, &item).filter(|s| test(&s.payload))?;
+        let stack = to_stack(self.host, &item).filter(|s| filters::test(&*self.host, filter, &s.payload))?;
         self.storage.depots.remove(&pos);
         Some(stack)
     }
@@ -310,14 +315,14 @@ impl ChuteAccess<ItemStack> for Access<'_> {
         &mut self,
         low: [f64; 3],
         high: [f64; 3],
-        test: &dyn Fn(&ItemStack) -> bool,
+        filter: Option<&ItemStack>,
     ) -> Option<(Stack<ItemStack>, f64)> {
         let (i, (entity, item, at)) = self.items.iter().enumerate().find(|(i, (_, item, at))| {
             let box_low = [at[0] - 0.125, at[1], at[2] - 0.125];
             let box_high = [at[0] + 0.125, at[1] + 0.25, at[2] + 0.125];
             !self.taken.contains(i)
                 && (0..3).all(|k| box_low[k] < high[k] && box_high[k] > low[k])
-                && test(item)
+                && filters::test(&*self.host, filter, item)
         })?;
         let stack = to_stack(self.host, item)?;
         self.taken.insert(i);
@@ -410,7 +415,7 @@ pub(crate) fn tick_chutes(
         let Some(mut stack) = to_stack(host, item) else {
             continue;
         };
-        let moved = chute.insert(&stack, false);
+        let moved = chute.insert(&stack, false, &filters::lets(&*host));
         if moved > 0 {
             taken.insert(i);
             stack.count -= moved;

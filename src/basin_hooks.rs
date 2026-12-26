@@ -102,7 +102,7 @@ pub struct Segment {
 pub struct BasinState {
     pub core: Basin<ItemKind, String>,
     /// The recipe filter: only recipes with this result are made.
-    pub filter: Option<String>,
+    pub filter: Option<HeldItem>,
     /// The side it pours out of, as its block shows. `None` is down: things stay inside.
     pub facing: Option<Dir>,
     /// `preferredSpoutput` and `disabledSpoutputs`, both set with a Wrench.
@@ -263,13 +263,17 @@ impl BasinState {
 
     /// `BasinRecipe.match`
     fn matches(&mut self, host: &dyn Host, recipe: &'static BasinRecipe, random: &mut BeltRandom) -> bool {
-        let passes = self.filter.as_deref().is_none_or(|filter| match recipe.results.first() {
-            Some((result, _)) => *result == filter,
-            None => emptied(filter).is_some_and(|e| recipe.fluid_results.first().is_some_and(|f| f.0 == e.2)),
-        });
         // Most recipes fail here, before anything is looked up.
         let present = |any: &&[&str]| (0..SLOTS).any(|s| self.core.item(s).is_some_and(|i| any.contains(&i.key.id.as_str())));
-        if !passes || !recipe.items.iter().all(present) {
+        if !recipe.items.iter().all(present) {
+            return false;
+        }
+        let filter = self.filter.as_ref();
+        let passes = match recipe.results.first() {
+            Some((result, _)) => crate::filters::passes_id(host, filter, result),
+            None => recipe.fluid_results.first().is_some_and(|f| crate::filters::passes_fluid(host, filter, f.0)),
+        };
+        if !passes {
             return false;
         }
         let engine = recipe.engine(host);
@@ -505,7 +509,7 @@ fn clear_overflow(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateSta
     for item in &mut waiting {
         crate::ensure_item_cache(host, st);
         let Some(stack) = HeldItem::from_kind(item.key.clone(), 1).stack(host).and_then(|s| to_stack(host, &s)) else { continue };
-        if st.funnels.get(output).is_some_and(|f| !f.passes(stack.payload.item())) {
+        if st.funnels.get(output).is_some_and(|f| !f.passes(&*host, &stack.payload)) {
             continue;
         }
         let stack = crate::engine::transport::Stack { count: item.count, ..stack };

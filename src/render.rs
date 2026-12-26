@@ -1784,9 +1784,10 @@ pub fn draw_saw_items(
             .map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2))
             .sum::<f64>()
             <= 100.0;
-        let Some(id) = saw.filter.as_ref().filter(|_| near) else {
+        let Some(filter) = saw.filter.as_ref().filter(|_| near) else {
             continue;
         };
+        let id = &filter.item_id;
         let state = level.and_then(|l| crate::belt_hooks::block_string(host, l, pos));
         let Some(slot) = state.as_deref().and_then(crate::saw::filter_slot) else {
             continue;
@@ -1794,7 +1795,7 @@ pub fn draw_saw_items(
         match models.item_look(id) {
             Some(look) => {
                 let light = sample_light(host, level, [pos[0], pos[1] + 1, pos[2]]);
-                if let Some(copy) = filter_copy(host, models, &look, (id, None), pos, slot_pose(slot), light) {
+                if let Some(copy) = filter_copy(host, models, &look, (id, filter.data.as_deref()), pos, slot_pose(slot), light) {
                     let _ = draw.draw_model_instances(look.model, &[copy]);
                 }
             }
@@ -1802,14 +1803,15 @@ pub fn draw_saw_items(
         }
     }
     let smart = storage.pipes.iter().filter_map(|(pos, p)| Some((pos, p.filter.as_ref()?)));
-    for (pos, id) in smart {
+    for (pos, filter) in smart {
+        let id = &filter.item_id;
         let near = (0..3).map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).sum::<f64>() <= 100.0;
         let state = level.filter(|_| near).and_then(|l| crate::belt_hooks::block_string(host, l, pos));
         let Some(slot) = state.as_deref().and_then(crate::pipe_hooks::filter_slot) else { continue };
         match models.item_look(id) {
             Some(look) => {
                 let light = sample_light(host, level, pos);
-                if let Some(copy) = filter_copy(host, models, &look, (id, None), pos, slot_pose(slot), light) {
+                if let Some(copy) = filter_copy(host, models, &look, (id, filter.data.as_deref()), pos, slot_pose(slot), light) {
                     let _ = draw.draw_model_instances(look.model, &[copy]);
                 }
             }
@@ -2027,14 +2029,15 @@ pub fn draw_basins(
                 item(id, None, pose);
             }
         }
-        if let Some(id) = basin.filter.as_deref().filter(|_| away <= 100.0) {
+        if let Some(filter) = basin.filter.as_ref().filter(|_| away <= 100.0) {
+            let id = filter.item_id.as_str();
             let look = models.item_look(id);
             for side in crate::tunnels::HORIZONTAL {
                 let slot = slot_pose(slot(side));
                 match look {
                     Some(look) => {
                         let light = sample_face_light(host, level, pos, side);
-                        if let Some(copy) = filter_copy(host, models, &look, (id, None), pos, slot, light) {
+                        if let Some(copy) = filter_copy(host, models, &look, (id, filter.data.as_deref()), pos, slot, light) {
                             push(&mut batches, look.model, copy);
                         }
                     }
@@ -4440,7 +4443,9 @@ fn push_slot_label(
     let star = label[0].0 == "*";
     let width = if star { 4.0 } else { 6.0 * count as f32 };
     let block_item = filter.is_some_and(|f| host.item_block(f.item()).is_some());
+    let is_filter = filter.is_some_and(|f| crate::filters::is_filter(&f.item().id(host)));
     let (mut x, mut y, z, scale) = match (filter, block_item) {
+        _ if is_filter => (17.5 - width - 5.0, 3.0, 7.0, 1.5),
         (None, _) => (17.5 - width - 15.0, -6.0, 7.0 - 2.75, 1.65),
         (Some(_), true) => (17.5 - width - 7.0, 5.0, 17.25, 1.5),
         (Some(_), false) => (17.5 - width - 7.0, 5.0, 7.0, 1.5),
@@ -4450,7 +4455,7 @@ fn push_slot_label(
         y += 3.0;
     }
     let mut cells = std::collections::BTreeMap::new();
-    let glyphs = label.iter().flat_map(|(text, color)| text.chars().map(move |c| (c, 0xFF00_0000 | color)));
+    let glyphs = label.iter().flat_map(|(text, color)| text.chars().map(move |c| (c, 0xFF00_0000 | if is_filter { 0xFF_FFFF } else { *color })));
     for (i, (ch, color)) in glyphs.enumerate() {
         for (row, bits) in crate::value_settings::glyph_5x7(ch).into_iter().enumerate() {
             for bit in 0..5 {

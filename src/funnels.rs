@@ -448,9 +448,9 @@ pub trait Slots<T> {
 }
 
 /// `ItemHelper.extract` with an `ExtractionCountMode`.
-pub fn extract<T: Clone + PartialEq>(
-    inventory: &mut impl Slots<T>,
-    mut test: impl FnMut(&Stack<T>) -> bool,
+pub fn extract<T: Clone + PartialEq, I: Slots<T>>(
+    inventory: &mut I,
+    mut test: impl FnMut(&I, &Stack<T>) -> bool,
     exact: bool,
     amount: u32,
     simulate: bool,
@@ -469,7 +469,7 @@ pub fn extract<T: Clone + PartialEq>(
             let have = found.as_ref().map_or(0, |s| s.count);
             let count = inventory.take(slot, (amount - have).min(in_slot.maximum), true);
             let stack = Stack { count, ..in_slot };
-            if count == 0 || rejected.contains(&stack.payload) || !test(&stack) {
+            if count == 0 || rejected.contains(&stack.payload) || !test(inventory, &stack) {
                 continue;
             }
             match &mut found {

@@ -787,7 +787,7 @@ fn deploy(host: &mut dyn ServerHost, level: LevelRef, d: Deploy) {
             return Some(dep);
         }
         // `tryGrabbingItem`
-        let Some(taken) = take_one(host, &mut st, owner, |s| dep.passes(s)) else { return Some(dep) };
+        let Some(taken) = take_one(host, &mut st, owner, |s| dep.passes(&*host, s)) else { return Some(dep) };
         with_deployer(host, &mut st, owner, d.at, |dep| dep.set_hand(Some(taken)))?;
         read(host, &mut st)
     });
@@ -824,7 +824,7 @@ fn deploy(host: &mut dyn ServerHost, level: LevelRef, d: Deploy) {
             for (stack, limit) in done.others.iter().zip(limits) {
                 dep.give(stack.clone(), limit);
             }
-            dep.take_excess()
+            dep.take_excess(&*host)
         })
     });
     // Put down in the meantime, it has nowhere to keep them.

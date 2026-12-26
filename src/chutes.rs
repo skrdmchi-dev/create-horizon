@@ -238,6 +238,9 @@ pub struct Chute<T> {
     pub extracting: bool,
 }
 
+/// Whether the filter, the first one, lets an item through.
+pub type Lets<'a, T> = &'a dyn Fn(&T, &T) -> bool;
+
 impl<T: Clone + PartialEq + SameItem> Chute<T> {
     fn new(state: ChuteState) -> Self {
         Self {
@@ -268,8 +271,8 @@ impl<T: Clone + PartialEq + SameItem> Chute<T> {
         chute::motion(self.push, self.pull)
     }
 
-    pub fn passes(&self, item: &T) -> bool {
-        self.filter.item.as_ref().is_none_or(|f| f.same_item(item))
+    fn passes(&self, item: &T, lets: Lets<T>) -> bool {
+        self.filter.item.as_ref().is_none_or(|f| lets(f, item))
     }
 
     /// `canActivate`
@@ -278,8 +281,8 @@ impl<T: Clone + PartialEq + SameItem> Chute<T> {
     }
 
     /// `canAcceptItem`
-    pub fn accepts(&self, item: &T) -> bool {
-        self.item.is_none() && self.active() && self.passes(item)
+    pub fn accepts(&self, item: &T, lets: Lets<T>) -> bool {
+        self.item.is_none() && self.active() && self.passes(item, lets)
     }
 
     pub fn put(&mut self, stack: Stack<T>, position: f32) {
@@ -303,8 +306,8 @@ impl<T: Clone + PartialEq + SameItem> Chute<T> {
     }
 
     /// `ChuteItemHandler.insertItem`: how many went in.
-    pub fn insert(&mut self, stack: &Stack<T>, simulate: bool) -> u32 {
-        if !self.accepts(&stack.payload) {
+    pub fn insert(&mut self, stack: &Stack<T>, simulate: bool, lets: Lets<T>) -> u32 {
+        if !self.accepts(&stack.payload, lets) {
             return 0;
         }
         let count = stack.count.min(stack.maximum);
@@ -372,7 +375,11 @@ impl<T: Clone + PartialEq + SameItem> Chute<T> {
 }
 
 /// What chutes ask of the rest of the world. Positions are those of the other block.
-pub trait ChuteAccess<T> {
+pub trait ChuteAccess<T: SameItem> {
+    /// Whether `filter` lets `item` through.
+    fn lets(&self, filter: &T, item: &T) -> bool {
+        filter.same_item(item)
+    }
     /// The speed of the Encased Fan at `pos` if it faces `facing`.
     fn fan(&self, pos: Pos, facing: Dir) -> Option<f32>;
     /// `handleInput`: `None` when there is nothing to take.
@@ -380,7 +387,7 @@ pub trait ChuteAccess<T> {
         &mut self,
         pos: Pos,
         side: Dir,
-        test: &dyn Fn(&T) -> bool,
+        filter: Option<&T>,
         amount: u32,
         exact: bool,
     ) -> Option<Stack<T>>;
@@ -395,13 +402,13 @@ pub trait ChuteAccess<T> {
     /// Whether the block has a `TransportedItemStackHandlerBehaviour`.
     fn transports(&self, pos: Pos) -> bool;
     /// The first matching stack in the middle of that block.
-    fn take_transported(&mut self, pos: Pos, test: &dyn Fn(&T) -> bool) -> Option<Stack<T>>;
+    fn take_transported(&mut self, pos: Pos, filter: Option<&T>) -> Option<Stack<T>>;
     /// The first matching item entity in the box, with the height of its middle.
     fn take_entity(
         &mut self,
         low: [f64; 3],
         high: [f64; 3],
-        test: &dyn Fn(&T) -> bool,
+        filter: Option<&T>,
     ) -> Option<(Stack<T>, f64)>;
     fn drop(&mut self, stack: Stack<T>, at: [f64; 3], motion: [f64; 3]);
     /// A source or destination that isn't a chute or replaceable.
@@ -579,13 +586,13 @@ impl<T: Clone + PartialEq + SameItem> Chutes<T> {
                 let [x, y, z] = pos.map(|v| f64::from(v) + 0.5);
                 let low = [x - 0.45, y - f64::from(c.bottom_pull) - 0.95, z - 0.45];
                 let high = [x + 0.45, y - 0.05, z + 0.45];
-                if let Some((stack, middle)) = access.take_entity(low, high, &|i| c.passes(i)) {
+                if let Some((stack, middle)) = access.take_entity(low, high, c.filter.item.as_ref()) {
                     c.put(stack, (middle - f64::from(pos[1])) as f32);
                 }
             }
         }
         if let Some((at, offset)) = c.belt_below.filter(|_| up && c.item.is_none() && c.active()) {
-            if let Some(stack) = access.take_transported(at, &|i| c.passes(i)) {
+            if let Some(stack) = access.take_transported(at, c.filter.item.as_ref()) {
                 c.put(stack, -offset);
             }
         }
@@ -599,7 +606,7 @@ impl<T: Clone + PartialEq + SameItem> Chutes<T> {
             // `grabCapability` gives no chute here.
             if c.active() && !self.map.contains_key(&from) {
                 let (amount, exact) = c.extraction();
-                if let Some(stack) = access.pull(from, side, &|i| c.passes(i), amount, exact) {
+                if let Some(stack) = access.pull(from, side, c.filter.item.as_ref(), amount, exact) {
                     c.put(stack, start);
                 }
             }
@@ -665,7 +672,7 @@ impl<T: Clone + PartialEq + SameItem> Chutes<T> {
         // Of all chutes, only a Smart Chute is reached through its inventory.
         let left = match self.map.get_mut(&under) {
             Some(smart) if smart.state.smart => {
-                let n = smart.insert(&item, simulate);
+                let n = smart.insert(&item, simulate, &|f, i| access.lets(f, i));
                 Some(Stack { count: item.count - n, ..item.clone() })
             }
             Some(_) => None,
@@ -685,7 +692,7 @@ impl<T: Clone + PartialEq + SameItem> Chutes<T> {
             }
         }
         if let Some(target) = self.target(pos, c.state) {
-            let next = self.map.get_mut(&target).filter(|t| t.accepts(&item.payload));
+            let next = self.map.get_mut(&target).filter(|t| t.accepts(&item.payload, &|f, i| access.lets(f, i)));
             let Some(next) = next else { return (false, None) };
             if !simulate {
                 next.put(item, if straight { 1.0 } else { 0.51 });
@@ -730,7 +737,7 @@ impl<T: Clone + PartialEq + SameItem> Chutes<T> {
         for &at in &inputs {
             let input = &self.map[&at];
             let motion = input.motion();
-            if input.accepts(&item.payload) && motion >= 0.0 && best.is_none_or(|(_, b)| b < motion) {
+            if input.accepts(&item.payload, &|f, i| access.lets(f, i)) && motion >= 0.0 && best.is_none_or(|(_, b)| b < motion) {
                 best = Some((at, motion));
             }
         }

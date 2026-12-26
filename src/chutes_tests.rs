@@ -27,11 +27,11 @@ impl ChuteAccess<&'static str> for World {
         &mut self,
         pos: Pos,
         _: Dir,
-        test: &dyn Fn(&&'static str) -> bool,
+        filter: Option<&&'static str>,
         amount: u32,
         exact: bool,
     ) -> Option<S> {
-        let slot = self.chests.get_mut(&pos)?.iter_mut().find(|s| s.count > 0 && test(&s.payload))?;
+        let slot = self.chests.get_mut(&pos)?.iter_mut().find(|s| s.count > 0 && filter.is_none_or(|f| *f == s.payload))?;
         if exact && slot.count < amount {
             return None;
         }
@@ -59,8 +59,8 @@ impl ChuteAccess<&'static str> for World {
     fn transports(&self, pos: Pos) -> bool {
         self.belts.contains_key(&pos)
     }
-    fn take_transported(&mut self, pos: Pos, test: &dyn Fn(&&'static str) -> bool) -> Option<S> {
-        let found = self.belts.get_mut(&pos).filter(|s| s.count > 0 && test(&s.payload))?;
+    fn take_transported(&mut self, pos: Pos, filter: Option<&&'static str>) -> Option<S> {
+        let found = self.belts.get_mut(&pos).filter(|s| s.count > 0 && filter.is_none_or(|f| *f == s.payload))?;
         let taken = found.clone();
         found.count = 0;
         Some(taken)
@@ -69,10 +69,10 @@ impl ChuteAccess<&'static str> for World {
         &mut self,
         low: [f64; 3],
         high: [f64; 3],
-        test: &dyn Fn(&&'static str) -> bool,
+        filter: Option<&&'static str>,
     ) -> Option<(S, f64)> {
         let i = self.entities.iter().position(|(s, at)| {
-            test(&s.payload) && (0..3).all(|i| at[i] > low[i] && at[i] < high[i])
+            filter.is_none_or(|f| *f == s.payload) && (0..3).all(|i| at[i] > low[i] && at[i] < high[i])
         })?;
         let (stack, at) = self.entities.remove(i);
         Some((stack, at[1]))
@@ -285,7 +285,7 @@ fn a_smart_chute_filters_counts_and_stops_on_redstone() {
     line.set_state(at, Some(ChuteState { powered: true, ..SMART }));
     run(&mut line, &mut world, 20);
     assert_eq!(world.chests[&[0, 2, 0]][0].count, 64);
-    assert_eq!(line.get_mut(at).unwrap().insert(&stack("iron", 1), true), 0);
+    assert_eq!(line.get_mut(at).unwrap().insert(&stack("iron", 1), true, &|f, i| f == i), 0);
     line.set_state(at, Some(SMART));
     run(&mut line, &mut world, 1);
     assert_eq!(line.get(at).unwrap().item, Some(stack("cobble", 64)));

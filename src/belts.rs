@@ -263,6 +263,13 @@ pub trait BeltAccess<T> {
     fn tunnels(&mut self) -> Option<&mut Tunnels<T>> {
         None
     }
+    /// Whether `filter` lets `item` through.
+    fn lets(&self, filter: &T, item: &T) -> bool
+    where
+        T: SameItem,
+    {
+        filter.same_item(item)
+    }
     /// The filter of the block at `pos`, beside a tunnel side that has none of its own.
     fn neighbour_passes(&self, _pos: Pos, _item: &T) -> bool {
         true
@@ -800,17 +807,14 @@ fn insert_at<T: Clone + PartialEq + SameItem>(
     };
     let entry = from.opposite();
     let over = above(pos);
+    let own = crate::tunnels::passes(access, over, entry, &item.stack.payload);
     let beside = access.neighbour_passes(add(over, entry.vector()), &item.stack.payload);
     if let Some(tunnel) = access
         .tunnels()
         .and_then(|t| t.get_mut(over))
         .filter(|t| t.has_distribution())
     {
-        let passes = if tunnel.has_side(entry) {
-            tunnel.filter(entry).is_none_or(|f| f.same_item(&item.stack.payload))
-        } else {
-            beside
-        };
+        let passes = if tunnel.has_side(entry) { own } else { beside };
         if tunnel.stack.is_some() || !passes {
             return left;
         }
@@ -1004,8 +1008,10 @@ impl<T: Clone + PartialEq + SameItem, A: BeltAccess<T>> ChainHooks<'_, T, A> {
         let transferred = u64::from(item.stack.count);
         let flat = self.belt.slope == Slope::Horizontal;
         let mut junction = false;
+        let over = above(position_for_offset(self.controller, self.belt, upcoming));
+        let passes = crate::tunnels::passes(self.access, over, entry, &item.stack.payload);
         if let Some(tunnel) = self.tunnel(upcoming) {
-            if tunnel.state.brass && !tunnel.can_insert(entry, &item.stack.payload) {
+            if tunnel.state.brass && !(passes && tunnel.has_room()) {
                 item.position = current as f32 + if positive { 0.99 } else { 0.01 };
                 return true;
             }

@@ -22,12 +22,17 @@ pub enum Target {
     Smoker,
     BlastFurnace,
     Stonecutter,
+    /// Create's Stock Keeper, which orders the ingredients of any recipe.
+    StockKeeper,
     /// A mod-owned menu; the index points into the loaded declarations.
     Custom(usize),
 }
 
 /// The slots of the vanilla inventory menu: result, 4 grid, 4 armour, 27 main, 9 hotbar, offhand.
 pub const INVENTORY_MENU_SLOTS: usize = 46;
+
+/// The menu name the Stock Keeper's screen goes by here; it has no menu of its own.
+pub const STOCK_KEEPER: &str = "create:stock_keeper_request";
 
 /// Which target the open screen is: the container screen's `menu` type id and slot count
 /// (the player's inventory has no menu id and 46 slots).
@@ -36,6 +41,7 @@ pub fn target_for_screen(screen_id: &str, menu: Option<&str>, slots: usize) -> O
         return None;
     }
     match menu {
+        Some(STOCK_KEEPER) => Some(Target::StockKeeper),
         Some("minecraft:crafting") => Some(Target::Crafting3x3),
         Some("minecraft:furnace") => Some(Target::Furnace),
         Some("minecraft:smoker") => Some(Target::Smoker),
@@ -97,7 +103,7 @@ fn valid_id(id: &str) -> bool {
 /// any real recipe ID, including types vanilla JEI cannot transfer by itself.
 pub fn recipe_transferable(target: Target, vanilla_transfer: bool, server_recipe: bool) -> bool {
     match target {
-        Target::Custom(_) => server_recipe,
+        Target::Custom(_) | Target::StockKeeper => server_recipe,
         _ => vanilla_transfer,
     }
 }
@@ -116,6 +122,7 @@ pub fn accepts(target: Target, uid: &str, cells: &[usize]) -> bool {
         Target::Smoker => uid == "minecraft:smoking",
         Target::BlastFurnace => uid == "minecraft:blasting",
         Target::Stonecutter => uid == "minecraft:stonecutting",
+        Target::StockKeeper => cells.len() <= 9,
         Target::Custom(_) => false,
     }
 }
@@ -147,6 +154,7 @@ pub fn grid_slots(target: Target) -> std::ops::Range<usize> {
     match target {
         Target::Crafting3x3 => 1..10,
         Target::Inventory2x2 => 1..5,
+        Target::StockKeeper => 0..0,
         _ => 0..1,
     }
 }

@@ -160,22 +160,22 @@ fn amounts() {
 #[test]
 fn extract_up_to_merges_slots_and_stops_at_a_full_stack() {
     let mut c = chest(&[("a", 40), ("b", 5), ("a", 10), ("a", 64)]);
-    assert_eq!(extract(&mut c, |_| true, false, 99, true), Some(stack("a", 50)));
+    assert_eq!(extract(&mut c, |_, _| true, false, 99, true), Some(stack("a", 50)));
     assert_eq!(c.0[0], Some(stack("a", 40)));
-    assert_eq!(extract(&mut c, |_| true, false, 1, false), Some(stack("a", 1)));
+    assert_eq!(extract(&mut c, |_, _| true, false, 1, false), Some(stack("a", 1)));
     assert_eq!(c.0[0], Some(stack("a", 39)));
-    assert_eq!(extract(&mut c, |s| s.payload == "b", false, 99, false), Some(stack("b", 5)));
+    assert_eq!(extract(&mut c, |_, s| s.payload == "b", false, 99, false), Some(stack("b", 5)));
     assert_eq!(c.0[1], None);
 }
 
 #[test]
 fn extract_exactly_is_all_or_nothing() {
     let mut c = chest(&[("a", 3), ("b", 5), ("a", 3)]);
-    assert_eq!(extract(&mut c, |s| s.payload == "a", true, 7, false), None);
+    assert_eq!(extract(&mut c, |_, s| s.payload == "a", true, 7, false), None);
     assert_eq!(c.0[0], Some(stack("a", 3)));
     // Not enough "a", so it goes on to "b".
     let mut c = chest(&[("a", 3), ("b", 8)]);
-    assert_eq!(extract(&mut c, |_| true, true, 8, false), Some(stack("b", 8)));
+    assert_eq!(extract(&mut c, |_, _| true, true, 8, false), Some(stack("b", 8)));
     assert_eq!(c.0, vec![Some(stack("a", 3)), None]);
 }
 
