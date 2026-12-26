@@ -3,6 +3,7 @@ mod basin_hooks;
 mod basin_recipes;
 mod belt_hooks;
 mod belts;
+mod brackets;
 mod chute_hooks;
 mod chutes;
 mod crafter_hooks;
@@ -131,6 +132,7 @@ struct CreateState {
     fluid_drops: Vec<(String, [f64; 3], [f64; 3])>,
     /// Boxes in which fluid flows again, left by broken Hose Pulleys.
     hose_wakes: Vec<([i32; 3], [i32; 3])>,
+    broken_brackets: Vec<([i32; 3], String)>,
     /// Fluid that flows on at that tick.
     fluid_ticks: Vec<(u64, [i32; 3])>,
     cloud_particle_key: Option<ParticleKey>,
@@ -222,6 +224,7 @@ impl CreateState {
         self.basin_crumbs.clear();
         self.fluid_drops.clear();
         self.hose_wakes.clear();
+        self.broken_brackets.clear();
         self.fluid_ticks.clear();
         self.dropped_deployer_items.clear();
         self.chute_crumbs.clear();
@@ -781,6 +784,8 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     "create:speedometer",
     "create:mechanical_pump",
     hoses::ID,
+    brackets::IDS[0],
+    brackets::IDS[1],
     crafter_hooks::ID,
     arm_hooks::ID,
     vaults::ID,
@@ -1117,11 +1122,13 @@ impl BlockPart for CreatePlacementPart {
                     s = ns;
                 }
             }
+            // `BracketBlockItem`: never a block of its own.
+            "create:wooden_bracket" | "create:metal_bracket" => return Some(None),
             hoses::ID => {
                 let facing = hose_hooks::placement(horiz, ports, |d| {
                     let v = d.vector();
                     let at = level.block_state([dest[0] + v[0], dest[1] + v[1], dest[2] + v[2]]);
-                    at.and_then(|b| level.state_string(b)).is_some_and(|b| pipes::connects_to(&b, d))
+                    at.and_then(|b| level.state_string(b)).is_some_and(|b| pipe_hooks::joins(tunnels::add(dest, d.vector()), &b, d))
                 });
                 if let Ok(ns) = s.with(&meta, "facing", facing.name()) {
                     s = ns;
@@ -1164,7 +1171,7 @@ impl BlockPart for CreatePlacementPart {
                 let facing = pipe_hooks::pump_facing(look, sneaking, |d| {
                     let v = d.vector();
                     let at = level.block_state([dest[0] + v[0], dest[1] + v[1], dest[2] + v[2]]);
-                    at.and_then(|b| level.state_string(b)).is_some_and(|b| pipes::connects_to(&b, d))
+                    at.and_then(|b| level.state_string(b)).is_some_and(|b| pipe_hooks::joins(tunnels::add(dest, d.vector()), &b, d))
                 });
                 if let Ok(ns) = s.with(&meta, "facing", facing.name()) {
                     s = ns;
@@ -1269,6 +1276,7 @@ fn apply_block_change(
             }
             st.storage.tanks.set_state(pos, tanks::kind(id));
             hose_hooks::set_state(&mut st, pos, id == hoses::ID);
+            brackets::follow(&mut st, pos, id, |key| new.property(meta, key).ok().flatten());
             let shape = pipes::Shape::from_props(id, |key| new.property(meta, key).ok().flatten());
             if let Some(filter) = st.storage.pipes.set_state(pos, shape) {
                 st.dropped_items.push((pos, HeldItem::new(filter, 1)));
@@ -1410,6 +1418,7 @@ fn adopt_block(
                 }
                 st.storage.tanks.set_state(pos, tanks::kind(&s));
                 hose_hooks::set_state(st, pos, p.id == hoses::ID);
+                brackets::follow(st, pos, p.id, |key| gearshifts::prop(&s, key));
                 let _ = st.storage.pipes.set_state(pos, pipes::Shape::from_state(&s));
                 redstone::set_state(pos, Some(&s));
                 gearshifts::follow(st, pos, p.id, |key| gearshifts::prop(&s, key));
@@ -1461,6 +1470,7 @@ fn adopt_block(
                 st.storage.tanks.set_state(pos, None);
                 let _ = st.storage.pipes.set_state(pos, None);
                 hose_hooks::set_state(st, pos, false);
+                brackets::follow(st, pos, "", |_| None);
                 let held = packager_hooks::set_state(&mut st.storage, pos, None);
                 st.dropped_stacks.extend(held.map(|s| (pos, s)));
                 let held = st.storage.vaults.set_state(pos, None);
@@ -3121,6 +3131,10 @@ impl Hooks for CreateMod {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
+                if brackets::classify(&state_str, event.click.pos, held_id.as_deref(), sneaking).is_some() {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
                 if pipe_hooks::classify(&state_str, event.click.pos, held_id.as_deref(), sneaking, click_face, click_point).is_some() {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
@@ -3399,6 +3413,11 @@ impl Hooks for CreateMod {
                     adopt_block(server, level, &mut st, pos);
                 }
                 spout_hooks::click_server(server, level, pos, event.click.player, click);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if let Some(click) = brackets::classify(&state_str, pos, held_id.as_deref(), sneaking) {
+                brackets::click_server(server, level, pos, &state_str, event.click.player, click_face, click);
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }

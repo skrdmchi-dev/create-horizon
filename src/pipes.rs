@@ -179,6 +179,10 @@ pub trait Access {
     fn contents(&mut self, tank: Pos) -> Vec<(String, u32)>;
     fn drain(&mut self, tank: Pos, fluid: Option<&str>, amount: u32, simulate: bool) -> Option<(String, u32)>;
     fn fill(&mut self, tank: Pos, fluid: &str, amount: u32, simulate: bool) -> u32;
+    /// Whether a bracket holds the pipe there.
+    fn held(&self, _: Pos) -> bool {
+        false
+    }
     fn speed(&self, pos: Pos) -> f32;
     /// Whether the filter of a Smart Fluid Pipe lets the fluid through.
     fn filter(&self, pos: Pos, fluid: &str) -> bool;
@@ -501,7 +505,7 @@ impl Pipes {
         self.scheduled.remove(&pos);
     }
 
-    fn look_again(&mut self, pos: Pos) {
+    pub fn look_again(&mut self, pos: Pos) {
         self.restyle.insert(pos);
         self.restyle.extend(Dir::ALL.map(|d| step(pos, d)));
     }
@@ -1154,7 +1158,10 @@ impl Pipes {
         let joined = other.is_some_and(|o| o.open(side.opposite()));
         let base = if kind == Some(Kind::Pump { facing: side.opposite() }) {
             NONE
-        } else if access.tank(at, side.opposite()).is_some() && !(kind == Some(Kind::Encased) && joined) {
+        } else if access.tank(at, side.opposite()).is_some()
+            && !(kind == Some(Kind::Encased) && joined)
+            && !access.state(at).is_some_and(|s| s.starts_with(crate::hoses::ID))
+        {
             DRAIN
         } else {
             RIM
@@ -1167,7 +1174,10 @@ impl Pipes {
                 let piped = matches!(kind, Some(Kind::Pipe | Kind::Encased | Kind::Glass));
                 if base == RIM && !piped && joined {
                     DETAILED
-                } else if base == RIM && kind == Some(Kind::Pipe) {
+                } else if base == RIM
+                    && kind == Some(Kind::Pipe)
+                    && (other.and_then(Shape::straight) == Some(side.axis()) || !access.held(at))
+                {
                     // `shouldDrawRim` is false
                     if shape.straight() == Some(side.axis()) { Rim { connection: true, ..NONE } } else { DETAILED }
                 } else if base == NONE {

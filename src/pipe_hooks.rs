@@ -141,7 +141,7 @@ impl BlockPart for PipePart {
         let ctx = event.context;
         let pos = [ctx.pos.x, ctx.pos.y, ctx.pos.z];
         let read = |at: Pos| level.block_state(at).and_then(|s| level.state_string(s));
-        let connects = |d: Dir| read(add(pos, d.vector())).is_some_and(|s| pipes::connects_to(&s, d));
+        let connects = |d: Dir| read(add(pos, d.vector())).is_some_and(|s| joins(add(pos, d.vector()), &s, d));
         let (look, horizontal, sneaking) = looking(&ctx.source, dir_from_api(ctx.face));
         let wet = read(pos).is_some_and(|s| s == "minecraft:water[level=0]");
         let new = match id {
@@ -171,10 +171,13 @@ impl BlockPart for PipePart {
         let old = level.state_string(event.state)?;
         let shape = Shape::from_state(&old).filter(|s| s.kind == Kind::Pipe)?;
         let pos = [event.pos.x, event.pos.y, event.pos.z];
+        if crate::brackets::holds(pos) {
+            return None;
+        }
         let from = dir_from_api(event.direction);
         let ports = pipes::joined(shape.ports, from, Some(from.opposite()), |d| {
             let at = if d == from { Some(event.neighbour) } else { level.block_state(add(pos, d.vector())) };
-            at.and_then(|s| level.state_string(s)).is_some_and(|s| pipes::connects_to(&s, d))
+            at.and_then(|s| level.state_string(s)).is_some_and(|s| joins(add(pos, d.vector()), &s, d))
         });
         (ports != shape.ports).then(|| level.block_state_id(&six_way(PIPE, ports, Some(is_wet(&old)))))?
     }
@@ -290,16 +293,44 @@ pub fn click_server(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, old: &
             {
                 let _ = level.block_break_effect(host, pos, state);
             }
-            let ports = pipes::joined(shape.ports, way, None, |d| {
-                block_string(host, level, add(pos, d.vector())).is_some_and(|s| pipes::connects_to(&s, d))
-            });
-            set(host, &six_way(PIPE, ports, Some(is_wet(old))));
+            reshape(host, level, pos, old, way, None);
         }
         PipeClick::Encase => {
             if set(host, &six_way(ENCASED, shape.ports, None)) && shape.kind == Kind::Pipe {
                 let sound = "minecraft:block.copper.place";
                 let _ = level.play_sound(host, sound, at, SoundSource::Blocks, 1.0, 0.8);
             }
+        }
+    }
+}
+
+/// `FluidPipeBlock.canConnectTo` for the block at `at`, on `side` of the pipe.
+pub fn joins(at: Pos, state: &str, side: Dir) -> bool {
+    pipes::connects_to(state, side) && crate::brackets::lets_connect(state, || crate::brackets::holds(at), side)
+}
+
+/// `FluidPipeBlock.updateBlockState` for the block `old` at `pos`, which becomes a plain pipe.
+pub fn reshape(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, old: &str, way: Dir, ignore: Option<Dir>) {
+    let Some(shape) = Shape::from_state(old) else { return };
+    let ports = pipes::joined(shape.ports, way, ignore, |d| {
+        let at = add(pos, d.vector());
+        block_string(host, level, at).is_some_and(|s| joins(at, &s, d))
+    });
+    if shape.kind == Kind::Pipe && ports == shape.ports {
+        return;
+    }
+    if let Some(new) = host.block_state_id(&six_way(PIPE, ports, Some(is_wet(old)))) {
+        let _ = level.set_block(host, pos, new, both());
+    }
+}
+
+/// `updateNeighbourShapes`: the pipes around `pos` look at it again.
+pub fn reshape_around(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) {
+    for side in Dir::ALL {
+        let at = add(pos, side.vector());
+        let Some(old) = block_string(host, level, at).filter(|s| s.split('[').next() == Some(PIPE)) else { continue };
+        if !crate::brackets::holds(at) {
+            reshape(host, level, at, &old, side.opposite(), Some(side));
         }
     }
 }
@@ -399,6 +430,10 @@ impl Access for Around<'_> {
             || side != Dir::Down && s.spouts.contains_key(&pos)
             || block_string(self.host, self.level, pos).is_some_and(|b| pipes::has_tank(&b, side));
         there.then_some(pos)
+    }
+
+    fn held(&self, pos: Pos) -> bool {
+        self.storage.brackets.contains_key(&pos)
     }
 
     fn contents(&mut self, at: Pos) -> Vec<(String, u32)> {
@@ -545,6 +580,7 @@ pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: PipeWrit
         pour(host, level, pos, side, fluid == "minecraft:water");
     }
     crate::hose_hooks::apply_writes(host, level, writes.hoses);
+    crate::brackets::apply_writes(host, level);
 }
 
 /// `WaterEffectHandler` and `LavaEffectHandler`

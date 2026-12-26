@@ -1253,6 +1253,12 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
         blocks.insert(pos);
         add(pos, "Pipe", write_pipe(pipe));
     }
+    for (&pos, bracket) in &storage.brackets {
+        let mut c = Compound::new();
+        put_text(&mut c, "State", &bracket.state());
+        put_text(&mut c, "On", &bracket.on);
+        add(pos, "Bracket", c);
+    }
     for (&pos, hose) in &storage.hoses {
         blocks.insert(pos);
         let mut c = Compound::new();
@@ -1415,6 +1421,12 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
 
 /// Puts one saved machine back into the records its block has just been given.
 fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compound) {
+    if let Some(b) = child(c, "Bracket") {
+        let read = text(b, "State").zip(text(b, "On"));
+        if let Some(bracket) = read.and_then(|(state, on)| crate::brackets::Bracket::read(&state, on)) {
+            st.storage.brackets.insert(pos, bracket);
+        }
+    }
     if let Some(k) = child(c, "Kinetic") {
         if let Some(node) = st.kinetics.nodes.get_mut(&pos) {
             match id {

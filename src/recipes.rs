@@ -193,6 +193,7 @@ pub struct MachineStorage {
     pub tanks: crate::tanks::Tanks,
     pub pipes: crate::pipes::Pipes,
     pub hoses: HashMap<BlockKey3, crate::hoses::Hose>,
+    pub brackets: HashMap<BlockKey3, crate::brackets::Bracket>,
     pub spouts: HashMap<BlockKey3, SpoutState>,
     /// Spouts that just started, and their pitch.
     pub spout_sounds: Vec<(BlockKey3, f32)>,
