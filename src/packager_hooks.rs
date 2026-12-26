@@ -289,18 +289,27 @@ fn merge(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, pos: 
     let CreateState { storage, belts, item_names, belt_random, .. } = st;
     let target = Target::find(host, level, storage, Some(belts), item_names, 0, pos, facing);
     let Some(mut target) = target.filter(|t| !t.is_packager()) else { return };
-    let mut orders: HashMap<i32, Vec<Fragment<ItemStack>>> = HashMap::new();
     let mut found = None;
     let mut whole = None;
-    // Where a finished order comes from and goes to.
+    // Where a finished order goes to.
     let mut sent_to = String::new();
     let mut boxes = Vec::new();
+    let mut orders: HashMap<i32, Vec<Fragment<ItemStack>>> = HashMap::new();
     for slot in 0..target.slots() {
         let stack = target.stack(slot).filter(|s| kind(item_names, s) == Kind::Package);
         if let Some(stack) = stack.filter(|_| target.take(slot, 1, true) > 0) {
             boxes.push((slot, Stack { count: 1, ..stack }));
         }
     }
+    target.finish();
+    let mut take = |host: &mut dyn ServerHost, storage: &mut MachineStorage, slots: &mut dyn Iterator<Item = usize>| {
+        let target = Target::find(host, level, storage, Some(&mut *belts), item_names, 0, pos, facing);
+        let Some(mut target) = target else { return };
+        for slot in slots {
+            target.take(slot, 1, false);
+        }
+        target.finish();
+    };
     let mut seen = Vec::new();
     for (slot, stack) in boxes {
         let Some(data) = packages::order(&*host, &stack.payload) else {
@@ -323,8 +332,7 @@ fn merge(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, pos: 
     }
     if let Some((slot, stack)) = whole {
         // One that belongs to no order goes on as it is.
-        target.take(slot, 1, false);
-        target.finish();
+        take(host, storage, &mut std::iter::once(slot));
         let stack = match address.trim().is_empty() {
             true => Some(stack),
             false => packages::addressed(&*host, &stack.payload, &address).and_then(|p| to_stack(&*host, &p)),
@@ -334,7 +342,7 @@ fn merge(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, pos: 
         }
         return;
     }
-    let Some(order) = found else { return target.finish() };
+    let Some(order) = found else { return };
     let merged = repackager::repack(&orders[&order], order, || crate::stock_hooks::random_id() as i32);
     let mut out = Vec::new();
     for merged in merged {
@@ -344,14 +352,11 @@ fn merge(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, pos: 
             .and_then(|p| to_stack(&*host, &p));
         let Some(made) = made else {
             eprintln!("[create] the Re-Packager at {pos:?} could not make a package");
-            return target.finish();
+            return;
         };
         out.extend(std::iter::repeat_n(made, merged.count as usize));
     }
-    for (slot, _) in seen.into_iter().filter(|s| s.1 == order) {
-        target.take(slot, 1, false);
-    }
-    target.finish();
+    take(host, storage, &mut seen.into_iter().filter(|s| s.1 == order).map(|s| s.0));
     if let Some(packager) = storage.packagers.get_mut(&pos) {
         packager.queue.extend(out);
     }

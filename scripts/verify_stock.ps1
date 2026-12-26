@@ -285,7 +285,7 @@ try {
         # An order from two barrels comes in two packages: a Re-Packager makes one of them.
         Store 2 2 @("minecraft:wheat 64"); Store 5 2 @("minecraft:iron_ingot 40")
         Do-Ctl setblock 11 120 2 "minecraft:barrel[facing=up]"
-        Hold "create:repackager" 1; Stand 11.5 121 5.0; Aim 11 120 2 up; State "it turns its back to the barrel" "repackager\[facing=up" 11 121 2
+        Hold "create:repackager" 1; Stand 11.5 121 5.0; Sneak $true; Aim 11 120 2 up; Sneak $false; State "it turns its back to the barrel" "repackager\[facing=up" 11 121 2
         Hold "create:stock_link" 1; Aim 11 121 2 south; State "it takes no Stock Link" "air" 11 121 3
         Stand 4.0 121 5.0; Aim 2 121 2 south; Aim 2 121 3 south; Aim 5 121 2 south
         Hold "create:stock_ticker" 1; Aim 2 121 3 south; Stand 7.0 120 5.5; Aim 8 119 3 up; Do-Ctl setblock 9 120 3 "create:blaze_burner[blaze=smouldering,facing=south]"; Do-Ctl wait 10
