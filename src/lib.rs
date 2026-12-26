@@ -81,6 +81,7 @@ mod fixtures;
 mod nozzles;
 mod observers;
 mod seats;
+mod sequenced;
 mod threshold_screen;
 mod windmills;
 mod carried_tools;
@@ -787,12 +788,12 @@ fn sync_burner_record(
 }
 
 /// A machine turned one item of a Depot's stack into `count` of `id`. Returns what found no room.
-fn convert_on_depot(host: &dyn Host, st: &mut CreateState, pos: [i32; 3], id: &str, count: u32) -> u32 {
-    let maximum = make_stack(host, id, 1)
+fn convert_on_depot(host: &dyn Host, st: &mut CreateState, pos: [i32; 3], made: HeldItem) -> u32 {
+    let maximum = make_stack(host, &made.item_id, 1)
         .and_then(|s| host.max_stack_size(s.item()))
         .unwrap_or(64);
     let angle = st.belt_random.next(360) as i32;
-    st.storage.convert_one(pos, HeldItem::new(id, count), maximum, angle)
+    st.storage.convert_one(pos, made, maximum, angle)
 }
 
 /// Whether `SharedDepotBlockMethods.onUse` takes the click: only the top, and as with any block not
@@ -2006,6 +2007,7 @@ impl Hooks for CreateMod {
         observers::register(registrar);
         fixtures::register(registrar);
         clipboard::register(registrar);
+        sequenced::register(registrar);
         nozzles::register(registrar);
         bells::register(registrar);
         contacts::register(registrar);
@@ -2540,6 +2542,7 @@ impl Hooks for CreateMod {
         event.types.extend([packages::CONTENTS, packages::ADDRESS, packages::ORDER].map(str::to_owned));
         event.types.extend(filters::COMPONENTS.map(str::to_owned));
         event.types.push(clipboard::CONTENT.to_owned());
+        event.types.push(sequenced::PROGRESS.to_owned());
     }
 
     fn item_tooltip(&self, host: &dyn ClientHost, event: &mut mod_api::ItemTooltipEvent<'_>) {
@@ -2547,6 +2550,7 @@ impl Hooks for CreateMod {
         stock_hooks::item_tooltip(host, event);
         cloths::item_tooltip(host, event);
         filters::item_tooltip(host, event);
+        sequenced::item_tooltip(host, event);
         jei::item_tooltip(host, event);
     }
 
@@ -5060,7 +5064,7 @@ impl CreateMod {
         let mut drill_writes = drill::DrillWrites::default();
         let mut burner_state_updates: Vec<([i32; 3], Heat)> = Vec::new();
         let mut block_state_writes: Vec<([i32; 3], String)> = Vec::new();
-        let mut spawns: Vec<([f64; 3], &'static str, u32, [f64; 3])> = Vec::new();
+        let mut spawns: Vec<([f64; 3], HeldItem, [f64; 3])> = Vec::new();
         let mut sounds: Vec<(&'static str, [f64; 3], f32, f32)> = Vec::new();
         let mut depot_sounds = Vec::new();
         let mut discards: Vec<mod_api::EntityRef> = Vec::new();
@@ -5235,11 +5239,10 @@ impl CreateMod {
                     .depots
                     .get(&depot_pos)
                     .filter(|_| st.storage.depot_ready(depot_pos))
-                    .and_then(|h| recipes::pressing_result(&h.item_id))
-                    .is_some();
+                    .is_some_and(|h| recipes::can_be_pressed(&*host, h));
 
                 // Look for pressable dropped item entities directly beneath this press!
-                let mut ground_match: Option<(usize, &str, u32)> = None;
+                let mut ground_match: Option<(usize, HeldItem)> = None;
                 // A belt two blocks down feeds the press itself (`belt_hooks::tick_belts`).
                 let over_belt = st.belts.segment(depot_pos).is_some();
                 let over_basin = st.known_basins.contains(&depot_pos);
@@ -5255,15 +5258,10 @@ impl CreateMod {
                             && epos[1] >= ppos[1] as f64 - 1.35
                             && epos[1] <= ppos[1] as f64 - 0.02
                         {
-                            if let Some(item_id) =
-                                resolve_item_with_state(host, &mut st, stack.item())
-                            {
-                                if let Some((out_id, out_count)) =
-                                    recipes::pressing_result(&item_id)
-                                {
-                                    ground_match = Some((idx, out_id, out_count));
-                                    break;
-                                }
+                            let item = HeldItem::of(&*host, stack);
+                            if recipes::can_be_pressed(&*host, &item) {
+                                ground_match = Some((idx, item));
+                                break;
                             }
                         }
                     }
@@ -5310,15 +5308,15 @@ impl CreateMod {
                                 12,
                                 false,
                             ));
-                            if let Some((id, count)) = recipes::pressing_result(&held.item_id) {
-                                let over = convert_on_depot(host, &mut st, depot_pos, id, count);
+                            if let Some(made) = recipes::pressed(&*host, &held, &mut st.belt_random) {
+                                let over = convert_on_depot(host, &mut st, depot_pos, made.clone());
                                 if over > 0 {
                                     let at = [center[0], center[1] + 0.5, center[2]];
-                                    spawns.push((at, id, over, [0.0; 3]));
+                                    spawns.push((at, made.with_count(over), [0.0; 3]));
                                 }
                             }
                         }
-                    } else if let Some((idx, out_id, out_count)) = ground_match {
+                    } else if let Some((idx, item)) = ground_match {
                         let (ent, ref stack, epos) = world_items[idx];
                         absorbed_indices.insert(idx);
                         if let Some(in_id) = resolve_item_with_state(host, &mut st, stack.item()) {
@@ -5338,12 +5336,9 @@ impl CreateMod {
                         } else {
                             discards.push(ent);
                         }
-                        spawns.push((
-                            [epos[0], epos[1] + 0.1, epos[2]],
-                            out_id,
-                            out_count,
-                            [0.0, 0.14, 0.0],
-                        ));
+                        if let Some(made) = recipes::pressed(&*host, &item, &mut st.belt_random) {
+                            spawns.push(([epos[0], epos[1] + 0.1, epos[2]], made, [0.0, 0.14, 0.0]));
+                        }
                     }
                 }
             }
@@ -5567,8 +5562,8 @@ impl CreateMod {
             }
         }
 
-        for (pos, out_id, out_count, motion) in spawns {
-            if let Some(stack) = make_stack(host, out_id, out_count) {
+        for (pos, made, motion) in spawns {
+            if let Some(stack) = made.stack(&*host) {
                 let _ = overworld.spawn_item_with_motion(
                     host,
                     pos[0],

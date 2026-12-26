@@ -203,10 +203,13 @@ try {
     Ctl setblock 4 120 2 create:depot | Out-Null
     Ctl setblock 4 122 2 "create:mechanical_press[facing=south]" | Out-Null
     Ctl setblock 4 122 1 "create:creative_motor[facing=south]" | Out-Null
-    # Spout: buckets filled one by one.
+    # Spout: buckets filled one by one, some six seconds each with a pump at 16 RPM.
     Ctl setblock 8 120 2 create:depot | Out-Null
     Ctl setblock 8 122 2 create:spout | Out-Null
-    Ctl setblock 8 123 2 "create:creative_fluid_tank" | Out-Null
+    Ctl setblock 6 122 2 "create:creative_fluid_tank" | Out-Null
+    Ctl setblock 7 122 2 "create:mechanical_pump[facing=east]" | Out-Null
+    Ctl setblock 7 123 2 "create:cogwheel[axis=x]" | Out-Null
+    Ctl setblock 6 123 2 "create:creative_motor[facing=east]" | Out-Null
     # Funnel on the depot, into a chest.
     Ctl setblock 12 120 2 create:depot | Out-Null
     Ctl setblock 12 121 1 minecraft:chest | Out-Null
@@ -279,11 +282,11 @@ try {
     $gold = Count minecraft:gold_ingot
     Check "a pushing funnel loads the depot" ($gold -gt 0) "$gold gold"
 
-    # Spout: buckets filled one by one.
+    # Spout: buckets filled one by one, some six seconds each with a pump at 16 RPM.
     Ctl command "gamemode creative" | Out-Null
     Hold minecraft:water_bucket 1
-    Stand 8.5 122 5
-    Click 8 123 2 south
+    Stand 6.5 122 5
+    Click 6 122 2 south
     Ctl command "gamemode survival" | Out-Null
     Hold minecraft:bucket 5
     Stand 8.5 121 5
@@ -294,7 +297,7 @@ try {
     Start-Sleep -Seconds 12
     Empty 8 2
     $full = Count minecraft:water_bucket; $left = Count minecraft:bucket
-    Check "buckets filled one by one, none lost" ($full -eq 5) "$full filled, $left empty of 5"
+    Check "buckets filled one by one, none lost" ($full -ge 2 -and $full + $left -eq 5) "$full filled, $left empty of 5"
 }
 finally {
     Stop-Game

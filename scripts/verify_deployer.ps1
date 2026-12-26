@@ -6,13 +6,13 @@
 param(
     [Parameter(Mandatory)][string]$Build,
     [string]$Tag = "after",
-    [ValidateSet("", "use", "punch", "belt", "look")][string]$Part = "",
+    [ValidateSet("", "use", "punch", "belt", "look", "assembly", "unfinished")][string]$Part = "",
     [string]$Version = "nightly-2026-12-20-c666da0"
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "deployer-verify\$Tag"
-$parts = "use", "punch", "belt", "look"
+$parts = "use", "punch", "belt", "look", "assembly", "unfinished"
 if (-not $Part) {
     $children = foreach ($p in $parts) {
         Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $Build -Tag $Tag -Part $p"
@@ -350,6 +350,57 @@ try {
         Do-Ctl mouse right click; Do-Ctl wait 4
         Do-Ctl setblock 5 122 2 minecraft:air; Do-Ctl wait 5
         Test "it drops the pickaxe" "if entity @e[x=-8,y=119,z=-8,dx=32,dy=12,dz=36,type=minecraft:item,nbt={Item:{id:\`"minecraft:iron_pickaxe\`"}}]"
+    }
+
+    if ($Part -eq "assembly") {
+        # Tracks on a belt: two Deployers and a Press, all on one shaft line.
+        Do-Ctl setblock 1 120 2 "create:shaft[axis=z]"; Do-Ctl setblock 10 120 2 "create:shaft[axis=z]"
+        Do-Ctl give create:belt_connector 16
+        foreach ($x in 1, 10) {
+            Stand ($x + 0.5) 121 5.0; Do-Ctl select create:belt_connector
+            Do-Ctl look-at block $x 120 2; Start-Sleep -Milliseconds 300; Do-Ctl mouse right click; Start-Sleep -Milliseconds 400
+        }
+        foreach ($x in 3, 5) { Do-Ctl setblock $x 122 2 "create:deployer[facing=down,axis_along_first=true]" }
+        foreach ($x in 4, 6) { Do-Ctl setblock $x 122 2 "create:shaft[axis=x]" }
+        Do-Ctl setblock 7 122 2 "create:mechanical_press[facing=east]"
+        Fill-Down 3 122 2 minecraft:iron_nugget 8; Fill-Down 5 122 2 create:zinc_nugget 8
+        # The first and the last step of a Precision Mechanism, and one that another recipe began.
+        $begun = { param($step, $id) "create:incomplete_precision_mechanism[create:sequenced_assembly={id:'create:sequenced_assembly/$id',step:$step,progress:0.9f}]" }
+        foreach ($d in @(13, "create:cogwheel", "create:golden_sheet"), @(15, "minecraft:iron_nugget", (& $begun 14 precision_mechanism)), @(17, "minecraft:iron_nugget", (& $begun 14 track))) {
+            Do-Ctl setblock $d[0] 122 2 "create:deployer[facing=down,axis_along_first=true]"; Do-Ctl setblock ($d[0] + 1) 122 2 "create:shaft[axis=x]"
+            Do-Ctl setblock $d[0] 120 2 create:depot; Fill-Down $d[0] 122 2 $d[1] 4
+            Hold $d[2] 1; Stand ($d[0] + 0.5) 121 5.0; Do-Ctl look-at ($d[0] + 0.5) 120.875 2.9; Start-Sleep -Milliseconds 300; Do-Ctl mouse right click; Do-Ctl wait 3
+        }
+        # A Sturdy Sheet: lava first, then two strokes of the Press that takes the Spout's place.
+        Do-Ctl setblock 4 122 9 create:spout; Do-Ctl setblock 4 120 9 create:depot
+        Do-Ctl setblock 2 122 9 create:creative_fluid_tank; Do-Ctl setblock 3 122 9 "create:mechanical_pump[facing=east]"; Do-Ctl setblock 3 123 9 "create:cogwheel[axis=x]"; Do-Ctl setblock 2 123 9 "create:creative_motor[facing=east]"
+        Hold minecraft:lava_bucket 1; Stand 2.5 122 12.5; Do-Ctl look-at 2.5 122.5 10.0; Start-Sleep -Milliseconds 300; Do-Ctl mouse right click; Do-Ctl wait 60
+        Hold create:powdered_obsidian 1; Stand 4.5 121 12.0; Do-Ctl look-at 4.5 120.875 9.9; Start-Sleep -Milliseconds 300; Do-Ctl mouse right click
+        Do-Ctl setblock 12 122 2 "create:creative_motor[facing=east]"; Do-Ctl setblock 2 122 2 "create:creative_motor[facing=east]"; Do-Ctl setblock 1 120 3 "create:creative_motor[facing=north]"
+        Do-Ctl wait 25; Shot "01_filling"; Do-Ctl wait 20
+        Do-Ctl setblock 4 122 9 "create:mechanical_press[facing=east]"; Do-Ctl setblock 3 122 9 "create:creative_motor[facing=east]"
+        Do-Ctl command "summon minecraft:item 2.0 121.2 2.5 {Item:{id:\`"minecraft:stone_slab\`",count:3},Motion:[0.0,0.0,0.0]}"
+        Do-Ctl select 9; Stand 5.5 122 6.5; Do-Ctl look-at 5.5 121 2.5; Start-Sleep -Milliseconds 200
+        foreach ($n in 1..12) { Shot "02_belt_$('{0:d2}' -f $n)"; Do-Ctl wait 18 }
+        Stand 15.5 122 6.5; Do-Ctl look-at 15.5 121 2.5; Start-Sleep -Milliseconds 300; Shot "03_depots"
+        Do-Ctl wait 260
+        Test "three tracks came out" "if entity @e[x=8,y=119,z=0,dx=8,dy=4,dz=5,type=minecraft:item,nbt={Item:{id:\`"create:track\`"}}]"
+        # Take what lies on the Depots.
+        $take = { param($x, $z) Do-Ctl command "clear @s"; Do-Ctl select 1; Stand ($x + 0.5) 121 ($z + 3.0); Do-Ctl look-at ($x + 0.5) 120.875 ($z + 0.9); Start-Sleep -Milliseconds 300; Do-Ctl mouse right click; Do-Ctl wait 4 }
+        & $take 4 9; Test "a Sturdy Sheet" "if items entity @s hotbar.* create:sturdy_sheet"
+        & $take 15 2; Test "the last step rolls a result" "unless items entity @s hotbar.* create:incomplete_precision_mechanism"; Test "and gives it" "if items entity @s hotbar.* *"
+        & $take 17 2; Test "another recipe's item is left alone" "if items entity @s hotbar.* create:incomplete_precision_mechanism"
+        & $take 13 2; Note "$(if ((Ctl inventory) -match "precision_mechanism.{0,80}step:1\}") { "PASS" } else { "FAIL" }) one step of fifteen"
+    }
+
+    if ($Part -eq "unfinished") {
+        # The bar and the tip of what is not finished yet.
+        # The cursor rests in the middle of the window, over this slot.
+        Do-Ctl command "gamemode survival"; $n = 0
+        foreach ($i in @("incomplete_precision_mechanism", "precision_mechanism", 7), @("incomplete_precision_mechanism", "precision_mechanism", 14), @("incomplete_track", "track", 1), @("unprocessed_obsidian_sheet", "sturdy_sheet", 1)) {
+            Do-Ctl command "item replace entity @s inventory.4 with create:$($i[0])[create:sequenced_assembly={id:'create:sequenced_assembly/$($i[1])',step:$($i[2]),progress:0.5f}]"
+            Do-Ctl wait 4; Do-Ctl open-inventory; Do-Ctl wait 6; $n++; Shot "tip_$n"; Do-Ctl close; Do-Ctl wait 4
+        }
     }
 }
 catch { Note "FAIL stopped: $_" }
