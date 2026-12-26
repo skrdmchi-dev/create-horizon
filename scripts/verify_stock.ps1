@@ -1,0 +1,226 @@
+# Drives the real game and checks Stock Links and the Stock Ticker: placing and tuning them, ordering on the
+# Stock Keeper's screen, and a restart. The parts run side by side, each in its own game, world and folder.
+#
+#   powershell -ExecutionPolicy Bypass -File scripts\verify_stock.ps1 -Build native-c666da0-...
+param(
+    [Parameter(Mandatory)][string]$Build,
+    [string]$Tag = "after",
+    [ValidateSet("", "order", "links", "request")][string]$Part = "",
+    [string]$Version = "nightly-2026-12-20-c666da0"
+)
+$ErrorActionPreference = "Stop"
+$repo = Split-Path $PSScriptRoot -Parent
+$out = Join-Path (Split-Path $repo -Parent) "stock-verify\$Tag"
+$parts = "order", "links", "request"
+if (-not $Part) {
+    $children = foreach ($p in $parts) {
+        Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $Build -Tag $Tag -Part $p"
+    }
+    $children | Wait-Process
+    foreach ($p in $parts) {
+        Write-Host "== $p"
+        Get-Content "$out\$p\log.txt" | Where-Object { $_ -and $_ -notmatch "^[>{]" -and $_ -notmatch "^shot" }
+    }
+    Write-Host "Screenshots and logs are in $out"
+    exit
+}
+$out = Join-Path $out $Part
+$versions = "$env:APPDATA\horizon-launcher\versions"
+$ctl = "$versions\$Version\horizon-ctl.exe"
+$game = "$versions\$Build\horizon-client.exe"
+$world = "StockVerify$Part"
+# The game keeps its options and saves in the folder it starts in.
+$run = Join-Path $out "run"
+New-Item -ItemType Directory -Force $run | Out-Null
+Get-ChildItem $out -Filter *.png | Remove-Item
+$log = Join-Path $out "log.txt"
+"Stock network verification $(Get-Date -Format s), $Build" | Set-Content $log
+function Note($text) { Write-Host $text; Add-Content $log $text }
+Set-Location $run
+# Silent: the player may be watching or listening to something else.
+$options = if (Test-Path "$run\options.txt") { @(Get-Content "$run\options.txt" | Where-Object { $_ -notmatch "^soundCategory_master:" }) } else { @() }
+Set-Content "$run\options.txt" ($options + "soundCategory_master:0.0") -Encoding ascii
+$socket = Join-Path $run "ctl.sock"
+$env:HORIZON_HOME = "$env:APPDATA\horizon\instances\create"
+
+function Ctl {
+    $ErrorActionPreference = "Continue"
+    $reply = & $ctl --socket $socket @args 2>&1 | Out-String
+    Add-Content $log "> $args`r`n$($reply.Trim())"
+    $reply
+}
+function Do-Ctl { Ctl @args | Out-Null }
+function Shot($name) {
+    $reply = Ctl screenshot (Join-Path $out "$name.png")
+    # A covered window draws nothing: lift it over the others, without taking the focus.
+    foreach ($try in 1..6) {
+        if ($reply -notmatch "suspended") { break }
+        Set-Window -1; $reply = Ctl screenshot (Join-Path $out "$name.png"); Set-Window -2
+    }
+    if ($reply -match "error") { throw "no picture of ${name}: $($reply.Trim())" }
+    Note "shot $name"
+}
+$script:floor = $null
+function Stand($x, $y, $z) {
+    if ($script:floor) { Do-Ctl setblock $floor[0] $floor[1] $floor[2] minecraft:air }
+    $script:floor = @([math]::Floor($x), ($y - 1), [math]::Floor($z))
+    Do-Ctl setblock $floor[0] $floor[1] $floor[2] minecraft:barrier
+    Do-Ctl tp $x $y $z
+    Start-Sleep -Milliseconds 300
+}
+
+Add-Type -Namespace Win32 -Name Window -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int cx, int cy, uint flags);'
+# Games open on top of each other, and a fully covered one draws nothing: each part gets its own place.
+function Game-Window {
+    Get-CimInstance Win32_Process -Filter "Name='horizon-client.exe'" | Where-Object { $_.CommandLine -like "*$run*" } |
+        ForEach-Object { (Get-Process -Id $_.ProcessId).MainWindowHandle } | Where-Object { $_ -ne 0 }
+}
+function Place-Window {
+    $n = [math]::Max(0, [array]::IndexOf($parts, $Part)) + 0
+    Game-Window | ForEach-Object { [Win32.Window]::SetWindowPos($_, 0, 90 * $n, 45 * $n, 0, 0, 0x15) | Out-Null }
+}
+# -1 puts it above all other windows, -2 lets them cover it again.
+function Set-Window([int]$place) {
+    $done = Game-Window | ForEach-Object { [Win32.Window]::SetWindowPos($_, $place, 0, 0, 0, 0, 0x13) }
+    Add-Content $log "window ${place}: $done"
+    Start-Sleep -Milliseconds 300
+}
+
+try {
+    $reply = Ctl launch --game $game --world $world --seed 42 --wait --resources "$versions\$Version\.local\horizon-client\26.3"
+    if ($LASTEXITCODE -ne 0) { throw "The game did not launch, see $log" }
+    $reply = Ctl wait-ready
+    if ($LASTEXITCODE -ne 0) { throw "The world did not load, see $log" }
+    Place-Window
+    Do-Ctl time 6000
+    Do-Ctl fill -8 119 -8 24 119 14 minecraft:stone
+    Do-Ctl fill -8 120 -8 24 132 14 minecraft:air
+    Do-Ctl tp 5.5 120 5.5
+    Do-Ctl command "gamemode creative"
+    Do-Ctl command "gamerule minecraft:send_command_feedback false"
+    Do-Ctl command "item replace entity @s armor.head with create:goggles"
+    Do-Ctl select 9
+    Do-Ctl options-set guiScale 2
+
+    function Restart {
+        Do-Ctl quit; foreach ($n in 1..60) { Start-Sleep -Milliseconds 500; if (-not (Get-CimInstance Win32_Process -Filter "Name='horizon-client.exe'" | Where-Object { $_.CommandLine -like "*$run*" })) { break } }
+        $reply = Ctl launch --game $game --world $world --seed 42 --wait --resources "$versions\$Version\.local\horizon-client\26.3"
+        $reply = Ctl wait-ready
+        if ($LASTEXITCODE -ne 0) { throw "The world did not load again, see $log" }
+        Place-Window
+        Do-Ctl wait 20
+    }
+    function Block($x, $y, $z) { (Ctl block $x $y $z).Trim() }
+    function Click($x, $y, $z) { Do-Ctl look-at $x $y $z; Start-Sleep -Milliseconds 250; Do-Ctl mouse right click; Do-Ctl wait 3 }
+    function Hold($item, $n) { Do-Ctl command "item replace entity @s hotbar.0 with $item $n"; Do-Ctl select 1; Do-Ctl wait 2 }
+    function Texts { (Ctl messages).Trim() }
+    function State($what, $match, $x, $y, $z) {
+        $found = Block $x $y $z
+        Note ("{0} {1}: {2}" -f $(if ($found -match $match) { "PASS" } else { "FAIL" }), $what, $found)
+    }
+    function Has($what, $test) {
+        $reply = Ctl command "execute if $test"
+        Note ("{0} {1}: {2}" -f $(if ($reply -match "passed") { "PASS" } else { "FAIL" }), $what, $reply.Trim())
+    }
+    # The chat hides what is on the ground.
+    function Quiet { Do-Ctl wait 230 }
+    function Hasnt($what, $test) {
+        $reply = Ctl command "execute if $test"
+        Note ("{0} {1}: {2}" -f $(if ($reply -match "failed") { "PASS" } else { "FAIL" }), $what, $reply.Trim())
+    }
+    function Holds($what, $match, $x, $y, $z) {
+        $found = (Ctl container $x $y $z).Trim() -replace ",null", ""
+        Note ("{0} {1}: {2}" -f $(if ($found -match $match) { "PASS" } else { "FAIL" }), $what, $found)
+    }
+    Do-Ctl command "gamerule minecraft:send_command_feedback true"
+
+    function Aim($x, $y, $z, $face) { Do-Ctl look-at block $x $y $z $face; Start-Sleep -Milliseconds 300; Do-Ctl mouse right click; Do-Ctl wait 4 }
+    # A barrel with a Packager on top, and room for a link on that.
+    function Store($x, $z, $items) {
+        Do-Ctl setblock $x 120 $z "minecraft:barrel[facing=up]"
+        Do-Ctl setblock $x 121 $z "create:packager[facing=up,linked=false,powered=false]"
+        $n = 0; foreach ($i in $items) { Do-Ctl command "item replace block $x 120 $z container.$n with $i"; $n++ }
+    }
+    function Says($what, $match) { $found = Texts; Note ("{0} {1}: {2}" -f $(if ($found -match $match) { "PASS" } else { "FAIL" }), $what, $found.Substring(0, [math]::Min(160, $found.Length))) }
+
+    if ($Part -eq "order") {
+        Store 2 2 @("minecraft:wheat 64", "minecraft:wheat 64", "minecraft:diamond 5", "minecraft:oak_log 30")
+        Store 5 2 @("minecraft:wheat 20", "minecraft:iron_ingot 64")
+        Hold "create:stock_link" 1; Stand 4.0 121 5.0; Aim 2 121 2 south; State "the link is on the side of the Packager" "stock_link\[face=wall,facing=south" 2 121 3
+        State "the Packager knows it" "linked=true" 2 121 2
+        # Tuned to the first link, the second one and the ticker join its network.
+        Aim 2 121 3 south; Says "the item is tuned" "[Tt]uned to this network"
+        Aim 5 121 2 south; Says "it joined" "[Cc]onnected to existing"
+        Hold "create:stock_ticker" 1; Aim 2 121 3 south; Stand 7.0 120 5.5; Aim 8 119 3 up; State "the ticker stands" "stock_ticker" 8 120 3
+        Do-Ctl select 9; Quiet; Do-Ctl look-at 3.5 121.3 3.0; Do-Ctl wait 3; Shot "01_links"
+        Stand 8.5 120 6.5; Click 8.5 120.5 3.6; Says "it wants a keeper" "[Ss]eat a mob"
+        Do-Ctl setblock 9 120 3 "create:blaze_burner[blaze=smouldering,facing=south]"; Do-Ctl wait 10; Do-Ctl look-at 9.0 120.6 3.5; Do-Ctl wait 5; Shot "02_keeper"
+        Click 9.5 120.5 3.9; Do-Ctl wait 45; $s = Ctl screen; Note ("screen: " + $s.Trim()); Shot "03_screen"
+        Add-Type -AssemblyName System.Drawing; $p = [System.Drawing.Image]::FromFile("$out\03_screen.png"); $w = [int][math]::Ceiling($p.Width / 2); $h = [int][math]::Ceiling($p.Height / 2); $p.Dispose()
+        $rest = ($h - 10 - 116) % 20; $tall = [math]::Min($h - 10 - $rest, 456)
+        $x = [math]::Floor(($w - 226) / 2); $y = [math]::Floor(($h - $tall) / 2)
+        function Item($n) { Do-Ctl click-at ($x + 24 + 20 * $n + 9) ($y + 37 + 9) }
+        # Most first: wheat, iron, logs, diamonds.
+        foreach ($n in 1..3) { Item 0 }; Item 3; Do-Ctl scroll-at ($x + 33) ($y + $tall - 63) 1; Do-Ctl wait 3; Shot "04_ordered"
+        Do-Ctl click-at ($x + 40) ($y + $tall - 31); Do-Ctl type "Main Base"; Do-Ctl wait 3
+        Do-Ctl click-at ($x + 90) ($y + 26); Do-Ctl type "dia"; Do-Ctl wait 4; Shot "05_search"
+        Do-Ctl click-at ($x + 180) ($y + $tall - 30); foreach ($n in 1..3) { Do-Ctl wait 4; Shot "06_sent_$n" }
+        Do-Ctl wait 25; Shot "07_after"; Do-Ctl key esc tap; Do-Ctl wait 5; Stand 3.6 122 0.0; Do-Ctl look-at 2.5 121.5 2.5; Do-Ctl wait 5; Shot "08_packed"
+        Holds "four wheat and a diamond left the barrel" '"count":60,"item":"minecraft:wheat".*"count":4,"item":"minecraft:diamond"' 2 120 2
+        Do-Ctl command "clear @s"; Do-Ctl select 1; Click 2.5 121.5 2.05; Do-Ctl wait 4; $held = (Ctl inventory).Trim()
+        Note ("{0} the package has the address and the items: {1}" -f $(if ($held -match 'package_address[^,}]*Main Base' -and $held -match 'count:4,id:\\"minecraft:wheat' -and $held -match 'count:1,id:\\"minecraft:diamond') { "PASS" } else { "FAIL" }), $held.Substring(0, [math]::Min(1400, $held.Length)))
+        Restart; Do-Ctl select 9; Stand 8.5 120 6.5; Click 9.5 120.5 3.9; Do-Ctl wait 45; Shot "09_after_restart"
+    }
+    if ($Part -eq "links") {
+        Store 2 2 @("minecraft:wheat 40"); Store 5 2 @("minecraft:apple 9")
+        # On top, underneath, and with a signal.
+        Hold "create:stock_link" 1; Stand 4.0 122 5.0; Aim 2 121 2 up; State "it lies on top" "face=floor" 2 122 2; Says "a new network" "[Nn]ew link network"
+        Do-Ctl setblock 8 123 2 "create:packager[facing=up,linked=false,powered=false]"; Stand 8.5 120 4.6; Aim 8 123 2 down; State "it hangs below" "face=ceiling" 8 122 2
+        Stand 4.0 122 5.0; Do-Ctl setblock 1 122 2 minecraft:redstone_block; Do-Ctl wait 4; State "a signal powers it" "powered=true" 2 122 2
+        Do-Ctl select 9; Quiet; Do-Ctl look-at 5.0 122.2 2.5; Do-Ctl wait 3; Shot "01_links"
+        # A linked Packager no longer packs on a signal.
+        Do-Ctl setblock 1 121 2 minecraft:redstone_block; Do-Ctl wait 30; Holds "a linked Packager waits for orders" "wheat" 2 120 2
+        Do-Ctl setblock 4 121 2 minecraft:redstone_block; Do-Ctl wait 30; Holds "a free one packs" '^(?!.*apple)' 5 120 2
+        Do-Ctl command "setblock 2 122 2 air destroy"; Do-Ctl wait 30; State "without its link it is free" "linked=false" 2 121 2
+        # Tuned in the hand, and cleared in the air.
+        Do-Ctl setblock 5 122 2 "create:stock_link[face=floor,facing=north,powered=false,waterlogged=false]"; Do-Ctl wait 3
+        Hold "create:stock_link" 1; Aim 5 122 2 up; Has "the item knows the network" "items entity @s hotbar.0 *[minecraft:custom_data]"; Shot "02_tuned"
+        Do-Ctl look-at 4.0 140 -20; Do-Ctl wait 3; Do-Ctl mouse right click; Do-Ctl wait 4; Says "cleared" "[Cc]leared connection"; Hasnt "the item forgot it" "items entity @s hotbar.0 *[minecraft:custom_data]"
+        Restart; State "the link below stays" "face=ceiling" 8 122 2; Stand 8.5 120 4.6; Do-Ctl look-at 8.5 122.6 2.5; Do-Ctl wait 5; Shot "03_after_restart"
+    }
+    if ($Part -eq "request") {
+        Store 2 2 @("minecraft:wheat 64", "minecraft:diamond 5")
+        Hold "create:stock_link" 1; Stand 4.0 121 5.0; Aim 2 121 2 south
+        Hold "create:stock_ticker" 1; Aim 2 121 3 south; Stand 7.0 120 5.5; Aim 8 119 3 up
+        Do-Ctl setblock 9 120 3 "create:blaze_burner[blaze=smouldering,facing=south]"; Do-Ctl wait 5
+        # Programmed at the Stock Keeper: 10 wheat and a diamond.
+        Hold "create:redstone_requester" 1; Stand 8.5 120 6.5; Click 9.5 120.5 3.9; Do-Ctl wait 45; Shot "01_screen"
+        Add-Type -AssemblyName System.Drawing; $p = [System.Drawing.Image]::FromFile("$out\01_screen.png"); $w = [int][math]::Ceiling($p.Width / 2); $h = [int][math]::Ceiling($p.Height / 2); $p.Dispose()
+        $rest = ($h - 10 - 116) % 20; $tall = [math]::Min($h - 10 - $rest, 456); $x = [math]::Floor(($w - 226) / 2); $y = [math]::Floor(($h - $tall) / 2)
+        foreach ($n in 1..10) { Do-Ctl click-at ($x + 33) ($y + 46) }; Do-Ctl click-at ($x + 53) ($y + 46)
+        Do-Ctl click-at ($x + 40) ($y + $tall - 31); Do-Ctl type "Farm"; Do-Ctl wait 3; Shot "02_ordered"; Do-Ctl click-at ($x + 180) ($y + $tall - 30); Do-Ctl wait 10
+        Has "the item knows its order" "items entity @s hotbar.0 *[minecraft:custom_data]"
+        Do-Ctl open-inventory; Do-Ctl wait 10; Do-Ctl mouse-move 0 0; Shot "03_item"; Do-Ctl key esc tap; Do-Ctl wait 5
+        Stand 6.0 120 9.5; Aim 6 119 7 up; State "it stands" "redstone_requester" 6 120 7; Says "it knows its keeper" "[Cc]onnected to Stock"
+        Do-Ctl select 9; Do-Ctl setblock 7 120 7 "minecraft:comparator[facing=west]"; Do-Ctl setblock 8 120 7 "minecraft:redstone_wire"
+        # Its own screen: the order, an amount changed, partial orders.
+        Click 6.5 120.6 7.9; Do-Ctl wait 10; Shot "04_screen"
+        $x = [math]::Floor(($w - 232) / 2); $y = [math]::Floor(($h - 228) / 2)
+        Do-Ctl scroll-at ($x + 35) ($y + 36) -1; Do-Ctl wait 2; Do-Ctl click-at ($x + 10) ($y + 208); Do-Ctl wait 3; Shot "05_changed"
+        Do-Ctl click-at ($x + 210) ($y + 104); Do-Ctl wait 10; Note ("screen: " + (Ctl screen).Trim())
+        Quiet; Do-Ctl setblock 5 120 7 minecraft:redstone_block; foreach ($n in 1..3) { Do-Ctl wait 3; Shot "06_signal_$n" }
+        State "it is powered" "powered=true" 6 120 7; Do-Ctl wait 20; State "its comparator is on" "powered=true" 7 120 7
+        Holds "nine wheat were taken" '"count":55' 2 120 2; Holds "and a diamond" '"count":4' 2 120 2
+        Do-Ctl setblock 5 120 7 minecraft:air; Do-Ctl wait 10; State "the comparator is off again" "powered=false" 7 120 7
+        # Too little: it sends nothing.
+        Do-Ctl command "item replace block 2 120 2 container.1 with minecraft:air"; Do-Ctl wait 5; Do-Ctl setblock 5 120 7 minecraft:redstone_block; Do-Ctl wait 3; Shot "07_denied"; Do-Ctl wait 25
+        State "no comparator without success" "powered=false" 7 120 7; Holds "nothing was taken" '"count":55' 2 120 2
+        Do-Ctl setblock 5 120 7 minecraft:air; Restart; Do-Ctl select 9; Stand 6.0 120 9.5; Click 6.5 120.6 7.9; Do-Ctl wait 10; Shot "08_after_restart"
+    }
+}
+catch { Note "FAILED: $_" }
+finally {
+    Do-Ctl quit
+    Start-Sleep -Seconds 2
+    Remove-Item -Recurse -Force "$run\saves\$world", "$env:HORIZON_HOME\saves\$world" -ErrorAction SilentlyContinue
+}

@@ -34,6 +34,7 @@ use crate::tunnels::{self, SameItem};
 use crate::vaults::Part;
 use crate::sequenced_gearshift::{Context, Instruction, Kind, Modifier, Sequencer};
 use crate::redstone::{Link, redstone};
+use crate::stock_hooks::{Network, id_tag, read_id};
 use crate::engine::contraption::glue::Volume;
 use crate::windmills::{Bearing, Held};
 use crate::CreateState;
@@ -269,6 +270,7 @@ fn write_packager(items: &impl Items<ItemStack>, packager: &crate::packager_hook
     put_bool(&mut c, "Active", packager.active);
     put_bool(&mut c, "AnimationInward", packager.inward);
     put_int(&mut c, "AnimationTicks", packager.ticks);
+    put(&mut c, "QueuedExitingPackages", list(packager.queue.iter().filter_map(|s| write_stack(items, s))));
     for (key, stack) in [("HeldBox", &packager.held), ("InsertedBox", &packager.unwrapped)] {
         if let Some(saved) = stack.as_ref().and_then(|s| write_stack(items, s)) {
             put(&mut c, key, Tag::Compound(saved));
@@ -281,6 +283,7 @@ fn read_packager(items: &impl Items<ItemStack>, c: &Compound, packager: &mut cra
     packager.active = flag(c, "Active");
     packager.inward = flag(c, "AnimationInward");
     packager.ticks = int(c, "AnimationTicks").unwrap_or(0).clamp(0, crate::packager::CYCLE);
+    packager.queue = children(c, "QueuedExitingPackages").filter_map(|s| read_stack(items, s)).collect();
     packager.held = child(c, "HeldBox").and_then(|s| read_stack(items, s));
     packager.unwrapped = child(c, "InsertedBox").and_then(|s| read_stack(items, s));
 }
@@ -1322,6 +1325,36 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
         blocks.insert(pos);
         add(pos, "Packager", write_packager(&host, packager));
     }
+    for (&pos, link) in &st.stock.links {
+        blocks.insert(pos);
+        // Create keeps the networks beside the world; here each link knows its own.
+        let network = st.stock.networks.get(&link.freq).copied().unwrap_or_default();
+        let mut c = Compound::new();
+        put(&mut c, "Freq", id_tag(link.freq));
+        for (key, id) in [("PlacedBy", link.placed_by), ("Owner", network.owner)] {
+            if let Some(id) = id {
+                put(&mut c, key, id_tag(id));
+            }
+        }
+        put_bool(&mut c, "Locked", network.locked);
+        add(pos, "StockLink", c);
+    }
+    for (&pos, requester) in &st.stock.requesters {
+        blocks.insert(pos);
+        let mut c = crate::requester::write_order(host, &requester.order);
+        put(&mut c, "Freq", id_tag(requester.freq));
+        put_bool(&mut c, "Powered", requester.powered);
+        put_bool(&mut c, "Success", requester.success);
+        put_bool(&mut c, "AllowPartial", requester.partial);
+        add(pos, "RedstoneRequester", c);
+    }
+    for (&pos, ticker) in &st.stock.tickers {
+        blocks.insert(pos);
+        let mut c = Compound::new();
+        put(&mut c, "Freq", id_tag(ticker.freq));
+        put_text(&mut c, "PreviousAddress", &ticker.address);
+        add(pos, "StockTicker", c);
+    }
 
     // Copied out first: writing an item asks the game.
     let (links, diodes) = {
@@ -1628,6 +1661,29 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
         crate::arm_hooks::ID => {
             if let (Some(saved), Some(arm)) = (child(c, "Arm"), st.storage.arms.get_mut(&pos)) {
                 read_arm(host, pos, saved, arm);
+            }
+        }
+        crate::stock_hooks::LINK => {
+            if let Some((c, freq)) = child(c, "StockLink").and_then(|c| Some((c, read_id(c, "Freq")?))) {
+                let network = Network { owner: read_id(c, "Owner"), locked: flag(c, "Locked") };
+                st.stock.restore_link(pos, freq, read_id(c, "PlacedBy"), network);
+            }
+        }
+        crate::requester::ID => {
+            if let (Some(c), Some(it)) = (child(c, "RedstoneRequester"), st.stock.requesters.get_mut(&pos)) {
+                *it = crate::requester::Requester {
+                    freq: read_id(c, "Freq").unwrap_or(it.freq),
+                    order: crate::requester::read_order(host, c),
+                    partial: flag(c, "AllowPartial"),
+                    powered: flag(c, "Powered"),
+                    success: flag(c, "Success"),
+                };
+            }
+        }
+        crate::stock_hooks::TICKER => {
+            if let (Some(saved), Some(ticker)) = (child(c, "StockTicker"), st.stock.tickers.get_mut(&pos)) {
+                ticker.freq = read_id(saved, "Freq").unwrap_or(ticker.freq);
+                ticker.address = text(saved, "PreviousAddress").unwrap_or_default();
             }
         }
         crate::packager::ID => {

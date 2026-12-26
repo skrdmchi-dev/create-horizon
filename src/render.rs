@@ -76,6 +76,9 @@ pub struct CreateModels {
     steam_parts: [Option<ModelRef>; 6],
     steam_jets: Vec<Option<ModelRef>>,
     whistle_mouths: [Option<ModelRef>; 3],
+    /// The tube on a Stock Link, its glow, and the hat of a Stock Keeper.
+    stock_parts: [Option<ModelRef>; 3],
+    wifi: Vec<Option<ModelRef>>,
     pub crafter_lid: Option<ModelRef>,
     pub crafter_arrow: Option<ModelRef>,
     pub crafter_belt_frame: Option<ModelRef>,
@@ -199,10 +202,14 @@ const ARM_MODES: [&str; 3] = [
 ];
 
 /// Every belt model to register: the still originals, then the generated scroll steps.
+const STOCK_PARTS: [&str; 3] =
+    ["create:block/display_link/tube", "create:block/display_link/glow", "create:block/logistics_hat"];
+
 pub fn belt_model_ids() -> Vec<String> {
     let mut ids = vec!["create:block/belt_pulley".to_owned()];
-    ids.extend(ARM_PARTS.iter().chain(&ARM_MODES).chain(&PACKAGER_PARTS).chain(&WINDMILL_MODELS).chain(&STEAM_PARTS).chain(&WHISTLE_MOUTHS).chain(&[DIODE_INDICATOR]).map(|id| (*id).to_owned()));
+    ids.extend(ARM_PARTS.iter().chain(&ARM_MODES).chain(&PACKAGER_PARTS).chain(&WINDMILL_MODELS).chain(&STEAM_PARTS).chain(&WHISTLE_MOUTHS).chain(&STOCK_PARTS).chain(&[DIODE_INDICATOR]).map(|id| (*id).to_owned()));
     ids.extend((0..crate::steam_hooks::JET_FRAMES).map(|n| format!("create:block/steam_jet/{n}")));
+    ids.extend((0..crate::stock_hooks::WIFI_FRAMES).map(|n| format!("create:block/wifi/{n}")));
     for part in BELT_PARTS {
         ids.push(format!("create:block/belt/{part}"));
         ids.extend((0..BELT_SCROLL_FRAMES).map(|f| format!("create:block/belt_scroll/{part}/{f}")));
@@ -464,6 +471,8 @@ impl CreateModels {
         self.diode_indicator = get(DIODE_INDICATOR);
         self.steam_parts = STEAM_PARTS.map(get);
         self.whistle_mouths = WHISTLE_MOUTHS.map(get);
+        self.stock_parts = STOCK_PARTS.map(get);
+        self.wifi = (0..crate::stock_hooks::WIFI_FRAMES).map(|n| get(&format!("create:block/wifi/{n}"))).collect();
         self.steam_jets =
             (0..crate::steam_hooks::JET_FRAMES).map(|n| get(&format!("create:block/steam_jet/{n}"))).collect();
         self.sails = [get(WINDMILL_MODELS[3]), get(WINDMILL_MODELS[4])];
@@ -1275,6 +1284,7 @@ fn draw_speed_arcs(world: &KineticWorld, view: &WorldRenderView, draw: &mut dyn 
 /// Render animated Blazes, orbiting blaze rods, and flames inside every active `create:blaze_burner`!
 pub fn draw_burners(
     models: &CreateModels,
+    stock: &crate::stock_hooks::Stock,
     burners: &HashMap<[i32; 3], BurnerRecord>,
     view: &WorldRenderView,
     draw: &mut dyn WorldDrawContext,
@@ -1291,9 +1301,11 @@ pub fn draw_burners(
     let mut s_rods_s = Vec::new();
     let mut s_rods_l = Vec::new();
     let mut flames = Vec::new();
+    let mut hats = Vec::new();
 
     for (&pos, rec) in burners {
-        if rec.burner.heat == Heat::None {
+        let keeper = crate::stock_hooks::ticker_beside(stock, pos).is_some();
+        if rec.burner.heat == Heat::None && !keeper {
             continue;
         }
         let dx = view.camera[0] - (pos[0] as f64 + 0.5);
@@ -1305,7 +1317,8 @@ pub fn draw_burners(
 
         let phase = (pos[0].wrapping_mul(31) ^ pos[2].wrapping_mul(17)) as f32 * 0.37;
         let heat = rec.burner.heat;
-        let is_lit = heat >= Heat::Fading;
+        // `getHeatLevelForRender`: a Stock Keeper is awake.
+        let is_lit = heat >= Heat::Fading || keeper;
         let is_super = heat >= Heat::Seething;
 
         let yaw_deg = if is_lit && rec.above_basin {
@@ -1324,6 +1337,10 @@ pub fn draw_burners(
             + (time * 0.2 + phase).sin() * bob_amp;
         let head_xf = world_spin_y(Dir::Up, yaw_deg, [0.0, head_y, 0.0]);
         let inst = make_instance(pos, head_xf, LightCoords::FULL_BRIGHT);
+        if keeper {
+            let hat = Pose::IDENTITY.translate([0.5, head_y + 0.75, 0.5]).rotate(Axis::Y, yaw_deg + 180.0);
+            hats.push(make_instance(pos, hat.transform(), LightCoords::FULL_BRIGHT));
+        }
 
         match (is_super, is_lit, rec.above_basin) {
             (true, _, true) => super_active.push(inst),
@@ -1370,6 +1387,7 @@ pub fn draw_burners(
     submit(draw, models.blaze_super_rods_small, &s_rods_s);
     submit(draw, models.blaze_super_rods_large, &s_rods_l);
     submit(draw, models.blaze_flame, &flames);
+    submit(draw, models.stock_parts[2], &hats);
 }
 
 fn item_color(id: &str) -> u32 {
@@ -2185,6 +2203,62 @@ fn submit_parts(draw: &mut dyn WorldDrawContext, model: Option<ModelRef>, instan
 }
 
 /// `PackagerRenderer` and `PackagerVisual`.
+/// `LinkBulbRenderer` on Stock Links, and `WiFiParticle`.
+pub fn draw_stock(
+    host: &dyn ClientHost,
+    models: &CreateModels,
+    stock: &crate::stock_hooks::Stock,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    use crate::steam_hooks as steam;
+    use crate::stock_hooks::Face;
+    for (&pos, link) in &stock.links {
+        let glow = link.glow[0] + (link.glow[1] - link.glow[0]) * partial;
+        if glow < 0.125 {
+            continue;
+        }
+        let glow = (1.0 - 2.0 * (glow - 0.75).powi(2)).clamp(0.0, 1.0);
+        let out = link.layout.connected();
+        // `getBulbOffset`
+        let angle = crate::funnels::horizontal_angle(link.layout.facing);
+        let ([x, y, z], angle) = match link.layout.face {
+            Face::Floor => ([5.0, 6.0, 11.0], angle),
+            Face::Ceiling => ([5.0, 6.0, 11.0], -angle),
+            Face::Wall => ([11.0, 6.0, 5.0], 0.0),
+        };
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let (dx, dz) = (x / 16.0 - 0.5, z / 16.0 - 0.5);
+        let bulb = [0.5 + dx * cos + dz * sin, y / 16.0, 0.5 - dx * sin + dz * cos];
+        let pose = Pose::IDENTITY
+            .translate([0.5; 3])
+            .rotate(Axis::Y, crate::funnels::horizontal_angle(out) + 180.0)
+            .rotate(Axis::X, -steam::vertical_angle(out) - 90.0)
+            .translate([-0.5; 3])
+            .translate(bulb);
+        let tube = make_instance(pos, pose.transform(), LightCoords::FULL_BRIGHT);
+        submit_parts(draw, models.stock_parts[0], &[tube]);
+        let color = ((200.0 * glow) as u32) << 24 | 0xFF_FFFF;
+        let shine = make_instance(pos, pose.transform(), LightCoords::FULL_BRIGHT).with_color(color);
+        submit_parts(draw, models.stock_parts[1], &[shine]);
+    }
+    let level = host.client_session().client_level();
+    for wifi in &stock.wifi {
+        let at = [wifi.at[0], wifi.at[1] + if wifi.down { -1.0 } else { 1.0 }, wifi.at[2]];
+        let cell = at.map(|v| v.floor() as i32);
+        let away = [view.camera[0] - at[0], view.camera[2] - at[2]];
+        let yaw = away[0].atan2(away[1]).to_degrees() as f32;
+        let pose = Pose::IDENTITY
+            .translate(std::array::from_fn(|i| (at[i] - f64::from(cell[i])) as f32))
+            .rotate(Axis::Y, yaw)
+            .rotate(Axis::Z, if wifi.down { 180.0 } else { 0.0 })
+            .translate([-0.5; 3]);
+        let sheet = make_instance(cell, pose.transform(), sample_light(host, level, cell));
+        submit_parts(draw, models.wifi.get(wifi.age).copied().flatten(), &[sheet]);
+    }
+}
+
 pub fn draw_packagers(
     host: &dyn ClientHost,
     models: &mut CreateModels,

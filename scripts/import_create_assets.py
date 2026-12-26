@@ -651,6 +651,49 @@ def import_packages(source: str, create_assets: str) -> int:
     return len(copies) + len(items)
 
 
+def import_stock(source: str, create_assets: str) -> int:
+    """`--stock <Create source>`: the order screen, the bulb and rings of a Stock Link, the hat of
+    a Stock Keeper, and the network's sounds."""
+    main = os.path.join(source, "src", "main", "resources", "assets", "create")
+    frames = range(16)
+    copies = [
+        ("textures/gui/stock_keeper.png", "textures/gui/sprites/gui/stock_keeper.png"),
+        ("textures/gui/requester.png", "textures/gui/sprites/gui/requester.png"),
+        ("textures/gui/player_inventory.png", "textures/gui/sprites/gui/player_inventory.png"),
+        ("textures/entity/logistics_hat.png", "textures/block/logistics_hat.png"),
+        ("textures/block/link_details.png", None),
+        ("models/block/display_link/tube.json", None),
+        ("models/block/display_link/glow.json", None),
+    ]
+    copies += [(f"sounds/{n}.ogg", None) for n in ("stock_link", "stock_ticker_request", "stock_ticker_trade")]
+    copies += [(f"textures/particle/wifi_{n}.png", f"textures/block/wifi/{n}.png") for n in frames]
+    for name, to in copies:
+        target = os.path.join(create_assets, *(to or name).split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copy(os.path.join(main, *name.split("/")), target)
+
+    def write(name, model):
+        path = os.path.join(create_assets, "models", "block", *f"{name}.json".split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(model, f)
+
+    with open(os.path.join(main, "models", "entity", "train_hat.json")) as f:
+        hat = json.load(f)
+    hat["textures"] = {"0": "create:block/logistics_hat", "particle": "create:block/logistics_hat"}
+    # Create turns some boxes inside out to show their inner faces, which the game refuses.
+    hat["elements"] = [e for e in hat["elements"] if all(a <= b for a, b in zip(e["from"], e["to"]))]
+    write("logistics_hat", hat)
+    face = {"uv": [0, 0, 16, 16], "texture": "#ring"}
+    for n in frames:
+        texture = f"create:block/wifi/{n}"
+        # quadSize is 0.5: a sheet one block wide, seen from both sides.
+        sheet = {"from": [0, 0, 8], "to": [16, 16, 8], "shade": False, "faces": {"north": face, "south": face}}
+        write(f"wifi/{n}", {"ambientocclusion": False, "textures": {"ring": texture, "particle": texture},
+                            "elements": [sheet]})
+    return len(copies) + len(frames) + 1
+
+
 def import_tunnels(jar_path: str, create_assets: str) -> int:
     """Copies the tunnel and belt casing files, and makes the models Create builds in code:
     cased belts, connected tunnel tops and distribution mode icons."""
@@ -927,6 +970,10 @@ def main():
     if "--steam" in sys.argv[1:]:
         n = import_steam(sys.argv[sys.argv.index("--steam") + 1], os.path.join(repo_root, "assets", "create"))
         print(f"Wrote {n} Steam Engine files")
+        return
+    if "--stock" in sys.argv[1:]:
+        n = import_stock(sys.argv[sys.argv.index("--stock") + 1], os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote {n} stock network files")
         return
     if "--packages" in sys.argv[1:]:
         n = import_packages(sys.argv[sys.argv.index("--packages") + 1], os.path.join(repo_root, "assets", "create"))

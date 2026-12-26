@@ -1,4 +1,6 @@
 //! `PackagerBlockEntity` from Create 6.0.10: its cycle, and what goes into a package and out again.
+use std::collections::VecDeque;
+
 use crate::engine::placement::Direction as Dir;
 use crate::engine::transport::Stack;
 use crate::funnels::Slots;
@@ -19,6 +21,10 @@ pub struct Packager<T> {
     /// `redstonePowered`: still packing because of a signal.
     pub active: bool,
     pub held: Option<Stack<T>>,
+    /// `queuedExitingPackages`
+    pub queue: VecDeque<Stack<T>>,
+    /// With a Stock Link on it, signals no longer make it pack.
+    pub linked: bool,
     /// `previouslyUnwrapped`
     pub unwrapped: Option<Stack<T>>,
     pub ticks: i32,
@@ -41,6 +47,8 @@ impl<T: Clone> Packager<T> {
             powered,
             active: powered,
             held: None,
+            queue: VecDeque::new(),
+            linked: false,
             unwrapped: None,
             ticks: 0,
             inward: true,
@@ -53,6 +61,11 @@ impl<T: Clone> Packager<T> {
         self.cooldown = (self.cooldown - 1).max(0);
         if self.ticks == 0 {
             self.unwrapped = None;
+            if self.held.is_none()
+                && let Some(next) = self.queue.pop_front()
+            {
+                self.send(next);
+            }
             return None;
         }
         let (works, shuts) = if self.inward { (CYCLE - 5, 1) } else { (CYCLE - 1, 5) };
@@ -88,6 +101,15 @@ impl<T: Clone> Packager<T> {
         self.held = Some(package);
         self.inward = false;
         self.ticks = CYCLE;
+    }
+
+    /// A package for an order waits its turn.
+    pub fn enqueue(&mut self, package: Stack<T>) {
+        if self.held.is_some() || self.ticks != 0 {
+            self.queue.push_back(package);
+        } else {
+            self.send(package);
+        }
     }
 
     pub fn receive(&mut self, package: Stack<T>) {
@@ -151,7 +173,7 @@ pub enum Packed<T> {
 }
 
 /// `ItemHandlerHelper.insertItemStacked` into the slots of a package: what is left.
-fn stow<T: Clone + PartialEq>(slots: &mut [Option<Stack<T>>; SLOTS], stack: &Stack<T>) -> u32 {
+pub fn stow<T: Clone + PartialEq>(slots: &mut [Option<Stack<T>>; SLOTS], stack: &Stack<T>) -> u32 {
     let mut left = stack.count;
     for slot in slots.iter_mut().flatten().filter(|s| s.payload == stack.payload) {
         let n = left.min(slot.maximum.saturating_sub(slot.count));

@@ -136,7 +136,7 @@ fn below(pos: Pos) -> Pos {
     add(pos, [0, -1, 0])
 }
 
-fn dir_to_api(d: Dir) -> Direction {
+pub fn dir_to_api(d: Dir) -> Direction {
     match d {
         Dir::Up => Direction::Up,
         Dir::Down => Direction::Down,
@@ -416,6 +416,18 @@ impl<'a> Target<'a> {
 
     pub fn for_packages(self) -> Self {
         Self { packages: true, ..self }
+    }
+
+    /// `InventoryIdentifier`: the same for every block that shares this inventory.
+    pub fn identity(&mut self) -> Pos {
+        match &self.place {
+            Place::Container(items) => {
+                // Both halves of a double chest answer with the same first slot.
+                items.backing(self.host, 0).map_or(self.pos, |b| b.pos)
+            }
+            Place::Vault(all) | Place::Crafters(all) => all.iter().min().copied().unwrap_or(self.pos),
+            _ => self.pos,
+        }
     }
 
     pub fn is_packager(&self) -> bool {
