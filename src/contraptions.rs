@@ -1530,7 +1530,7 @@ impl WorldDrawContext for Moved<'_> {
 }
 
 /// `RenderShape.ENTITYBLOCK_ANIMATED`: the machine draws all of it.
-const DRAWN_BY_MACHINE: [&str; 12] = [
+const DRAWN_BY_MACHINE: [&str; 13] = [
     "create:cogwheel",
     "create:crushing_wheel",
     "create:crushing_wheel_controller",
@@ -1541,6 +1541,7 @@ const DRAWN_BY_MACHINE: [&str; 12] = [
     "create:large_water_wheel",
     "create:powered_shaft",
     "create:shaft",
+    "create:turntable",
     "create:water_wheel",
     "create:water_wheel_structure",
 ];
@@ -1584,7 +1585,7 @@ pub fn model_ids() -> impl Iterator<Item = String> {
 
 /// Whether [`draw_body`] draws it.
 fn drawn_whole(id: &str) -> bool {
-    !DRAWN_BY_MACHINE.contains(&id) && see_through(id).is_none()
+    !DRAWN_BY_MACHINE.contains(&id) && !crate::valves::is(id) && see_through(id).is_none()
 }
 
 /// `ClientContraption.RenderedBlocks`: a structure's glass and the like, and the sides of each that

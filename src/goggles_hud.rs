@@ -163,7 +163,7 @@ pub fn draw_goggles_overlay(
             "create:creative_motor" => 16384.0,
             "create:large_water_wheel" => 128.0,
             "create:water_wheel" => 32.0,
-            "create:hand_crank" => 8.0,
+            id if id == "create:hand_crank" || crate::valves::is(id) => 8.0,
             "create:windmill_bearing" => 512.0,
             "create:powered_shaft" => rec.engine_capacity,
             _ => 0.0,

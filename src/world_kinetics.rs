@@ -85,7 +85,8 @@ pub fn is_kinetic_block(id: &str) -> bool {
             | crate::fixtures::CLOCK
             | crate::fixtures::SURPRISE_CLOCK
             | crate::conveyor_hooks::ID
-    )
+            | crate::turntables::ID
+    ) || crate::valves::is(id)
 }
 
 /// Exact 1:1 `DirectionalAxisKineticBlock.getRotationAxis(BlockState)` (`Create-mc1.21.1-dev`):
@@ -151,13 +152,15 @@ pub struct Shift {
     pub output: i32,
     /// `sequenceContext`: how far whatever it drives may turn.
     pub context: Option<Context>,
+    /// How far a Valve Handle in use lets things turn.
+    pub turn: Option<Context>,
     /// Where the chains of a Chain Conveyor lead.
     pub links: [Option<Pos>; crate::chain_conveyor::MAX_CONNECTIONS],
 }
 
 impl Default for Shift {
     fn default() -> Self {
-        Self { chain: None, signal: 0, signal_changed: true, modifier: 0, output: -1, context: None, links: Default::default() }
+        Self { chain: None, signal: 0, signal_changed: true, modifier: 0, output: -1, context: None, turn: None, links: Default::default() }
     }
 }
 
@@ -241,7 +244,7 @@ impl KineticRecord {
                 | "create:large_water_wheel"
                 | "create:powered_shaft"
                 | "create:windmill_bearing"
-        )
+        ) || crate::valves::is(&self.block_id)
     }
 
     /// Build the exact 1:1 `crate::engine::kinetics::Node` for this block.
@@ -264,7 +267,7 @@ impl KineticRecord {
                 rpm: directed(self.source_rpm, self.facing),
                 capacity: 16384.0,
             },
-            "create:hand_crank" => Kind::Motor {
+            id if id == "create:hand_crank" || crate::valves::is(id) => Kind::Motor {
                 facing: self.facing.opposite().vector(),
                 rpm: if self.crank_ticks > 0 {
                     directed(self.source_rpm, self.facing)
@@ -345,6 +348,7 @@ impl KineticRecord {
                 facing: self.facing.opposite().vector(),
                 impact: 1.0,
             },
+            crate::turntables::ID => Kind::Consumer { facing: Dir::Down.vector(), impact: 4.0 },
             crate::hoses::ID => Kind::Consumer {
                 facing: self.facing.vector(),
                 impact: 4.0,
@@ -549,6 +553,10 @@ impl KineticWorld {
         self.dirty = true;
     }
 
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
     pub fn crank(&mut self, pos: Pos, reverse: bool) -> Option<f32> {
         let rec = self.nodes.get_mut(&pos)?;
         if rec.block_id != "create:hand_crank" {
@@ -660,11 +668,12 @@ impl KineticWorld {
                     .wrapping_mul(1_664_525)
                     .wrapping_add(1_013_904_223);
             }
-            if rec.block_id == "create:hand_crank" {
+            if rec.block_id == "create:hand_crank" || crate::valves::is(&rec.block_id) {
                 if rec.crank_ticks > 0 {
                     rec.crank_ticks -= 1;
                     if rec.crank_ticks == 0 {
                         rec.source_rpm = 0.0;
+                        rec.shift.turn = None;
                         self.dirty = true;
                     }
                 }
@@ -812,7 +821,10 @@ impl KineticWorld {
         let is_sequenced = |r: &KineticRecord| r.block_id == "create:sequenced_gearshift";
         let mut sources = Vec::new();
         for rec in self.nodes.values_mut() {
-            if !is_sequenced(rec) {
+            if let Some(context) = rec.shift.turn {
+                rec.shift.context = Some(context);
+                sources.push((rec.pos, rec.facing.opposite().vector(), context));
+            } else if !is_sequenced(rec) {
                 rec.shift.context = None;
             } else if let (true, Some(context)) = (rec.shift.modifier != 0, rec.shift.context) {
                 let mut out = [0; 3];

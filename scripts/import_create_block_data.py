@@ -445,11 +445,19 @@ def import_shapes(blocks):
     print(f"shapes: {changed} of {len(SHAPES)} blocks changed")
 
 
+def hide_drawn_blocks(blocks):
+    """Blocks whose whole model turns: `RenderShape.ENTITYBLOCK_ANIMATED`."""
+    for name, block in blocks.items():
+        if name == "turntable" or name.endswith("_valve_handle"):
+            block["properties"]["render_shape"] = "ENTITYBLOCK_ANIMATED"
+
+
 def main():
     java = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(ROOT), "Create-mc1.21.1-dev")
     source = os.path.join(java, "src", "generated", "resources", "data")
     blocks = {os.path.basename(p)[:-5]: load(p) for p in glob.glob(os.path.join(BLOCKS, "*.json"))}
     import_nixie_tubes(blocks)
+    hide_drawn_blocks(blocks)
     import_tags(source, blocks)
     import_loot(source, blocks)
     import_shapes(blocks)

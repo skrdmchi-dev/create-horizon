@@ -9,7 +9,8 @@
     "instrument": "HARP",
     "map_color": 15,
     "sounds": "minecraft:copper_block",
-    "skip_same_block_faces": false
+    "skip_same_block_faces": false,
+    "render_shape": "ENTITYBLOCK_ANIMATED"
   },
   "state_properties": {
     "facing": {

@@ -4,7 +4,8 @@
   "properties": {
     "hardness": 1.5,
     "explosion_resistance": 6.0,
-    "occludes": false
+    "occludes": false,
+    "render_shape": "ENTITYBLOCK_ANIMATED"
   },
   "shapes": {
     "default": [

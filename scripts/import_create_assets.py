@@ -708,6 +708,29 @@ def import_fixtures(source: str, create_assets: str) -> int:
     return len(files)
 
 
+def import_souls(source: str, create_assets: str) -> int:
+    """`--souls <Create source>`: the frames of `SoulParticle` and `SoulBaseParticle` as sheets one
+    block wide. The back of a soul is its mirror image."""
+    main = os.path.join(source, "src", "main", "resources", "assets", "create", "textures", "particle")
+    stages = (("start", 17), ("anim", 16), ("end", 20))
+    frames = [("soul", f"soul_sprite_{s}_{n}") for s, count in stages for n in range(1, count + 1)]
+    frames += [("soul_base", f"soul_base_{n}") for n in range(8)]
+    index = {}
+    for folder, name in frames:
+        n = index[folder] = index.get(folder, -1) + 1
+        for kind in ("textures", "models"):
+            os.makedirs(os.path.join(create_assets, kind, "block", folder), exist_ok=True)
+        shutil.copy(os.path.join(main, f"{name}.png"), os.path.join(create_assets, "textures", "block", folder, f"{n}.png"))
+        texture = f"create:block/{folder}/{n}"
+        faces = {"south": {"uv": [0, 0, 16, 16], "texture": "#soul"}, "north": {"uv": [16, 0, 0, 16], "texture": "#soul"}}
+        sheet = {"from": [0, 0, 8], "to": [16, 16, 8], "shade": False, "faces": faces}
+        model = {"ambientocclusion": False, "render_type": "minecraft:translucent",
+                 "textures": {"soul": texture, "particle": texture}, "elements": [sheet]}
+        with open(os.path.join(create_assets, "models", "block", folder, f"{n}.json"), "w") as f:
+            json.dump(model, f)
+    return len(frames)
+
+
 def import_stock(source: str, create_assets: str) -> int:
     """`--stock <Create source>`: the order screen, the bulb and rings of a Stock Link, the hat of
     a Stock Keeper, and the network's sounds."""
@@ -1196,6 +1219,10 @@ def main():
     if "--fixtures" in sys.argv[1:]:
         n = import_fixtures(sys.argv[sys.argv.index("--fixtures") + 1], os.path.join(repo_root, "assets", "create"))
         print(f"Wrote {n} lever, bell and clock models")
+        return
+    if "--souls" in sys.argv[1:]:
+        n = import_souls(sys.argv[sys.argv.index("--souls") + 1], os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote {n} soul frames")
         return
     if "--stock" in sys.argv[1:]:
         n = import_stock(sys.argv[sys.argv.index("--stock") + 1], os.path.join(repo_root, "assets", "create"))
