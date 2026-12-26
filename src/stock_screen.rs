@@ -107,8 +107,36 @@ enum Focus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {
-    Stock(usize),
+    /// In which category, and which of its items.
+    Stock(usize, usize),
     Order(usize),
+}
+
+/// `CategoryEntry` and its `displayedItems`.
+#[derive(Clone, Debug, Default)]
+struct Category {
+    /// Which of the ticker's filters, or -1 for what none of them takes.
+    target: i32,
+    name: String,
+    hidden: bool,
+    /// In rows from the top.
+    row: usize,
+    /// Entries of the stock that match the search.
+    items: Vec<usize>,
+}
+
+/// Puts the categories below each other. False when they need no headers.
+fn arrange(all: &mut [Category]) -> bool {
+    let headers = all.iter().any(|c| c.target != -1 && !c.items.is_empty());
+    let mut row = 0;
+    for it in all {
+        it.row = row;
+        it.hidden &= headers;
+        if !it.items.is_empty() {
+            row += 1 + if it.hidden { 0 } else { it.items.len().div_ceil(COLS) };
+        }
+    }
+    headers
 }
 
 pub struct Ui {
@@ -120,8 +148,12 @@ pub struct Ui {
     ticks: u32,
     ticked: std::time::Instant,
     stock: Option<Summary<ItemStack>>,
-    /// Entries of `stock` that match the search.
-    shown: Vec<usize>,
+    /// The ticker's filters, with their names.
+    filters: Vec<(ItemStack, String)>,
+    hidden: Vec<i32>,
+    shown: Vec<Category>,
+    /// Whether the categories have headers.
+    headers: bool,
     order: Vec<Stack<ItemStack>>,
     /// `forcedEntries`: what to show at most until the stock updates.
     forced: Vec<(ItemStack, u32)>,
@@ -204,7 +236,10 @@ impl Ui {
             ticks: 0,
             ticked: std::time::Instant::now(),
             stock: None,
+            filters: Vec::new(),
+            hidden: Vec::new(),
             shown: Vec::new(),
+            headers: false,
             order: Vec::new(),
             forced: Vec::new(),
             search: Field::new(String::new(), 50),
@@ -252,11 +287,35 @@ impl Ui {
     }
 
     fn max_scroll(&self, place: Place) -> f32 {
-        let mut rows = 2;
-        if !self.shown.is_empty() {
-            rows += 1 + self.shown.len().div_ceil(COLS);
-        }
+        let last = self.shown.iter().rfind(|c| !c.items.is_empty());
+        let open = |c: &Category| if c.hidden { 0 } else { c.items.len().div_ceil(COLS) };
+        let rows = 2 + last.map_or(0, |c| c.row + 1 + open(c));
         ((rows as f32 * CELL - (place.height - 84.0) + 50.0) / CELL).trunc().max(0.0)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.shown.iter().all(|c| c.items.is_empty())
+    }
+
+    /// How far below its category the first row of items is.
+    fn first(&self) -> f32 {
+        if self.headers { CELL } else { 4.0 }
+    }
+
+    /// The category whose header is here.
+    fn header(&self, place: Place, mouse: [f32; 2]) -> Option<usize> {
+        let [items_x, items_y] = place.items();
+        let over = mouse[0] >= items_x
+            && mouse[0] < items_x + COLS as f32 * CELL
+            && mouse[1] >= place.y + 16.0
+            && mouse[1] <= place.y + place.height - 80.0;
+        if !self.headers || !over || !self.settled() {
+            return None;
+        }
+        let y = (mouse[1] - items_y).trunc();
+        self.shown.iter().position(|c| {
+            !c.items.is_empty() && ((y - c.row as f32 * CELL) / CELL + self.scroll[2]).floor() == 0.0
+        })
     }
 
     fn settled(&self) -> bool {
@@ -277,18 +336,23 @@ impl Ui {
         if y < place.y + 16.0 || y > place.y + place.height - 80.0 || !self.settled() {
             return None;
         }
-        let row = ((y - items_y - 4.0) / CELL + self.scroll[2]).floor();
-        if row < 0.0 {
-            return None;
+        for (i, category) in self.shown.iter().enumerate().filter(|(_, c)| !c.hidden) {
+            let row = ((y - items_y - self.first()) / CELL - category.row as f32 + self.scroll[2]).floor();
+            if row < 0.0 {
+                return None;
+            }
+            let slot = row as usize * COLS + col;
+            if slot < category.items.len() {
+                return Some(Slot::Stock(i, slot));
+            }
         }
-        let slot = row as usize * COLS + col;
-        (slot < self.shown.len()).then_some(Slot::Stock(slot))
+        None
     }
 
     fn entry(&self, slot: Slot) -> Option<&Stack<ItemStack>> {
         match slot {
             Slot::Order(i) => self.order.get(i),
-            Slot::Stock(i) => self.stock.as_ref()?.entries.get(*self.shown.get(i)?),
+            Slot::Stock(c, i) => self.stock.as_ref()?.entries.get(*self.shown.get(c)?.items.get(i)?),
         }
     }
 
@@ -317,7 +381,23 @@ impl Ui {
             }
             path.contains(&text) || host.hover_name(&stack.payload).to_lowercase().contains(&text)
         };
-        self.shown = (0..stock.entries.len()).filter(|&i| matches(&stock.entries[i])).collect();
+        let category = |target: i32, name: String| Category {
+            target,
+            name,
+            hidden: self.hidden.contains(&target),
+            ..Category::default()
+        };
+        let named = self.filters.iter().enumerate().map(|(i, (_, name))| category(i as i32, name.clone()));
+        let mut shown: Vec<_> = named.collect();
+        let unsorted = host.translate("create.gui.stock_keeper.unsorted_category");
+        shown.push(category(-1, unsorted.unwrap_or_else(|| "Unsorted".to_owned())));
+        for (i, entry) in stock.entries.iter().enumerate().filter(|(_, e)| matches(e)) {
+            let takes = |(f, _): &(ItemStack, String)| crate::filters::test(host, Some(f), &entry.payload);
+            let at = self.filters.iter().position(takes).unwrap_or(self.filters.len());
+            shown[at].items.push(i);
+        }
+        self.headers = arrange(&mut shown);
+        self.shown = shown;
         if to_top {
             self.scroll = [0.0; 3];
         }
@@ -441,6 +521,8 @@ pub fn open(host: &dyn ClientHost, pos: Pos) -> bool {
     ui.player = player;
     ui.keeper = keeper;
     ui.program = held.map(|stack| (stack, player));
+    ui.filters = ticker.categories.iter().map(|f| (f.clone(), host.hover_name(f))).collect();
+    ui.hidden = ticker.hidden.get(&player).cloned().unwrap_or_default();
     st.stock_ui = Some(ui);
     true
 }
@@ -448,6 +530,7 @@ pub fn open(host: &dyn ClientHost, pos: Pos) -> bool {
 /// `removed`: the ticker remembers the address.
 fn finish(st: &mut CreateState) {
     if let Some(ui) = st.stock_ui.take() {
+        st.stock.asks.push(Ask::Hide { ticker: ui.ticker, player: ui.player, hidden: ui.hidden });
         st.stock.asks.push(Ask::Order { ticker: ui.ticker, player: ui.player, items: Vec::new(), address: ui.address.text });
     }
 }
@@ -455,6 +538,7 @@ fn finish(st: &mut CreateState) {
 pub fn client_tick(host: &mut dyn ClientHost) {
     requester::client_tick(host);
     crate::filter_screen::client_tick(host);
+    crate::category_screen::client_tick(host);
     let shown = host.mod_screen() == Some("create");
     let stage = {
         let Ok(mut st) = state().lock() else { return };
@@ -463,7 +547,7 @@ pub fn client_tick(host: &mut dyn ClientHost) {
         ui.stage = Stage::Open;
         ui.ticks += 1;
         ui.ticked = std::time::Instant::now();
-        ui.empty_ticks = if ui.shown.is_empty() { ui.empty_ticks + 1 } else { 0 };
+        ui.empty_ticks = if ui.is_empty() { ui.empty_ticks + 1 } else { 0 };
         ui.success_ticks = if ui.success_ticks > 0 && ui.order.is_empty() { ui.success_ticks + 1 } else { 0 };
         if std::mem::take(&mut ui.refresh) {
             ui.filter(&*host, false);
@@ -499,6 +583,7 @@ pub fn client_tick(host: &mut dyn ClientHost) {
 pub fn screen_closing(host: &dyn ClientHost) {
     requester::screen_closing(host);
     crate::filter_screen::screen_closing(host);
+    crate::category_screen::screen_closing(host);
     if let Ok(mut st) = state().lock()
         && is_open(host, &st)
     {
@@ -578,6 +663,7 @@ pub fn line(text: String, color: &str, italic: bool) -> Text {
 pub fn screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
     requester::screen_render_post(host, event);
     crate::filter_screen::screen_render_post(host, event);
+    crate::category_screen::screen_render_post(host, event);
     let Ok(st) = state().lock() else { return };
     if !is_open(host, &st) {
         return;
@@ -676,7 +762,7 @@ pub fn screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPostEve
         let text = words(host, "search_items", "Search Items");
         centred(draw, &text, x + WIDTH / 2.0, search[1], 0xFF4A_2D31);
     }
-    if ui.shown.is_empty() {
+    if ui.is_empty() {
         let a = ((ui.empty_ticks as f32 - 10.0) / 5.0).clamp(0.0, 1.0);
         let (key, plain) = ui.message();
         if a > 0.0 {
@@ -687,14 +773,21 @@ pub fn screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPostEve
             }
         }
     }
-    let entries = ui.stock.iter().flat_map(|s| ui.shown.iter().filter_map(|&i| s.entries.get(i)));
-    for (i, entry) in entries.enumerate() {
-        let top = items_y + 4.0 + (i / COLS) as f32 * CELL - up;
-        if top < y {
+    for category in ui.shown.iter().filter(|c| ui.headers && !c.items.is_empty()) {
+        let top = items_y + category.row as f32 * CELL - up;
+        let u = if category.hidden { 143.0 } else { 151.0 };
+        image(draw, [u, 176.0, 8.0, 8.0], items_x, top + 6.0);
+        draw.text(&category.name, [items_x + 10.0, top + 8.0], 0xFF4A_2D31, false);
+        draw.text(&category.name, [items_x + 9.0, top + 7.0], 0xFFF8_F8EC, false);
+    }
+    let open = ui.shown.iter().enumerate().filter(|(_, c)| !c.hidden);
+    let all = open.flat_map(|(at, c)| c.items.iter().enumerate().map(move |(i, entry)| (at, c.row, i, *entry)));
+    for (at, row, i, entry) in all {
+        let Some(entry) = ui.stock.as_ref().and_then(|s| s.entries.get(entry)) else { continue };
+        let slot = Slot::Stock(at, i);
+        let top = items_y + ui.first() + (row + i / COLS) as f32 * CELL - up;
+        if top < y || top > y + height - 72.0 {
             continue;
-        }
-        if top > y + height - 72.0 {
-            break;
         }
         let mut count = entry.count;
         if count < INF {
@@ -705,7 +798,7 @@ pub fn screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPostEve
         }
         let at = [items_x + (i % COLS) as f32 * CELL, top];
         image(draw, [32.0, 200.0, 18.0, 18.0], at[0], at[1]);
-        draw_entry(draw, entry, count, at, hovered == Some(Slot::Stock(i)));
+        draw_entry(draw, entry, count, at, hovered == Some(slot));
     }
     if ui.admin {
         let u = if ui.locked { 16.0 } else { 32.0 };
@@ -798,6 +891,16 @@ pub fn screen_pressed(host: &dyn ClientHost, screen: &ScreenView<'_>, button: i3
         if left && inside(mouse, confirm(place)) {
             asks.extend(ui.send());
             return click;
+        }
+        if let Some(at) = ui.header(place, mouse).filter(|_| left) {
+            let Category { target, hidden, .. } = ui.shown[at];
+            if hidden {
+                ui.hidden.retain(|i| *i != target);
+            } else {
+                ui.hidden.push(target);
+            }
+            ui.refresh = true;
+            return vec![("minecraft:entity.item_frame.rotate_item", 1.0, if hidden { 0.675 } else { 1.5 })];
         }
         let Some(slot) = ui.hovered(place, mouse).filter(|_| left || right) else { return Vec::new() };
         let most = ui.entry(slot).map_or(1, |e| e.maximum);
@@ -905,6 +1008,18 @@ pub fn screen_char(host: &dyn ClientHost, c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn categories_follow_each_other() {
+        let category = |target, count, hidden| Category { target, hidden, items: vec![0; count], ..Category::default() };
+        let mut all = [category(0, 10, false), category(1, 0, false), category(2, 3, true), category(-1, 1, false)];
+        assert!(arrange(&mut all));
+        assert_eq!(all.map(|c| c.row), [0, 3, 3, 4]);
+        // Without a category that has something, there is one plain list.
+        let mut all = [category(0, 0, false), category(-1, 3, true)];
+        assert!(!arrange(&mut all));
+        assert!(!all[1].hidden);
+    }
 
     #[test]
     fn counts_are_shortened_like_create() {

@@ -1562,6 +1562,12 @@ pub fn filter_items(st: &CreateState, pos: Pos) -> Vec<(Option<Dir>, HeldItem)> 
     for item in held.into_iter().flatten().filter(|h| filters::is_filter(&h.item_id)) {
         all.push((None, item.clone()));
     }
+    for filter in st.stock.tickers.get(&pos).into_iter().flat_map(|t| &t.categories) {
+        if let Some(id) = st.item_names.get(&filter.item()) {
+            let data = Some(Box::new(filter.clone()));
+            all.push((None, HeldItem { item_id: id.clone(), count: filter.count(), data }));
+        }
+    }
     all
 }
 

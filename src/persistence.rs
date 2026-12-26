@@ -1972,6 +1972,15 @@ fn machines(host: &dyn Host, st: &CreateState) -> (BTreeMap<Pos, Compound>, Hash
         if let Some(register) = storage.registers.get(&pos) {
             put(&mut c, "ReceivedPayments", write_slots(&host, &register.0));
         }
+        let filters = ticker.categories.iter().filter_map(|f| f.to_saved_nbt(host));
+        put(&mut c, "Categories", list(filters));
+        let hidden = ticker.hidden.iter().map(|(player, all)| {
+            let mut one = Compound::new();
+            put(&mut one, "Id", id_tag(*player));
+            put(&mut one, "Indices", Tag::IntArray(all.clone().into()));
+            one
+        });
+        put(&mut c, "HiddenCategories", list(hidden));
         add(pos, "StockTicker", c);
     }
 
@@ -2391,6 +2400,14 @@ pub fn restore_ghost(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, 
             if let (Some(saved), Some(ticker)) = (child(c, "StockTicker"), st.stock.tickers.get_mut(&pos)) {
                 ticker.freq = read_id(saved, "Freq").unwrap_or(ticker.freq);
                 ticker.address = text(saved, "PreviousAddress").unwrap_or_default();
+                let filters = children(saved, "Categories");
+                ticker.categories = filters.filter_map(|c| ItemStack::from_saved_nbt(host, c)).collect();
+                let hidden = children(saved, "HiddenCategories");
+                let hidden = hidden.filter_map(|c| match get(c, "Indices") {
+                    Some(Tag::IntArray(all)) => Some((read_id(c, "Id")?, all.to_vec())),
+                    _ => None,
+                });
+                ticker.hidden = hidden.collect();
                 read_slots(&host, saved, "ReceivedPayments", &mut st.storage.registers.entry(pos).or_default().0);
             }
         }

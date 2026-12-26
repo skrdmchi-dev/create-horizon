@@ -110,6 +110,10 @@ pub struct Ticker {
     pub freq: u128,
     /// `previouslyUsedAddress`
     pub address: String,
+    /// The filters that sort the items on the Stock Keeper's screen.
+    pub categories: Vec<ItemStack>,
+    /// `hiddenCategoriesByPlayer`: -1 is what no filter takes.
+    pub hidden: HashMap<u128, Vec<i32>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -138,6 +142,12 @@ pub enum Ask {
     Configure { requester: Pos, order: Order, partial: bool },
     /// `StockKeeperLockPacket`
     Lock { ticker: Pos, player: u128, locked: bool },
+    /// `StockKeeperCategoryEditPacket`
+    Categories { ticker: Pos, filters: Vec<ItemStack> },
+    /// `StockKeeperCategoryHidingPacket`
+    Hide { ticker: Pos, player: u128, hidden: Vec<i32> },
+    /// A filter taken from an inventory slot for the editor, and one given back there.
+    Filter { player: u128, slot: usize, take: Option<ItemStack>, give: Option<ItemStack> },
 }
 
 #[derive(Default)]
@@ -201,7 +211,7 @@ impl Stock {
             }
             Some(Block::Ticker) if !self.tickers.contains_key(&pos) => {
                 let freq = self.placing.remove(&pos).map_or_else(random_id, |p| p.0);
-                self.tickers.insert(pos, Ticker { freq, address: String::new() });
+                self.tickers.insert(pos, Ticker { freq, address: String::new(), categories: Vec::new(), hidden: HashMap::new() });
             }
             Some(Block::Requester) if !self.requesters.contains_key(&pos) => {
                 let freq = self.placing.remove(&pos).map_or_else(random_id, |p| p.0);
@@ -722,6 +732,7 @@ pub struct StockWrites {
     sounds: Vec<(Pos, &'static str, f32, f32)>,
     programs: Vec<(u128, u128, Order, Pos)>,
     requesters: requester::Writes,
+    filters: Vec<(u128, usize, Option<ItemStack>, Option<ItemStack>)>,
 }
 
 pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, writes: &mut StockWrites) {
@@ -779,6 +790,21 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, wr
                     it.partial = partial;
                 }
             }
+            Ask::Categories { ticker, filters } => {
+                if let Some(at) = st.stock.tickers.get_mut(&ticker) {
+                    at.categories = filters;
+                }
+            }
+            Ask::Hide { ticker, player, hidden } => {
+                if let Some(at) = st.stock.tickers.get_mut(&ticker) {
+                    if hidden.is_empty() {
+                        at.hidden.remove(&player);
+                    } else {
+                        at.hidden.insert(player, hidden);
+                    }
+                }
+            }
+            Ask::Filter { player, slot, take, give } => writes.filters.push((player, slot, take, give)),
             Ask::Lock { ticker, player, locked } => {
                 let Some(freq) = st.stock.tickers.get(&ticker).map(|t| t.freq) else { continue };
                 if st.stock.may_administrate(freq, player)
@@ -812,6 +838,25 @@ pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: StockWri
             && let Some(stack) = requester::program(&*host, &stack, is_requester.then_some(freq), &order, ticker)
         {
             let _ = who.set_inventory_slot(host, slot, Some(stack));
+        }
+    }
+    for (player, slot, take, give) in writes.filters {
+        let Some(who) = host.player(player) else { continue };
+        let there = |host: &dyn Host| {
+            let all = who.inventory_slots(host).unwrap_or_default();
+            all.into_iter().find(|(i, _)| *i as usize == slot).map(|(_, s)| s)
+        };
+        if let Some(take) = take
+            && let Some(held) = there(&*host).filter(|h| h.same_item(&take) && h.same_components(&take))
+        {
+            let _ = who.set_inventory_slot(host, slot as u32, held.shrink(take.count()));
+        }
+        if let Some(give) = give {
+            if slot < 36 && there(&*host).is_none() {
+                let _ = who.set_inventory_slot(host, slot as u32, Some(give));
+            } else {
+                let _ = who.give_stack(host, give);
+            }
         }
     }
     for (pos, sound, volume, pitch) in writes.sounds {

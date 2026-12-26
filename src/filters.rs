@@ -328,7 +328,7 @@ fn plain(host: &dyn Host, stack: &ItemStack, name: &'static str) -> bool {
     }
 }
 
-fn custom_name(host: &dyn Host, stack: &ItemStack) -> Option<String> {
+pub fn custom_name(host: &dyn Host, stack: &ItemStack) -> Option<String> {
     stack.components()?;
     stack.display_name_plain(host)
 }

@@ -5,13 +5,13 @@
 param(
     [Parameter(Mandatory)][string]$Build,
     [string]$Tag = "after",
-    [ValidateSet("", "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes")][string]$Part = "",
+    [ValidateSet("", "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes", "categories")][string]$Part = "",
     [string]$Version = "nightly-2026-12-20-c666da0"
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "stock-verify\$Tag"
-$parts = "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes"
+$parts = "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes", "categories"
 if (-not $Part) {
     $children = foreach ($p in $parts) {
         Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $Build -Tag $Tag -Part $p"
@@ -371,6 +371,7 @@ try {
     # The window of a filter: its corner, from its size and how far down it sits.
     function Corner($wide, $tall, $down) { $script:x = [math]::Truncate(($w - $wide) / 2) - 11; $script:y = [math]::Truncate(($h - $tall - 112) / 2) + $down; $script:ix = $x + 11 + [math]::Truncate(($wide - 176) / 2); $script:iy = $y + $tall + 4 }
     function At($dx, $dy) { Do-Ctl click-at ($x + $dx + 8) ($y + $dy + 8); Do-Ctl wait 3 }
+    function Carries($what, $match) { $held = (Ctl inventory).Trim(); Note ("{0} {1}: {2}" -f $(if ($held -match $match) { "PASS" } else { "FAIL" }), $what, $held.Substring(0, [math]::Min(300, $held.Length))) }
     function Bar($n) { Do-Ctl click-at ($ix + 16 + 18 * $n) ($iy + 84); Do-Ctl wait 3 }
     function Use-Item { Do-Ctl look-at 5.5 140 -20; Do-Ctl wait 3; Do-Ctl mouse right click; Do-Ctl wait 8 }
     function Over-Item { Do-Ctl open-inventory; Do-Ctl wait 10; Do-Ctl scroll-at ([int]($w * 0.373)) ([int]($h * 0.644)) 1; Do-Ctl wait 4 }
@@ -382,7 +383,7 @@ try {
         Shot "00_size"; Screen-Size; Corner 214 99 5
         Do-Ctl command "item replace entity @s hotbar.0 with create:filter 2"; Do-Ctl command "item replace entity @s hotbar.1 with minecraft:iron_ingot 5"; Do-Ctl command "item replace entity @s hotbar.2 with minecraft:oak_slab 3"
         Do-Ctl select 1; Use-Item; Shot "01_empty"; Bar 1; At 23 25; Bar 1; Bar 2; At 41 25; Bar 2; Shot "02_two"; At 181 75; Do-Ctl wait 10
-        Has "the item keeps the list" "items entity @s hotbar.0 create:filter[create:filter_items]"; Over-Item; Shot "03_tooltip"; Do-Ctl key esc tap; Do-Ctl wait 5
+        Carries "the item keeps the list" "filter_items.*iron_ingot.*oak_slab"; Over-Item; Shot "03_tooltip"; Do-Ctl key esc tap; Do-Ctl wait 5
         Use-Item; Shot "04_again"; At 18 75; At 60 75; Shot "05_deny"; At 36 75; At 181 75; Do-Ctl wait 10
         # On a Smart Chute, in survival: one is used up, and comes back when another takes its place.
         Do-Ctl command "gamemode survival"; Column 3; Has "one filter was used" "items entity @s hotbar.0 create:filter[count=1]"
@@ -401,13 +402,37 @@ try {
         Do-Ctl command "item replace entity @s hotbar.0 with create:attribute_filter 1"; Do-Ctl command "item replace entity @s hotbar.1 with minecraft:iron_ore 5"
         Do-Ctl select 1; Use-Item; Shot "01_empty"; Bar 1; At 16 27; Bar 1; Do-Ctl scroll-at ($x + 60) ($y + 35) 1; Do-Ctl wait 3; Shot "02_choices"
         At 182 26; Shot "03_added"; Do-Ctl scroll-at ($x + 24) ($y + 70) 1; Do-Ctl wait 3; Shot "04_chosen"; At 208 61; Do-Ctl wait 10
-        Has "the item keeps the attribute" "items entity @s hotbar.0 create:attribute_filter[create:attribute_filter_matched_attributes]"; Over-Item; Shot "05_tooltip"; Do-Ctl key esc tap; Do-Ctl wait 5
+        Carries "the item keeps the attribute" "matched_attributes.*placeable"; Over-Item; Shot "05_tooltip"; Do-Ctl key esc tap; Do-Ctl wait 5
         # The first attribute of ore is that it can be placed.
         Column 3; Do-Ctl container 3 123 2 minecraft:stick 30 0; Do-Ctl container 3 123 2 minecraft:cobblestone 20 1; Do-Ctl wait 50; Shot "06_chute"
         Holds "blocks pass" '"count":20,"item":"minecraft:cobblestone"' 3 121 2; Holds "sticks stay" '"count":30,"item":"minecraft:stick"' 3 123 2; Drops "it drops with the chute" 3 "create:attribute_filter"
         Corner 218 79 7; Hold "create:package_filter" 1; Use-Item; Shot "07_package"; Do-Ctl type "Main*"; Do-Ctl wait 3; Shot "08_address"; At 185 55; Do-Ctl wait 10; Over-Item; Shot "09_tooltip"; Do-Ctl key esc tap; Do-Ctl wait 5
         Column 8; $n = 0; foreach ($to in "Main Base", "Depot") { Do-Ctl command "item replace block 8 123 2 container.$n with create:cardboard_package_12x12[create:package_address='$to']"; $n++ }; Do-Ctl wait 50
-        Has "the package for Main passes" "items block 8 121 2 container.* create:cardboard_package_12x12[create:package_address='Main Base']"; Has "the other stays" "items block 8 123 2 container.* create:cardboard_package_12x12[create:package_address='Depot']"; Hasnt "only one went" "items block 8 123 2 container.* create:cardboard_package_12x12[create:package_address='Main Base']"
+        Do-Ctl command "clear @s"; Do-Ctl command "item replace entity @s hotbar.5 from block 8 121 2 container.0"; Carries "the package for Main passes" "Main Base"; Do-Ctl command "clear @s"; Do-Ctl command "item replace entity @s hotbar.5 from block 8 123 2 container.1"; Carries "the other stays" "Depot"; Holds "only one went" '^(?!.*_package.*_package).*_package' 8 123 2
+    }
+    if ($Part -eq "categories") {
+        Store 2 2 @("minecraft:wheat 64", "minecraft:diamond 3", "minecraft:iron_ingot 40", "minecraft:oak_log 9", "minecraft:apple 5")
+        Hold "create:stock_link" 1; Stand 4.0 121 5.0; Shot "00_size"; Screen-Size; Aim 2 121 2 south
+        Hold "create:stock_ticker" 1; Aim 2 121 3 south; Stand 7.0 120 5.5; Aim 8 119 3 up; Do-Ctl setblock 9 120 3 "create:blaze_burner[blaze=smouldering,facing=south]"; Do-Ctl wait 10
+        # Two List Filters: iron and diamonds, and wheat.
+        Do-Ctl command "clear @s"; $n = 0; foreach ($i in "create:filter", "create:filter", "minecraft:iron_ingot 5", "minecraft:diamond 5", "minecraft:wheat 5") { Do-Ctl command "item replace entity @s hotbar.$n with $i"; $n++ }
+        Corner 214 99 5; Do-Ctl select 1; Use-Item; Bar 2; At 23 25; Bar 2; Bar 3; At 41 25; Bar 3; At 181 75; Do-Ctl wait 8
+        Do-Ctl select 2; Use-Item; Bar 4; At 23 25; Bar 4; At 181 75; Do-Ctl wait 8
+        $script:x = [math]::Truncate(($w - 192) / 2); $script:y = [math]::Truncate(($h - 131) / 2)
+        function Tap($dx, $dy) { Do-Ctl click-at ($x + $dx) ($y + $dy); Do-Ctl wait 3 }
+        Do-Ctl select 9; Stand 8.5 120 6.5; Click 8.5 120.5 3.6; Do-Ctl wait 10; Shot "01_empty"
+        Tap 28 33; Shot "02_editor"; Tap 26 172; Tap 24 32; Tap 80 33; Do-Ctl type "Metals"; Do-Ctl wait 3; Shot "03_named"; Tap 176 68; Shot "04_one"
+        Tap 28 53; Tap 44 172; Tap 24 32; Tap 80 33; Do-Ctl type "Food"; Do-Ctl wait 3; Tap 176 68; Tap 183 52; Do-Ctl scroll-at ($x + 60) ($y + 32) 1; Do-Ctl wait 3; Shot "05_food_first"; Tap 176 115; Do-Ctl wait 10
+        Hasnt "the filters are in the ticker" "items entity @s hotbar.* create:filter"
+        Click 9.5 120.5 3.9; Do-Ctl wait 45; Shot "06_sorted"
+        $rest = ($h - 10 - 116) % 20; $tall = [math]::Min($h - 10 - $rest, 456); $script:x = [math]::Floor(($w - 226) / 2); $script:y = [math]::Floor(($h - $tall) / 2)
+        Tap 60 43; Do-Ctl wait 5; Shot "07_food_hidden"; Tap 33 83; Do-Ctl wait 3; Shot "08_iron_ordered"
+        Do-Ctl click-at ($x + 90) ($y + 26); Do-Ctl type "a"; Do-Ctl wait 5; Shot "09_search"; Do-Ctl key esc tap; Do-Ctl wait 10
+        Restart; Do-Ctl select 9; Stand 8.5 120 6.5; Click 9.5 120.5 3.9; Do-Ctl wait 45; Shot "10_after_restart"; Do-Ctl key esc tap; Do-Ctl wait 8
+        # Taken out again: the filter returns to the player, with its name.
+        $script:x = [math]::Truncate(($w - 192) / 2); $script:y = [math]::Truncate(($h - 131) / 2)
+        Do-Ctl command "clear @s"; Click 8.5 120.5 3.6; Do-Ctl wait 10; Tap 170 33; Shot "11_deleted"; Tap 176 115; Do-Ctl wait 10; Carries "a deleted category gives its filter back" "Food"
+        Do-Ctl command "clear @s"; Do-Ctl command "setblock 8 120 3 air destroy"; Do-Ctl wait 4; Has "the other drops with the ticker" "entity @e[type=item,nbt={Item:{id:'create:filter'}}]"
     }
 }
 catch { Note "FAILED: $_" }

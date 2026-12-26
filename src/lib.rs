@@ -71,6 +71,7 @@ mod boards;
 mod links;
 mod link_screen;
 mod nixie;
+mod category_screen;
 mod filter_screen;
 mod filters;
 mod fixtures;
@@ -217,6 +218,7 @@ struct CreateState {
     threshold_ui: Option<threshold_screen::Ui>,
     link_ui: Option<link_screen::Ui>,
     filter_ui: Option<filter_screen::Ui>,
+    category_ui: Option<category_screen::Ui>,
     filter_edits: Vec<filter_screen::Edit>,
     links: links::Links,
     fixtures: fixtures::Client,
@@ -287,6 +289,7 @@ impl CreateState {
         self.threshold_ui = None;
         self.link_ui = None;
         self.filter_ui = None;
+        self.category_ui = None;
         self.filter_edits.clear();
         filters::forget_world();
         self.links = links::Links::default();
@@ -2404,6 +2407,7 @@ impl Hooks for CreateMod {
             || threshold_screen::screen_key(host, event.key)
             || link_screen::screen_key(host, event.key)
             || filter_screen::screen_key(host, event.key)
+            || category_screen::screen_key(host, event.key)
         {
             return Flow::Cancel;
         }
@@ -2415,6 +2419,7 @@ impl Hooks for CreateMod {
         if gauge_screen::screen_char(host, event.c) || frogport_screen::screen_char(host, event.c) || stock_screen::screen_char(host, event.c)
             || link_screen::screen_char(host, event.c)
             || filter_screen::screen_char(host, event.c)
+            || category_screen::screen_char(host, event.c)
         {
             return Flow::Cancel;
         }
@@ -2430,6 +2435,7 @@ impl Hooks for CreateMod {
             || threshold_screen::screen_pressed(host, event.screen, event.button)
             || link_screen::screen_pressed(host, event.screen, event.button)
             || filter_screen::screen_pressed(host, event.screen, event.button, event.modifiers)
+            || category_screen::screen_pressed(host, event.screen, event.button, event.modifiers)
         {
             return Flow::Cancel;
         }
@@ -3036,6 +3042,7 @@ impl Hooks for CreateMod {
             || threshold_screen::screen_scrolled(host, event.screen, dy > 0.0, shift)
             || link_screen::screen_scrolled(host, event.screen, dy > 0.0, shift)
             || filter_screen::screen_scrolled(host, event.screen, dy > 0.0, shift)
+            || category_screen::screen_scrolled(host, dy as f32)
         {
             return Flow::Cancel;
         }
@@ -3871,6 +3878,9 @@ impl Hooks for CreateMod {
                 if let Some(click) = stock_hooks::classify(&state_str, held_id.as_deref(), sneaking, face) {
                     if click == stock_hooks::Click::Requester {
                         requester::open(client, event.click.pos);
+                    }
+                    if click == stock_hooks::Click::Ticker {
+                        category_screen::open(client, event.click.pos);
                     }
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
