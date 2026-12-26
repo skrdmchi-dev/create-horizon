@@ -88,7 +88,8 @@ impl RealItems {
         display: &'static str,
         light: LightCoords,
     ) -> bool {
-        if !self.ready {
+        // What is in a package doesn't show.
+        if !self.ready || crate::packages::is_package(id) {
             return false;
         }
         if !self.plain.contains_key(id) {

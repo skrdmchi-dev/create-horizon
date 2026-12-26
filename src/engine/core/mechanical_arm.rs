@@ -69,6 +69,7 @@ pub enum PointKind {
     Depot,
     Funnel,
     Millstone,
+    Packager,
     Saw,
     Campfire,
     Composter,
@@ -77,7 +78,7 @@ pub enum PointKind {
 }
 
 impl PointKind {
-    const ALL: [(Self, &'static str); 15] = [
+    const ALL: [(Self, &'static str); 16] = [
         (Self::Basin, "create:basin"),
         (Self::Belt, "create:belt"),
         (Self::BlazeBurner, "create:blaze_burner"),
@@ -88,6 +89,7 @@ impl PointKind {
         (Self::Depot, "create:depot"),
         (Self::Funnel, "create:funnel"),
         (Self::Millstone, "create:millstone"),
+        (Self::Packager, "create:packager"),
         (Self::Saw, "create:saw"),
         (Self::Campfire, "create:campfire"),
         (Self::Composter, "create:composter"),
@@ -124,6 +126,7 @@ impl PointKind {
                 Self::Funnel
             }
             "create:millstone" => Self::Millstone,
+            "create:packager" => Self::Packager,
             "create:mechanical_saw" if prop(state, "facing") == Some("up") => Self::Saw,
             "minecraft:campfire" | "minecraft:soul_campfire" => Self::Campfire,
             "minecraft:composter" => Self::Composter,
@@ -149,6 +152,7 @@ impl PointKind {
             Self::Depot | Self::Belt | Self::Saw => ([0.5, 14.0 / 16.0, 0.5], Dir::Down),
             Self::Chute | Self::Jukebox | Self::RespawnAnchor | Self::CrushingWheels => ([0.5, 1.0, 0.5], Dir::Down),
             Self::Composter => ([0.5, 13.0 / 16.0, 0.5], Dir::Down),
+            Self::Packager => ([0.5; 3], Dir::Down),
             Self::Crafter => {
                 let d = facing.unwrap_or(Dir::South).opposite();
                 (along(d, 0.5), d)

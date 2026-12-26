@@ -55,8 +55,15 @@ fn is_upright(item: &str) -> bool {
 }
 
 /// `TransportedItemStack`: upright items lie in the middle and face the player.
-fn turn(item: &str, angle: i32) -> i32 {
-    if is_upright(item) { 180 } else { angle }
+/// Packages lie almost straight. `angle` is anything from 0 to 359.
+pub fn turn(item: &str, angle: i32) -> i32 {
+    if crate::packages::is_package(item) {
+        angle % 4 * 90 + angle / 4 % 20 - 10
+    } else if is_upright(item) {
+        180
+    } else {
+        angle
+    }
 }
 
 impl MachineStorage {

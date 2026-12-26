@@ -75,8 +75,8 @@ pub fn is_kinetic_block(id: &str) -> bool {
             | "create:adjustable_chain_gearshift"
             | "create:mechanical_piston"
             | "create:sticky_mechanical_piston"
-            | "create:steam_engine"
             | "create:mechanical_bearing"
+            | "create:powered_shaft"
             | "create:windmill_bearing"
     )
 }
@@ -103,6 +103,8 @@ pub struct KineticRecord {
     pub extension: bool,
     pub placed_seq: u64,
     pub source_rpm: f32,
+    /// Stress capacity per RPM of a powered shaft.
+    pub engine_capacity: f32,
     pub crank_ticks: u32,
     pub crank_motion: CrankMotion,
     pub flywheel_motion: FlywheelMotion,
@@ -179,6 +181,7 @@ impl KineticRecord {
             extension,
             placed_seq,
             source_rpm,
+            engine_capacity: 0.0,
             crank_ticks: 0,
             crank_motion: CrankMotion::default(),
             flywheel_motion: FlywheelMotion::default(),
@@ -227,7 +230,7 @@ impl KineticRecord {
                 | "create:hand_crank"
                 | "create:water_wheel"
                 | "create:large_water_wheel"
-                | "create:steam_engine"
+                | "create:powered_shaft"
                 | "create:windmill_bearing"
         )
     }
@@ -274,9 +277,9 @@ impl KineticRecord {
                 rpm: self.source_rpm,
                 capacity: 128.0,
             },
-            "create:steam_engine" => Kind::WaterWheel {
+            "create:powered_shaft" => Kind::WaterWheel {
                 rpm: self.source_rpm,
-                capacity: 256.0,
+                capacity: self.engine_capacity,
             },
             "create:cogwheel" => Kind::Cog { large: false },
             "create:large_cogwheel" => Kind::Cog { large: true },
@@ -593,6 +596,15 @@ impl KineticWorld {
     pub fn set_windmill_rpm(&mut self, pos: Pos, rpm: f32) {
         if let Some(rec) = self.nodes.get_mut(&pos).filter(|r| r.source_rpm != rpm) {
             rec.source_rpm = rpm;
+            self.dirty = true;
+        }
+    }
+
+    /// `PoweredShaftBlockEntity.updateGeneratedRotation`
+    pub fn set_engine_output(&mut self, pos: Pos, rpm: f32, capacity: f32) {
+        let rec = self.nodes.get_mut(&pos).filter(|r| r.block_id == "create:powered_shaft");
+        if let Some(rec) = rec.filter(|r| (r.source_rpm, r.engine_capacity) != (rpm, capacity)) {
+            (rec.source_rpm, rec.engine_capacity) = (rpm, capacity);
             self.dirty = true;
         }
     }

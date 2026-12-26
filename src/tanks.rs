@@ -1,8 +1,9 @@
 //! Fluid Tanks: blocks that join into one tank up to 3x3 wide and 32 high, as `ConnectivityHandler`
 //! and `FluidTankBlockEntity` do. The controller, the lowest north-west block, holds the fluid.
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::engine::basin::FluidLevel;
+use crate::engine::boiler::Boiler;
 use crate::engine::fluid_tank::{BLOCK_CAPACITY, DEFAULT_MAX_HEIGHT, MAX_WIDTH, Pos, Tank};
 
 pub const ID: &str = "create:fluid_tank";
@@ -36,6 +37,7 @@ pub struct Part {
     pub window: bool,
     pub fluid: Option<(String, u32)>,
     pub level: FluidLevel,
+    pub boiler: Boiler,
     cooldown: u8,
     queued: bool,
     /// `forceFluidLevelUpdate`: the drawn level jumps instead of moving.
@@ -53,6 +55,7 @@ impl Part {
             window: true,
             fluid: None,
             level: FluidLevel { previous: 0.0, value: 0.0, target: 0.0, speed: 0.5 },
+            boiler: Boiler::default(),
             cooldown: 0,
             queued: false,
             force: true,
@@ -134,6 +137,8 @@ pub struct Tanks {
     pub restate: BTreeSet<Pos>,
     /// Controllers whose contents changed, for comparators.
     pub touched: BTreeSet<Pos>,
+    /// Controllers with an engine on their tank.
+    boilers: BTreeSet<Pos>,
 }
 
 impl Tanks {
@@ -170,6 +175,9 @@ impl Tanks {
             self.updates.insert(pos);
         } else {
             self.updates.remove(&pos);
+        }
+        if part.boiler.active() {
+            self.boilers.insert(pos);
         }
         self.parts.insert(pos, part);
         self.moving.insert(pos);
@@ -242,6 +250,7 @@ impl Tanks {
                 part.window = was.window;
             }
             part.controller = None;
+            part.boiler.clear();
             part.width = 1;
             part.height = 1;
             part.update = true;
@@ -420,14 +429,51 @@ impl Tanks {
 
     /// The fluid in the tank at `pos` and how much there is. A creative tank is always full.
     pub fn fluid(&self, pos: Pos) -> Option<(&str, u32)> {
-        let (id, amount) = self.tank(pos)?.1.fluid.as_ref()?;
+        let tank = self.tank(pos)?.1;
+        let (id, amount) = tank.fluid.as_ref().filter(|_| !tank.boiler.active())?;
         Some((id, *amount))
+    }
+
+    /// `updateBoilerState`: the number of engines on each tank, by its controller.
+    pub fn set_engines(&mut self, engines: &BTreeMap<Pos, u32>) {
+        let known = std::mem::take(&mut self.boilers);
+        for pos in known.union(&engines.keys().copied().collect()).copied() {
+            let Some(part) = self.parts.get_mut(&pos).filter(|p| p.controller.is_none()) else { continue };
+            let was = part.boiler.active();
+            part.boiler.engines = engines.get(&pos).copied().unwrap_or(0);
+            if !part.boiler.active() {
+                continue;
+            }
+            self.boilers.insert(pos);
+            if !was {
+                part.window = false;
+                if let Some(tank) = self.shape(pos) {
+                    self.restate.extend(tank.parts());
+                }
+            }
+        }
+    }
+
+    /// The boiler of a controller, its width and height, and whether it is a creative tank.
+    pub fn boiler_mut(&mut self, pos: Pos) -> Option<(&mut Boiler, i32, i32, bool)> {
+        let part = self.parts.get_mut(&pos)?;
+        Some((&mut part.boiler, part.width, part.height, part.creative))
     }
 
     /// `FluidTank.fill`: how much went in.
     pub fn fill(&mut self, pos: Pos, fluid: &str, amount: u32, simulate: bool) -> u32 {
         let Some(origin) = self.controller(pos) else { return 0 };
         let Some(part) = self.parts.get_mut(&origin) else { return 0 };
+        if part.boiler.active() {
+            // `BoilerFluidHandler`
+            if fluid != "minecraft:water" {
+                return 0;
+            }
+            if !simulate {
+                part.boiler.fill(amount);
+            }
+            return amount;
+        }
         let filled = part.put(fluid, amount, simulate);
         if !simulate && filled > 0 && !part.creative {
             self.contents_changed(origin);
@@ -438,7 +484,7 @@ impl Tanks {
     /// `FluidTank.drain`: how much came out.
     pub fn drain(&mut self, pos: Pos, amount: u32, simulate: bool) -> Option<(String, u32)> {
         let origin = self.controller(pos)?;
-        let part = self.parts.get_mut(&origin)?;
+        let part = self.parts.get_mut(&origin).filter(|p| !p.boiler.active())?;
         let (id, there) = part.fluid.as_mut()?;
         let out = (id.clone(), amount.min(*there));
         if !simulate && !part.creative && out.1 > 0 {
@@ -475,6 +521,9 @@ impl Tanks {
     pub fn toggle_windows(&mut self, pos: Pos) {
         let Some(tank) = self.shape(pos) else { return };
         if let Some(part) = self.parts.get_mut(&tank.root) {
+            if part.boiler.active() {
+                return;
+            }
             part.window = !part.window;
         }
         self.restate.extend(tank.parts());
@@ -515,6 +564,25 @@ pub fn signal_of(fraction: f64) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_engine_makes_it_a_boiler() {
+        let mut t = world([[0, 0, 0], [0, 1, 0]]);
+        t.tick();
+        assert_eq!(t.fill([0, 1, 0], "minecraft:lava", 500, false), 500);
+        t.set_engines(&BTreeMap::from([([0, 0, 0], 1)]));
+        assert!(!t.get([0, 0, 0]).unwrap().window);
+        t.toggle_windows([0, 1, 0]);
+        assert!(!t.get([0, 0, 0]).unwrap().window);
+        assert_eq!(t.fill([0, 1, 0], "minecraft:lava", 500, false), 0);
+        assert_eq!(t.fill([0, 1, 0], "minecraft:water", 99_000, false), 99_000);
+        assert!(t.fluid([0, 0, 0]).is_none() && t.drain([0, 0, 0], 1, false).is_none());
+        t.set_engines(&BTreeMap::new());
+        assert_eq!(t.fluid([0, 0, 0]), Some(("minecraft:lava", 500)), "it had its own all along");
+        t.set_engines(&BTreeMap::from([([0, 0, 0], 1)]));
+        t.set_state([0, 1, 0], None);
+        assert!(!t.get([0, 0, 0]).unwrap().boiler.active());
+    }
 
     fn boxed(w: i32, h: i32) -> impl Iterator<Item = Pos> {
         (0..h).flat_map(move |y| (0..w).flat_map(move |x| (0..w).map(move |z| [x, y, z])))

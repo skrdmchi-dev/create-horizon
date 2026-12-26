@@ -165,6 +165,7 @@ pub fn draw_goggles_overlay(
             "create:water_wheel" => 32.0,
             "create:hand_crank" => 8.0,
             "create:windmill_bearing" => 512.0,
+            "create:powered_shaft" => rec.engine_capacity,
             _ => 0.0,
         };
         let gen_su = cap_per_rpm * rec.rpm.abs();

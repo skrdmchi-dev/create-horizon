@@ -22,6 +22,10 @@ mod funnels;
 mod tunnel_hooks;
 mod tunnels;
 mod goggles_hud;
+mod package_entity;
+mod packager;
+mod packager_hooks;
+mod packages;
 mod persistence;
 mod placement_helpers;
 mod hopper_hooks;
@@ -43,6 +47,7 @@ mod spout_hooks;
 mod tank_hooks;
 mod tanks;
 mod vault_hooks;
+mod steam_hooks;
 mod windmills;
 mod gearshifts;
 mod glue;
@@ -192,6 +197,8 @@ impl CreateState {
         fan_hooks::forget_world();
         vault_hooks::forget_world();
         redstone::forget_world();
+        packager_hooks::forget_world();
+        package_entity::forget_world();
         self.placing_vaults.clear();
         self.windmill_landings.clear();
         self.glue.forget();
@@ -779,6 +786,7 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     vaults::ID,
     windmills::ID,
     windmills::MECHANICAL,
+    steam_hooks::ID,
     "create:sail_frame",
     "create:white_sail",
     "create:orange_sail",
@@ -796,6 +804,7 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     "create:green_sail",
     "create:red_sail",
     "create:black_sail",
+    packager::ID,
 ];
 
 /// Exact 1:1 Create 6.0.10 block placement backed by `create_engine::placement`
@@ -1118,6 +1127,39 @@ impl BlockPart for CreatePlacementPart {
                     s = ns;
                 }
             }
+            packager::ID => {
+                let looks = match ctx.source {
+                    PlacementSource::Player { yaw, pitch, .. } => packager_hooks::ordered_by_nearest(yaw, pitch),
+                    _ => [look, horiz, Dir::Down, Dir::Up, horiz.opposite(), look.opposite()],
+                };
+                let facing = packager_hooks::placement(looks, face, sneaking, |d| {
+                    let v = d.vector();
+                    level.state_string(level.block_state([dest[0] + v[0], dest[1] + v[1], dest[2] + v[2]])?)
+                });
+                if let Ok(ns) = s.with(&meta, "facing", facing.name()) {
+                    s = ns;
+                }
+            }
+            steam_hooks::ID => {
+                let looks = match ctx.source {
+                    PlacementSource::Player { yaw, pitch, .. } => packager_hooks::ordered_by_nearest(yaw, pitch),
+                    _ => [look, horiz, Dir::Down, Dir::Up, horiz.opposite(), look.opposite()],
+                };
+                let text = |at: [i32; 3]| level.state_string(level.block_state(at)?);
+                let placed = steam_hooks::placement(looks, horiz, face, |d| {
+                    text(tunnels::add(dest, d.vector())).is_some_and(|s| tanks::kind(&s).is_some())
+                });
+                // `canSurvive`: only on a tank.
+                let Some((on, facing)) = placed else { return Some(None) };
+                let wet = text(dest).is_some_and(|s| s.starts_with("minecraft:water[level=0"));
+                for (key, value) in
+                    [("face", on), ("facing", facing.name()), ("waterlogged", if wet { "true" } else { "false" })]
+                {
+                    if let Ok(ns) = s.with(&meta, key, value) {
+                        s = ns;
+                    }
+                }
+            }
             "create:mechanical_pump" => {
                 let facing = pipe_hooks::pump_facing(look, sneaking, |d| {
                     let v = d.vector();
@@ -1215,6 +1257,7 @@ fn apply_block_change(
     let chute = chutes::ChuteState::from_props(id, |key| new.property(meta, key).ok().flatten());
     let crafter = crafter_hooks::layout_from(id, |key| new.property(meta, key).ok().flatten());
     let ceiling = new.property(meta, "ceiling").ok().flatten();
+    let engine = steam_hooks::layout(id, new.property(meta, "face").ok().flatten(), facing);
     let arm = (id == arm_hooks::ID).then_some(ceiling == Some("true"));
     if let Ok(mut st) = state().lock() {
         if dimension == LevelDimension::Overworld {
@@ -1238,10 +1281,16 @@ fn apply_block_change(
             let bearing = windmills::is_bearing(id)
                 .then(|| (dir_from_str(facing.as_deref().unwrap_or("north")), id == windmills::MECHANICAL));
             windmills::set_state(&mut st, pos, bearing);
+            steam_hooks::set_state(&mut st, pos, id, engine);
             let vault = (id == vaults::ID).then(|| axis_from_str(axis.as_deref().unwrap_or("z")));
             let held = st.storage.vaults.set_state(pos, vault);
             st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
             if let Some(held) = st.storage.chutes.set_state(pos, chute) {
+                st.dropped_stacks.push((pos, held));
+            }
+            let packager = (id == packager::ID)
+                .then(|| (dir_from_str(facing.as_deref().unwrap_or("up")), powered.as_deref() == Some("true")));
+            if let Some(held) = packager_hooks::set_state(&mut st.storage, pos, packager) {
                 st.dropped_stacks.push((pos, held));
             }
             drill::neighbour_changed(&mut st, pos);
@@ -1368,6 +1417,10 @@ fn adopt_block(
                     let mechanical = p.id == windmills::MECHANICAL;
                     windmills::set_state(st, pos, p.facing.map(|f| (dir_from_str(f), mechanical)));
                 }
+                steam_hooks::set_state(st, pos, p.id, steam_hooks::layout_of(&s));
+                if let Some(layout) = packager_hooks::layout(&s) {
+                    let _ = packager_hooks::set_state(&mut st.storage, pos, Some(layout));
+                }
                 if let Some(axis) = vaults::axis_of(&s) {
                     st.storage.vaults.set_state(pos, Some(axis));
                 }
@@ -1408,6 +1461,8 @@ fn adopt_block(
                 st.storage.tanks.set_state(pos, None);
                 let _ = st.storage.pipes.set_state(pos, None);
                 hose_hooks::set_state(st, pos, false);
+                let held = packager_hooks::set_state(&mut st.storage, pos, None);
+                st.dropped_stacks.extend(held.map(|s| (pos, s)));
                 let held = st.storage.vaults.set_state(pos, None);
                 st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
             }
@@ -1440,7 +1495,9 @@ impl Hooks for CreateMod {
         if let Ok(mut st) = state().lock() {
             st.glue.slime = Some(slime);
         }
+        steam_hooks::register(registrar);
         redstone::register(registrar);
+        package_entity::register(registrar);
         let tunnel: Arc<dyn BlockPart> = Arc::new(tunnel_hooks::TunnelPart);
         for id in tunnel_hooks::TUNNEL_BLOCKS {
             let key = registrar.block_key(id);
@@ -1461,6 +1518,8 @@ impl Hooks for CreateMod {
             let key = registrar.block_key(id);
             registrar.block_part(key, tank_hooks::TankPart);
         }
+        let packager = registrar.block_key(packager::ID);
+        registrar.block_part(packager, packager_hooks::PackagerPart);
         let air_key = registrar.particle_key("create:air");
         let fan_particles = fan_hooks::Particles::register(registrar);
         let crit_key = registrar.particle_key("minecraft:crit");
@@ -1568,6 +1627,8 @@ impl Hooks for CreateMod {
             event.draw,
         );
 
+        package_entity::draw(host, partial, event.draw);
+
         // 1b. Mechanical Belts and the items riding on them.
         render::draw_belts(host, &st.models, &st.kinetics, &st.belts, view, event.draw);
         {
@@ -1592,9 +1653,11 @@ impl Hooks for CreateMod {
             render::draw_saw_items(host, models, kinetics, storage, view, partial, event.draw);
             render::draw_deployer_items(host, models, item_names, kinetics, storage, view, partial, event.draw);
             render::draw_crafters(host, models, item_names, kinetics, storage, view, partial, event.draw);
+            render::draw_packagers(host, models, item_names, storage, view, partial, event.draw);
             render::draw_arms(host, models, item_names, kinetics, storage, arm_selection, view, partial, event.draw);
             render::draw_windmills(host, models, item_names, storage, view, partial, event.draw);
             render::draw_glue(host, models, storage, glue, event.draw);
+            render::draw_steam(host, models, kinetics, storage, view, partial, event.draw);
             render::draw_redstone(host, models, item_names, view, event.draw);
         }
         {
@@ -1738,7 +1801,18 @@ impl Hooks for CreateMod {
                                             .axis
                                             .map(axis_from_str)
                                             .unwrap_or(Axis::Y);
-                                        if let Some(target) = compute_helper(
+                                        let engine = (parsed.id == steam_hooks::ID && held_id == steam_hooks::SHAFT)
+                                            .then(|| {
+                                                let text = host.block_state_string(bs)?;
+                                                let level = host.client_session().client_level()?;
+                                                let turn = host.local_rotation()?;
+                                                let (pos, axis, _) =
+                                                    steam_hooks::next_shaft(host, level, &text, bpos, turn)?;
+                                                let block_id = steam_hooks::SHAFT;
+                                                Some(placement_helpers::PlacementTarget { pos, axis, block_id, is_large_cog: false })
+                                            })
+                                            .flatten();
+                                        if let Some(target) = engine.or_else(|| compute_helper(
                                             &held_id,
                                             bpos,
                                             parsed.id,
@@ -1747,7 +1821,7 @@ impl Hooks for CreateMod {
                                             hit_dir,
                                             &st.kinetics,
                                             |p| !st.kinetics.nodes.contains_key(&p),
-                                        ) {
+                                        )) {
                                             render::draw_ghost_preview(
                                                 &st.models,
                                                 target,
@@ -1840,6 +1914,10 @@ impl Hooks for CreateMod {
         if event.key == mod_api::InteractionKey::Attack && arm_hooks::left_click_client(host) {
             return Flow::Cancel;
         }
+        if package_entity::click(host, event) {
+            event.cancelled = true;
+            return Flow::Cancel;
+        }
         if event.hand == Hand::Main && glue::click_client(host, event.key) {
             return Flow::Cancel;
         }
@@ -1907,6 +1985,24 @@ impl Hooks for CreateMod {
         jei::client_player_logging_out(host, event);
     }
 
+    fn entity_join_level(&self, host: &mut dyn ServerHost, event: &mut mod_api::EntityJoinLevelEvent<'_>) -> Flow {
+        if event.kind == "minecraft:item" && package_entity::replaces(host, event.entity, event.pos) {
+            event.cancelled = true;
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    fn entity_leave_level(&self, _host: &mut dyn ServerHost, event: &mut mod_api::EntityLeaveLevelEvent<'_>) {
+        if event.kind == package_entity::KIND {
+            package_entity::left(event.entity);
+        }
+    }
+
+    fn component_types(&self, _context: &RegistrationContext, event: &mut mod_api::ComponentTypesEvent<'_>) {
+        event.types.extend([packages::CONTENTS, packages::ADDRESS].map(str::to_owned));
+    }
+
     fn item_tooltip(&self, host: &dyn ClientHost, event: &mut mod_api::ItemTooltipEvent<'_>) {
         jei::item_tooltip(host, event);
     }
@@ -1922,6 +2018,7 @@ impl Hooks for CreateMod {
             crafter_hooks::client_tick(host, crit);
         }
         millstone::client_tick(host);
+        steam_hooks::client_tick(host);
         belt_hooks::connector_preview(host);
         glue::client_tick(host);
         gearshifts::client_tick(host);
@@ -1985,6 +2082,7 @@ impl Hooks for CreateMod {
                 .or_else(|| aimed_chute_slot(host))
                 .or_else(|| arm_hooks::aimed_slot(host).map(|(pos, ..)| pos))
                 .or_else(|| windmills::aimed_slot(host).map(|(pos, ..)| pos))
+                .or_else(|| steam_hooks::aimed_slot(host).map(|(pos, ..)| pos))
                 .or_else(|| match redstone::aimed(host)? {
                     redstone::Aimed::Interval(pos) => Some(pos),
                     redstone::Aimed::Tone(..) => None,
@@ -2131,6 +2229,11 @@ impl Hooks for CreateMod {
                                 None => value_settings::Board::Windmill,
                             };
                             Some((board, 0, mill.setting()))
+                        })
+                        .or_else(|| {
+                            let engine = st.storage.steam.engines.get(&pos)?;
+                            let active = steam_hooks::slot_active(&st.storage.steam, &st.kinetics, pos);
+                            active.then_some((value_settings::Board::Windmill, 0, i32::from(engine.ccw)))
                         })
                         .or_else(|| {
                             let (row, value) = redstone::redstone().diodes.get(&pos)?.setting();
@@ -2540,6 +2643,14 @@ impl Hooks for CreateMod {
             value_settings::draw_hover_tip(event.draw, &[title, "Click and hold to edit"]);
         }
 
+        if s.starts_with(steam_hooks::ID)
+            && !host.is_key_down("key.keyboard.left.shift")
+            && let Some((pos, ..)) = steam_hooks::aimed_slot(host)
+            && state().lock().is_ok_and(|st| steam_hooks::slot_active(&st.storage.steam, &st.kinetics, pos))
+        {
+            value_settings::draw_hover_tip(event.draw, &["Rotation Direction", "Click and hold to edit"]);
+        }
+
         // `LinkRenderer` and `ScrollValueRenderer`
         match redstone::aimed(host) {
             Some(redstone::Aimed::Tone(pos, _, i)) => {
@@ -2672,6 +2783,40 @@ impl Hooks for CreateMod {
                 } else {
                     st.goggles_hud.hover_frames = 0;
                 }
+            }
+            return;
+        }
+
+        // `FluidTankBlockEntity.addToGoggleTooltip` of a boiler, and `SteamEngineBlockEntity`'s, which
+        // tells about its shaft. The shaft itself tells nothing.
+        if tanks::kind(parsed.id).is_some()
+            && let Ok(mut st) = state().lock()
+            && let Some((_, tank)) = st.storage.tanks.tank(bpos).filter(|(_, t)| t.boiler.active())
+        {
+            let lines = steam_hooks::goggles(&tank.boiler, tank.width * tank.width * tank.height);
+            let wear = st.wearing_goggles;
+            goggles_hud::draw_chute_goggles_overlay(&mut st.goggles_hud, event.draw, goggles_key, &lines, wear);
+            return;
+        }
+        if parsed.id == steam_hooks::ID || parsed.id == steam_hooks::POWERED {
+            let Ok(mut st) = state().lock() else { return };
+            let st = &mut *st;
+            let on_engine = st.storage.steam.engines.get(&bpos).map(|e| steam_hooks::shaft_pos(bpos, e.out));
+            let mut rec = st.kinetics.nodes.get(&on_engine.unwrap_or(bpos)).cloned();
+            let overstressed = |r: &world_kinetics::KineticRecord| r.status == engine::kinetics::Status::Overstressed;
+            rec = match on_engine {
+                Some(_) => rec.filter(|r| r.block_id == steam_hooks::POWERED && r.engine_capacity > 0.0).map(|mut r| {
+                    r.status = engine::kinetics::Status::Idle;
+                    r.rpm = r.source_rpm;
+                    r
+                }),
+                None => rec.filter(overstressed),
+            };
+            match rec {
+                Some(rec) => goggles_hud::draw_goggles_overlay(
+                    &mut st.goggles_hud, event.draw, goggles_key, &rec, st.wearing_goggles, &[],
+                ),
+                None => st.goggles_hud.hover_frames = 0,
             }
             return;
         }
@@ -2999,6 +3144,23 @@ impl Hooks for CreateMod {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
+                if let Some(click) = steam_hooks::classify(
+                    &state_str, event.click.pos, held_id.as_deref(), sneaking, click_face, click_point,
+                ) {
+                    let fits = click == steam_hooks::Click::Direction
+                        || client.local_rotation().is_some_and(|turn| {
+                            steam_hooks::next_shaft(client, level, &state_str, event.click.pos, turn).is_some()
+                        });
+                    if click == steam_hooks::Click::Direction
+                        && let Ok(mut st) = state().lock()
+                    {
+                        st.value_ui.filter_hold.get_or_insert((event.click.pos, 0));
+                    }
+                    if fits {
+                        *event.cancellation_result = InteractionResult::Success;
+                        return Flow::Cancel;
+                    }
+                }
                 if let Some(click) = redstone::classify(
                     &state_str, event.click.pos, held_id.as_deref(), sneaking, click_face, click_point,
                 ) {
@@ -3010,7 +3172,12 @@ impl Hooks for CreateMod {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
-                if vault_hooks::classify(&state_str, held_id.as_deref(), sneaking, Dir::from_vector(event.click.hit.face)).is_some() {
+                let face = Dir::from_vector(event.click.hit.face);
+                if packager_hooks::classify(&state_str, held_id.as_deref(), sneaking, face).is_some() {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
+                if vault_hooks::classify(&state_str, held_id.as_deref(), sneaking, face).is_some() {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
@@ -3192,6 +3359,14 @@ impl Hooks for CreateMod {
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
+            if let Some(click) =
+                packager_hooks::classify(&state_str, held_id.as_deref(), sneaking, Dir::from_vector(event.click.hit.face))
+            {
+                let (player, stack) = (event.click.player, event.click.stack);
+                packager_hooks::click_server(server, level, pos, &state_str, player, stack, click);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
             if !sneaking && saw::hits_filter_slot(&state_str, pos, click_point) {
                 let player = event.click.player;
                 if let Ok(mut st) = state().lock() {
@@ -3240,6 +3415,17 @@ impl Hooks for CreateMod {
                 tank_hooks::click_server(server, level, pos, event.click.player, held_id.as_deref(), click);
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
+            }
+            if let Some(click) = steam_hooks::classify(
+                &state_str, pos, held_id.as_deref(), sneaking, click_face, click_point,
+            ) {
+                // Without room for the shaft it is placed like any other.
+                if click == steam_hooks::Click::Direction
+                    || steam_hooks::place_shaft(server, level, &state_str, pos, event.click.player)
+                {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
             }
             if let Some(click) = windmills::classify(
                 &state_str, pos, held_id.as_deref(), sneaking, click_face, click_point,
@@ -3902,12 +4088,17 @@ impl CreateMod {
         let mut shift_writes = gearshifts::Writes::default();
         let mut windmill_writes = windmills::Writes::default();
         let mut glue_requests = Vec::new();
+        let mut steam_writes = steam_hooks::Writes::default();
+        let mut packager_writes = packager_hooks::PackagerWrites::default();
         let mut fan_writes = fan_hooks::FanWrites::default();
         let mut crusher_writes = crusher::CrusherWrites::default();
         let mut basin_writes = basin_hooks::BasinWrites::default();
 
         // Snapshot all live dropped item entities ONCE for Basin pickup + Mechanical Press ground pressing!
-        let world_items: Vec<(mod_api::EntityRef, ItemStack, [f64; 3])> = overworld
+        package_entity::tick_all(host);
+        package_entity::answer_clicks(host);
+        package_entity::spawn_dropped(host, overworld);
+        let mut world_items: Vec<(mod_api::EntityRef, ItemStack, [f64; 3])> = overworld
             .item_entities(host)
             .unwrap_or_default()
             .into_iter()
@@ -3919,6 +4110,9 @@ impl CreateMod {
 
         if let Ok(mut st) = state().lock() {
             st.tick_counter = st.tick_counter.wrapping_add(1);
+            // Belts, chutes, funnels, Depots and Saws also take packages; the other machines don't.
+            let loose = world_items.len();
+            world_items.extend(package_entity::ready(host, overworld, &st));
 
             // 1. Automatic saved-world scanner around player (33x17x33, 2 layers/tick)
             if let Some(ppos) = st.camera_pos {
@@ -4016,7 +4210,7 @@ impl CreateMod {
 
             // 5. Basins, with what was dropped into them.
             let mut absorbed_indices: HashSet<usize> = HashSet::new();
-            basin_hooks::tick(host, overworld, &mut st, &world_items, &mut absorbed_indices, &mut basin_writes);
+            basin_hooks::tick(host, overworld, &mut st, &world_items[..loose], &mut absorbed_indices, &mut basin_writes);
             basin_hooks::tick_presses(host, &mut st);
 
             // 6. Mechanical Presses: BOTH Depots AND Dropped Ground Item Entities (`vid_actual` 01:20-01:25!)
@@ -4048,7 +4242,7 @@ impl CreateMod {
                 let over_belt = st.belts.segment(depot_pos).is_some();
                 let over_basin = st.known_basins.contains(&depot_pos);
                 if !has_depot_recipe && !over_belt && !over_basin {
-                    for (idx, (_ent, stack, epos)) in world_items.iter().enumerate() {
+                    for (idx, (_ent, stack, epos)) in world_items[..loose].iter().enumerate() {
                         if absorbed_indices.contains(&idx) {
                             continue;
                         }
@@ -4250,18 +4444,20 @@ impl CreateMod {
             crafter_hooks::tick(host, overworld, &mut st, &mut crafter_writes);
             arm_hooks::tick(host, overworld, &mut st, &mut arm_writes, &mut funnel_writes);
             hopper_hooks::tick(host, overworld, &mut st);
+            packager_hooks::tick(host, overworld, &mut st, &mut packager_writes);
             vault_hooks::tick(&mut st, &mut vault_writes);
             pipe_hooks::tick(host, overworld, &mut st, &mut pipe_writes);
             tank_hooks::tick(&mut st, &mut tank_writes);
             windmills::tick(host, overworld, &mut st, &mut windmill_writes);
             glue_requests = std::mem::take(&mut st.glue.requests);
+            steam_hooks::tick(host, overworld, &mut st, &mut steam_writes);
 
             // 11. Encased Fans.
             fan_hooks::tick(
                 host,
                 overworld,
                 &mut st,
-                &world_items,
+                &world_items[..loose],
                 &mut absorbed_indices,
                 &mut fan_writes,
             );
@@ -4282,7 +4478,7 @@ impl CreateMod {
                 host,
                 overworld,
                 &mut st,
-                &world_items,
+                &world_items[..loose],
                 &mut absorbed_indices,
                 &mut crusher_writes,
             );
@@ -4587,53 +4783,6 @@ impl CreateMod {
                 ));
             }
 
-            // 17. Steam Engine + Boiler power generation (every 10 ticks!)
-            if st.tick_counter % 10 == 0 {
-                let engines: Vec<[i32; 3]> = st
-                    .kinetics
-                    .nodes
-                    .iter()
-                    .filter(|(_, n)| n.block_id == "create:steam_engine")
-                    .map(|(&p, _)| p)
-                    .collect();
-                for epos in engines {
-                    let mut target_rpm = 0.0f32;
-                    for d in Dir::ALL {
-                        let dv = d.vector();
-                        let tpos = [epos[0] + dv[0], epos[1] + dv[1], epos[2] + dv[2]];
-                        let Some((bot, tank)) = st.storage.tanks.tank(tpos) else { continue };
-                        if tank.fluid.as_ref().is_none_or(|(f, _)| f != "minecraft:water") {
-                            continue;
-                        }
-                        let under = [bot[0], bot[1] - 1, bot[2]];
-                        if let Some(b) = st.burners.get(&under) {
-                            if b.burner.heat >= Heat::Kindled {
-                                target_rpm = 64.0;
-                                break;
-                            } else if b.burner.heat >= Heat::Smouldering {
-                                target_rpm = target_rpm.max(16.0);
-                            }
-                        } else if let Some(us) = overworld
-                            .block_state(host, under)
-                            .and_then(|b| host.block_state_string(b))
-                        {
-                            if us.starts_with("minecraft:campfire")
-                                || us.starts_with("minecraft:soul_campfire")
-                                || us.starts_with("minecraft:lava")
-                                || us.starts_with("minecraft:magma_block")
-                            {
-                                target_rpm = target_rpm.max(16.0);
-                            }
-                        }
-                    }
-                    if let Some(rec) = st.kinetics.nodes.get_mut(&epos) {
-                        if (rec.source_rpm - target_rpm).abs() > 0.01 {
-                            rec.source_rpm = target_rpm;
-                            st.kinetics.dirty = true;
-                        }
-                    }
-                }
-            }
 
             // Under the same lock as the new state, so no frame sees one without the other.
             st.server_clock.tick();
@@ -4673,6 +4822,8 @@ impl CreateMod {
         windmills::apply_writes(host, overworld, windmill_writes);
         gearshifts::apply_writes(host, overworld, shift_writes);
         glue::answer(host, overworld, glue_requests);
+        steam_hooks::apply_writes(host, overworld, steam_writes);
+        packager_hooks::apply_writes(host, overworld, packager_writes);
         fan_hooks::apply_writes(host, overworld, fan_writes);
         crusher::apply_writes(host, overworld, crusher_writes);
         basin_hooks::apply_writes(host, overworld, basin_writes);

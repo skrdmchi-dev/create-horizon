@@ -351,7 +351,7 @@ pub(crate) fn land_on_depots(
     for (i, (entity, item, at)) in world_items.iter().enumerate() {
         let pos = at.map(|v| v.floor() as i32);
         if taken.contains(&i)
-            || entity.on_ground(host) != Some(true)
+            || !crate::package_entity::landed(host, *entity)
             || !block_string(host, level, pos).is_some_and(|s| s.starts_with("create:depot"))
         {
             continue;
@@ -403,7 +403,7 @@ pub(crate) fn tick_chutes(
         let Some(chute) = chutes.get_mut(pos).filter(|c| c.open_to_input) else {
             continue;
         };
-        if taken.contains(&i) || entity.on_ground(host) != Some(true) {
+        if taken.contains(&i) || !crate::package_entity::landed(host, *entity) {
             continue;
         }
         let Some(mut stack) = to_stack(host, item) else {

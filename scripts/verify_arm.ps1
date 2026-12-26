@@ -5,13 +5,13 @@
 param(
     [Parameter(Mandatory)][string]$Build,
     [string]$Tag = "after",
-    [ValidateSet("", "craft", "burner", "blocks", "modes", "belt")][string]$Part = "",
+    [ValidateSet("", "craft", "burner", "blocks", "modes", "belt", "mills", "survival")][string]$Part = "",
     [string]$Version = "nightly-2026-12-20-c666da0"
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "arm-verify\$Tag"
-$parts = "craft", "burner", "blocks", "modes", "belt"
+$parts = "craft", "burner", "blocks", "modes", "belt", "mills", "survival"
 if (-not $Part) {
     $children = foreach ($p in $parts) {
         Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $Build -Tag $Tag -Part $p"
@@ -125,6 +125,7 @@ try {
         Hold "create:mechanical_arm" 1
         foreach ($t in $targets) { foreach ($n in 1..$t[3]) { Click ($t[0] + 0.5) ($t[1] + 0.6) ($t[2] + 0.5) } }
         Note ("chosen: " + (Texts).Substring(0, 60)); Shot "00_chosen"
+        if ($from) { Stand $from[0] $from[1] $from[2] }
         $on = if ($face -eq "up") { $at[1] - 1 } else { $at[1] + 1 }
         Do-Ctl look-at block $at[0] $on $at[2] $face; Start-Sleep -Milliseconds 300; Do-Ctl mouse right click; Do-Ctl wait 4
         Note ("placed: " + (Block $at[0] $at[1] $at[2])); Note ("summary: " + (Texts).Substring(0, 90))
@@ -206,6 +207,54 @@ try {
         foreach ($c in $all) { State $c.item $c.match $c.x 120 4 }
         Stand 4.5 122 6.5; Do-Ctl look-at 4.5 120.6 2.5
         foreach ($n in 1..4) { Do-Ctl wait 7; Shot "02_dance_$n" }
+    }
+    if ($Part -eq "mills") {
+        # Logs into a running Mechanical Saw, and gravel between two Crushing Wheels.
+        Do-Ctl setblock 0 120 0 create:depot; Hold "minecraft:oak_log" 2; Stand 0.5 121 3.5; Click 0.5 120.8 0.5
+        Do-Ctl setblock -1 120 4 "create:creative_motor[facing=east]"; Do-Ctl setblock 0 120 4 "create:mechanical_saw[facing=up,axis_along_first=true]"; Do-Ctl wait 25
+        Stand 2.5 122 2.5; Place-Arm @(0, 120, 2) @(@(0, 120, 0, 1), @(0, 120, 4, 2)); Drive 0 120 2 -1
+        Do-Ctl setblock 6 120 0 create:depot; Hold "minecraft:gravel" 4; Stand 6.5 121 3.5; Click 6.5 120.8 0.5
+        Do-Ctl fill 5 120 4 7 120 4 minecraft:air; Do-Ctl setblock 6 119 4 create:depot
+        foreach ($x in 5, 7) { Do-Ctl setblock $x 121 4 "create:crushing_wheel[axis=z]" }
+        Do-Ctl setblock 5 121 5 "create:creative_motor[facing=north]"; Do-Ctl setblock 7 121 3 "create:creative_motor[facing=south]"; Do-Ctl wait 25
+        Note ("between the wheels: " + (Block 6 121 4))
+        Stand 7.8 122 1.5; Place-Arm @(6, 120, 2) @(@(6, 120, 0, 1), @(6, 121, 4, 1)) "up" @(9.2, 121, 1.5); Drive 6 120 2 -1
+        Stand 3.5 123 7.5; Do-Ctl look-at 3.5 120.5 3.0
+        foreach ($n in 1..8) { Do-Ctl wait 25; Shot "01_run_$n" }
+        Do-Ctl wait 100; Shot "02_done"
+        Has "the saw cut the logs" "entity @e[type=item,distance=..12,nbt={Item:{id:'minecraft:stripped_oak_log'}}]"
+        Stand 6.5 121 6.8; Do-Ctl look-at 6.5 119.9 4.5; Do-Ctl wait 5; Shot "03_crushed"
+    }
+    if ($Part -eq "survival") {
+        # In survival: placing uses the item up, the claw shows an enchanted sword, a broken arm drops itself and what it holds.
+        $sword = 'minecraft:diamond_sword[enchantments={sharpness:5}]' -replace '"', '\"'
+        Do-Ctl setblock 0 120 2 create:depot; Do-Ctl setblock 4 120 2 create:depot; Do-Ctl setblock 2 120 -1 minecraft:chest; Do-Ctl setblock 2 121 -1 "create:andesite_funnel[facing=up,extracting=false,powered=false]"
+        Hold $sword 1; Stand 0.5 121 4.5; Click 0.5 120.8 2.5
+        Do-Ctl command "gamemode survival"; Do-Ctl command "effect give @s minecraft:resistance infinite 4 true"
+        Hold "create:mechanical_arm" 2; Stand 2.5 121 4.8
+        Click 0.5 120.7 2.5; foreach ($n in 1, 2) { Click 4.5 120.7 2.5 }
+        Do-Ctl look-at block 2 119 2 up; Start-Sleep -Milliseconds 300; Do-Ctl mouse right click; Do-Ctl wait 4
+        Has "one arm used up" "items entity @s container.* create:mechanical_arm[count=1]"; State "it stands" "mechanical_arm" 2 120 2
+        Do-Ctl select 9; Do-Ctl look-at 2.3 121.3 2.5; Drive 2 120 2 -1
+        foreach ($n in 1..10) { Do-Ctl wait 7; Shot ("01_claw_{0:d2}" -f $n) }
+        # Forced Round Robin waits for its turn: the second place is taken, so the item stays in the claw.
+        Do-Ctl wait 60; Do-Ctl command "clear @s"; Stand 4.5 121 4.8; Click 4.5 120.8 2.5
+        Has "the sword arrived with its enchantment" "items entity @s container.* minecraft:diamond_sword[enchantments={sharpness:5}]"
+        Do-Ctl command "clear @s"; Hold "minecraft:apple" 1; Stand 0.5 121 4.8; Click 0.5 120.8 2.5; Do-Ctl select 9
+        Do-Ctl wait 45; Do-Ctl setblock 3 119 1 minecraft:air; Do-Ctl wait 5
+        Do-Ctl command "setblock 2 120 2 air destroy"; Do-Ctl wait 10
+        Has "it drops itself" "entity @e[type=item,distance=..12,nbt={Item:{id:'create:mechanical_arm'}}]"
+        Has "and what it held" "entity @e[type=item,distance=..12,nbt={Item:{id:'minecraft:apple'}}]"
+        # Two outputs, the second one full.
+        Do-Ctl command "kill @e[type=item]"; Do-Ctl command "clear @s"; Do-Ctl command "gamemode creative"
+        Do-Ctl setblock 4 120 2 minecraft:air; Do-Ctl setblock 4 120 2 create:depot; Hold "minecraft:dirt" 1; Stand 4.5 121 4.8; Click 4.5 120.8 2.5
+        Stand 1.5 122 1.2; Place-Arm @(2, 120, 2) @(@(0, 120, 2, 1), @(2, 121, -1, 1), @(4, 120, 2, 2)) "up" @(2.5, 121, 5.2); Drive 2 120 2 -1
+        Stand 2.2 120 5.5; Do-Ctl look-at 2.5 120.19 2.99; Start-Sleep -Milliseconds 700
+        Do-Ctl mouse right down; Start-Sleep -Milliseconds 900; Do-Ctl drag-at right 170 110 209 119; Shot "02_forced"; Do-Ctl mouse right up; Do-Ctl wait 5
+        foreach ($i in "iron_ingot", "gold_ingot") { Hold "minecraft:$i" 1; Stand 0.5 121 4.8; Click 0.5 120.8 2.5; Do-Ctl select 9; Do-Ctl wait 140 }
+        Holds "the first goes to the chest" "iron_ingot" 2 120 -1; Holds "the second waits for the full Depot" '^(?!.*gold)' 2 120 -1
+        Do-Ctl command "clear @s"; Stand 4.5 121 4.8; Click 4.5 120.8 2.5; Do-Ctl wait 90; Do-Ctl command "clear @s"; Click 4.5 120.8 2.5
+        Has "and lands there once it is empty" "items entity @s container.* minecraft:gold_ingot"
     }
     if ($Part -eq "belt") {
         # Off a running belt into a Millstone, a Basin, a chute and a Deployer; a second arm empties the Millstone.

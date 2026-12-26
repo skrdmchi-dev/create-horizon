@@ -130,11 +130,11 @@ pub fn chunk_of(pos: Pos) -> Chunk {
 // Tags
 // ---------------------------------------------------------------------------------------------
 
-fn put(c: &mut Compound, key: &str, tag: Tag) {
+pub(crate) fn put(c: &mut Compound, key: &str, tag: Tag) {
     c.insert(key.into(), tag);
 }
 
-fn put_int(c: &mut Compound, key: &str, value: i32) {
+pub(crate) fn put_int(c: &mut Compound, key: &str, value: i32) {
     put(c, key, Tag::Int(value));
 }
 
@@ -142,19 +142,19 @@ fn put_float(c: &mut Compound, key: &str, value: f32) {
     put(c, key, Tag::Float(value.to_bits()));
 }
 
-fn put_bool(c: &mut Compound, key: &str, value: bool) {
+pub(crate) fn put_bool(c: &mut Compound, key: &str, value: bool) {
     put(c, key, Tag::Byte(i8::from(value)));
 }
 
-fn put_text(c: &mut Compound, key: &str, value: &str) {
+pub(crate) fn put_text(c: &mut Compound, key: &str, value: &str) {
     put(c, key, Tag::String(value.into()));
 }
 
-fn get<'a>(c: &'a Compound, key: &str) -> Option<&'a Tag> {
+pub(crate) fn get<'a>(c: &'a Compound, key: &str) -> Option<&'a Tag> {
     c.get(&key.into())
 }
 
-fn int(c: &Compound, key: &str) -> Option<i32> {
+pub(crate) fn int(c: &Compound, key: &str) -> Option<i32> {
     match get(c, key)? {
         Tag::Int(v) => Some(*v),
         _ => None,
@@ -172,25 +172,25 @@ fn float(c: &Compound, key: &str) -> Option<f32> {
     }
 }
 
-fn flag(c: &Compound, key: &str) -> bool {
+pub(crate) fn flag(c: &Compound, key: &str) -> bool {
     matches!(get(c, key), Some(Tag::Byte(v)) if *v != 0)
 }
 
-fn text(c: &Compound, key: &str) -> Option<String> {
+pub(crate) fn text(c: &Compound, key: &str) -> Option<String> {
     match get(c, key)? {
         Tag::String(v) => v.to_string().ok(),
         _ => None,
     }
 }
 
-fn child<'a>(c: &'a Compound, key: &str) -> Option<&'a Compound> {
+pub(crate) fn child<'a>(c: &'a Compound, key: &str) -> Option<&'a Compound> {
     match get(c, key)? {
         Tag::Compound(v) => Some(v),
         _ => None,
     }
 }
 
-fn children<'a>(c: &'a Compound, key: &str) -> impl Iterator<Item = &'a Compound> {
+pub(crate) fn children<'a>(c: &'a Compound, key: &str) -> impl Iterator<Item = &'a Compound> {
     let list = match get(c, key) {
         Some(Tag::List(list)) => list.as_slice(),
         _ => &[],
@@ -201,7 +201,7 @@ fn children<'a>(c: &'a Compound, key: &str) -> impl Iterator<Item = &'a Compound
     })
 }
 
-fn list(items: impl Iterator<Item = Compound>) -> Tag {
+pub(crate) fn list(items: impl Iterator<Item = Compound>) -> Tag {
     Tag::List(items.map(Tag::Compound).collect())
 }
 
@@ -261,6 +261,28 @@ fn read_held(items: &impl Items<ItemStack>, c: &Compound) -> Option<HeldItem> {
         count: count(c, "count").filter(|n| *n > 0)?,
         data: child(c, "Item").and_then(|i| items.read(i)).map(Box::new),
     })
+}
+
+/// `PackagerBlockEntity.write`
+fn write_packager(items: &impl Items<ItemStack>, packager: &crate::packager_hooks::Packager) -> Compound {
+    let mut c = Compound::new();
+    put_bool(&mut c, "Active", packager.active);
+    put_bool(&mut c, "AnimationInward", packager.inward);
+    put_int(&mut c, "AnimationTicks", packager.ticks);
+    for (key, stack) in [("HeldBox", &packager.held), ("InsertedBox", &packager.unwrapped)] {
+        if let Some(saved) = stack.as_ref().and_then(|s| write_stack(items, s)) {
+            put(&mut c, key, Tag::Compound(saved));
+        }
+    }
+    c
+}
+
+fn read_packager(items: &impl Items<ItemStack>, c: &Compound, packager: &mut crate::packager_hooks::Packager) {
+    packager.active = flag(c, "Active");
+    packager.inward = flag(c, "AnimationInward");
+    packager.ticks = int(c, "AnimationTicks").unwrap_or(0).clamp(0, crate::packager::CYCLE);
+    packager.held = child(c, "HeldBox").and_then(|s| read_stack(items, s));
+    packager.unwrapped = child(c, "InsertedBox").and_then(|s| read_stack(items, s));
 }
 
 /// `ItemVaultBlockEntity.write`
@@ -374,6 +396,14 @@ fn write_tank(part: &crate::tanks::Part) -> Compound {
             put_int(&mut c, "Size", part.width);
             put_int(&mut c, "Height", part.height);
             write_fluid(&mut c, &part.fluid);
+            if part.boiler.active() {
+                let mut b = Compound::new();
+                put_float(&mut b, "Supply", part.boiler.supply);
+                put_int(&mut b, "ActiveHeat", part.boiler.heat);
+                put_bool(&mut b, "PassiveHeat", part.boiler.passive);
+                put_int(&mut b, "Engines", part.boiler.engines as i32);
+                put(&mut c, "Boiler", Tag::Compound(b));
+            }
         }
     }
     c
@@ -389,6 +419,14 @@ fn read_tank(c: &Compound, creative: bool) -> crate::tanks::Part {
         part.width = int(c, "Size").unwrap_or(1).clamp(1, 3);
         part.height = int(c, "Height").unwrap_or(1).clamp(1, 32);
         part.fluid = read_fluid(c);
+        if let Some(b) = child(c, "Boiler") {
+            part.boiler = crate::engine::boiler::Boiler::restore(
+                float(b, "Supply").unwrap_or(0.0).max(0.0),
+                int(b, "ActiveHeat").unwrap_or(0),
+                flag(b, "PassiveHeat"),
+                int(b, "Engines").unwrap_or(0).max(0) as u32,
+            );
+        }
     }
     part
 }
@@ -1272,6 +1310,10 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
         blocks.insert(pos);
         add(pos, "Arm", write_arm(&host, pos, arm));
     }
+    for (&pos, packager) in &storage.packagers {
+        blocks.insert(pos);
+        add(pos, "Packager", write_packager(&host, packager));
+    }
 
     // Copied out first: writing an item asks the game.
     let (links, diodes) = {
@@ -1292,6 +1334,11 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
         if let Some(c) = write_windmill(bearing) {
             add(pos, "Windmill", c);
         }
+    }
+    for (&pos, _) in storage.steam.engines.iter().filter(|(_, e)| e.ccw) {
+        let mut c = Compound::new();
+        put_int(&mut c, "ScrollValue", 1);
+        add(pos, "SteamEngine", c);
     }
 
     for (pos, funnel) in st.funnels.iter() {
@@ -1450,6 +1497,11 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
                 st.saves.waking.insert(pos, st.tick_counter + WAKE_TICKS);
             }
         }
+        crate::steam_hooks::ID => {
+            if let (Some(c), Some(engine)) = (child(c, "SteamEngine"), st.storage.steam.engines.get_mut(&pos)) {
+                engine.ccw = int(c, "ScrollValue") == Some(1);
+            }
+        }
         "create:mechanical_piston" | "create:sticky_mechanical_piston" => {
             if let Some(piston) = child(c, "Piston").and_then(read_piston) {
                 st.moving_pistons.insert(pos, piston);
@@ -1562,6 +1614,11 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
         crate::arm_hooks::ID => {
             if let (Some(saved), Some(arm)) = (child(c, "Arm"), st.storage.arms.get_mut(&pos)) {
                 read_arm(host, pos, saved, arm);
+            }
+        }
+        crate::packager::ID => {
+            if let (Some(saved), Some(packager)) = (child(c, "Packager"), st.storage.packagers.get_mut(&pos)) {
+                read_packager(&host, saved, packager);
             }
         }
         "create:deployer" => {

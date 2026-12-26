@@ -262,6 +262,11 @@ try {
         Holds "the vault took all three" '^(?!.*diamond)' 4 123 0
         Do-Ctl command "item replace block 4 121 0 container.2 with minecraft:air"; Do-Ctl wait 100
         Holds "exactly three come out again" 'count":3,"item":"minecraft:diamond' 4 121 0
+        # In at one end of a joined vault, out at the other.
+        Do-Ctl fill 8 122 0 9 123 5 "create:item_vault[axis=z]"; Do-Ctl wait 10
+        Do-Ctl setblock 8 124 0 "minecraft:hopper[facing=down]"; Do-Ctl setblock 9 121 5 "minecraft:hopper[facing=down]"; Do-Ctl setblock 9 120 5 minecraft:chest
+        Do-Ctl command "item replace block 8 124 0 container.0 with minecraft:emerald 7"; Do-Ctl wait 200
+        Holds "all seven through a 2x2x6 vault" 'count":7,"item":"minecraft:emerald' 9 120 5
     }
     if ($Part -eq "feed") {
         # A funnel lying on top, a vanilla hopper, and a pulse that starts a row with a gap.

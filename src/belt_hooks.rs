@@ -102,6 +102,7 @@ pub enum BeltClick {
     AddPulley,
     RemovePulley,
     TakeItems,
+    PutPackage,
 }
 
 pub fn classify(state: &str, held: Option<&str>, sneaking: bool) -> Option<BeltClick> {
@@ -121,6 +122,7 @@ pub fn classify(state: &str, held: Option<&str>, sneaking: bool) -> Option<BeltC
     }
     match held {
         None => Some(BeltClick::TakeItems),
+        Some(id) if crate::packages::is_package(id) => Some(BeltClick::PutPackage),
         Some("create:shaft") if belt.part == Part::Middle => Some(BeltClick::AddPulley),
         Some("create:wrench") if belt.casing != Casing::None => {
             Some(BeltClick::Encase(Casing::None))
@@ -244,6 +246,25 @@ pub fn click_server(
                 {
                     let _ = p.give_stack(server, shaft);
                 }
+            }
+            true
+        }
+        BeltClick::PutPackage => {
+            let held = server.player(player).and_then(|p| {
+                let slot = p.selected_slot(server)? as u32;
+                p.inventory_slots(server)?.into_iter().find(|(s, _)| *s == slot).map(|(_, stack)| stack)
+            });
+            let Some(stack) = held.and_then(|s| to_stack(server, &s)) else { return true };
+            let id = stack.payload.item().id(server);
+            let left = match state().lock() {
+                Ok(mut st) if crate::packages::is_package(&id) => {
+                    let angle = st.belt_random.next(360) as i32;
+                    st.belts.insert_item(pos, stack, angle, false).count
+                }
+                _ => return true,
+            };
+            if left == 0 {
+                crate::consume_held_in_survival(server, player, &id);
             }
             true
         }
@@ -875,6 +896,7 @@ pub(crate) fn tick_belts(
             if seen.contains(&entity)
                 || players.contains(&entity)
                 || host.item_entity(entity).is_some()
+                || crate::package_entity::is(entity)
             {
                 continue;
             }
