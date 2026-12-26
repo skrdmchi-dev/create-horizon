@@ -4558,6 +4558,7 @@ impl CreateMod {
         conveyor_hooks::answer(host, overworld);
         frogport_hooks::answer(host, overworld);
         package_entity::spawn_dropped(host, overworld);
+        carried_tools::tick_deployers(host, overworld);
         let mut world_items: Vec<(mod_api::EntityRef, ItemStack, [f64; 3])> = overworld
             .item_entities(host)
             .unwrap_or_default()

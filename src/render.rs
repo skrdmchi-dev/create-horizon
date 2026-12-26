@@ -1045,8 +1045,22 @@ pub fn draw_kinetics(
                 ));
                 let Some(dep) = storage.deployers.get(&pos) else { continue };
                 let has_item = dep.hand().is_some();
+                let arm = storage.carried_tools.get(&pos).and_then(|look| look.arm);
+                let (hand, middle) = match arm {
+                    // `DeployerActorVisual`: what it holds isn't shown.
+                    Some(arm) => {
+                        let time = view.game_time.rem_euclid(72_000) as f32 + view.partial_tick;
+                        let out = arm.extension(time, partial);
+                        let middle = rec.facing.vector().map(|v| 0.5 + v as f32 * out);
+                        (deployer::hand_pose(dep.machine.mode, false), Pose::IDENTITY.translate(middle))
+                    }
+                    None => (
+                        deployer::hand_pose(dep.machine.mode, has_item),
+                        deployer_hand(dep, rec.facing, rec.rpm, partial),
+                    ),
+                };
                 // `DeployerRenderer.transform`: the pole follows the shaft, the hand doesn't.
-                let pose = deployer_hand(dep, rec.facing, rec.rpm, partial)
+                let pose = middle
                     .rotate(Axis::Y, crate::funnels::horizontal_angle(rec.facing))
                     .rotate(Axis::X, match rec.facing {
                         Dir::Up => 270.0,
@@ -1060,9 +1074,8 @@ pub fn draw_kinetics(
                 let turn = if along_first ^ (rec.facing.axis() == Axis::Z) { 90.0 } else { 0.0 };
                 let pole = pose.rotate(Axis::Z, turn).translate([-0.5; 3]);
                 deployer_poles.push(make_instance(pos, pole.transform(), light));
-                let hand = pose.translate([-0.5; 3]);
-                deployer_hands[deployer::hand_pose(dep.machine.mode, has_item) as usize]
-                    .push(make_instance(pos, hand.transform(), light));
+                deployer_hands[hand as usize]
+                    .push(make_instance(pos, pose.translate([-0.5; 3]).transform(), light));
             }
             "create:rotation_speed_controller" => {
                 // Shaft along `rec.axis`
@@ -1795,6 +1808,9 @@ pub fn draw_deployer_items(
     let level = host.client_session().client_level();
     let mut quads = Vec::new();
     for (&pos, dep) in &storage.deployers {
+        if storage.carried_tools.contains_key(&pos) {
+            continue;
+        }
         let away: f64 =
             (0..3).map(|i| (f64::from(pos[i]) + 0.5 - view.camera[i]).powi(2)).sum();
         let Some(rec) = world.nodes.get(&pos).filter(|_| away < 64.0 * 64.0) else { continue };
