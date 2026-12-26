@@ -60,6 +60,7 @@ pub enum Source {
     TimeOfDay,
     StopWatch,
     EntityName,
+    GaugeStatus,
 }
 
 /// A list to choose from: what it is kept as, its width, its title and what there is.
@@ -95,6 +96,7 @@ impl Source {
             Self::TimeOfDay => ("time_of_day", "time_of_day"),
             Self::StopWatch => ("stop_watch", "stop_watch"),
             Self::EntityName => ("entity_name", "entity_name"),
+            Self::GaugeStatus => ("gauge_status", "gauge_status"),
         }
     }
 
@@ -119,6 +121,7 @@ impl Source {
             "create:andesite_tunnel" | "create:brass_tunnel" => &[Self::AccumulateItems, Self::ItemThroughput],
             crate::fixtures::CLOCK => &[Self::TimeOfDay, Self::StopWatch],
             observers::THRESHOLD => &[Self::FillLevel],
+            crate::gauge_hooks::ID => &[Self::GaugeStatus],
             observers::SMART => {
                 &[Self::CountItems, Self::ListItems, Self::CountFluids, Self::ListFluids, Self::PackageAddress]
             }
@@ -140,7 +143,12 @@ impl Source {
     }
 
     fn is_list(self) -> bool {
-        matches!(self, Self::ListItems | Self::ListFluids | Self::DeathCount)
+        matches!(self, Self::ListItems | Self::ListFluids | Self::DeathCount | Self::GaugeStatus)
+    }
+
+    /// `valueFirst`
+    fn value_first(self) -> bool {
+        matches!(self, Self::ListItems | Self::GaugeStatus)
     }
 
     /// `allowsLabeling`
@@ -161,7 +169,7 @@ impl Source {
     pub fn choice(self, first: bool) -> Option<Choice> {
         let choice = |key, width, title, prefix, options| Some(Choice { key, width, title, prefix, options });
         match (self, first) {
-            (Self::ListItems | Self::ListFluids, true) => choice(
+            (Self::ListItems | Self::ListFluids | Self::GaugeStatus, true) => choice(
                 "Format",
                 75.0,
                 "display_source.value_list.display",
@@ -378,7 +386,7 @@ impl Page<'_> {
             let [amount, unit] = fluid_amount(*n, self.shortens());
             return vec![amount, unit, name];
         }
-        let first = self.source == Source::ListItems;
+        let first = self.source.value_first();
         if self.shortens() {
             let [n, unit] = shorten(*n);
             return if first { vec![n, unit, name] } else { vec![name, n, unit] };
@@ -472,7 +480,7 @@ impl Page<'_> {
                 (format!("FluidList_{length}"), vec![value, unit, name])
             }
             Found::Entries(entries) => {
-                let first = self.source == Source::ListItems;
+                let first = self.source.value_first();
                 let short = self.shortens();
                 let highest = entries.iter().map(|e| e.0).max().unwrap_or(0);
                 let format = match highest {
@@ -547,7 +555,14 @@ fn enchanting(host: &dyn Host, level: LevelRef, pos: Pos, mut random: impl FnMut
 
 /// `provideLine`, `provideEntries` and the boiler's status. `along` is the way from the link to its
 /// source.
-fn gather(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, along: Dir, page: &Page<'_>) -> Found {
+fn gather(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    link: Pos,
+    pos: Pos,
+    along: Dir,
+    page: &Page<'_>,
+) -> Found {
     let config = page.config;
     let limit = page.rows * if page.target == Target::Lectern { ENTRIES_PER_PAGE } else { 1 };
     // These ask the game for what its hooks may ask us in turn, so the state isn't held.
@@ -715,6 +730,15 @@ fn gather(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, along: Dir, page
                     Found::Entries(kinds.iter().map(|(n, s)| (*n, name(s))).collect())
                 }
             }
+        }
+        // `FactoryGaugeDisplaySource`
+        Source::GaugeStatus => {
+            let gauges = st.gauges.all.linked_to(link).take(limit);
+            Found::Entries(gauges.map(|(_, gauge)| {
+                let name = gauge.filter.as_ref().map(|f| item_name(&*host, &st.item_names, f));
+                let name = name.unwrap_or_else(|| name_of("minecraft:air", || "Air".into()));
+                (gauge.in_storage as i32, format!("{} {name}", gauge.mark()))
+            }).collect())
         }
         Source::CountFluids | Source::ListFluids => {
             let filter = redstone().watchers.get(&pos).and_then(|w| w.filter.clone());
@@ -1059,6 +1083,12 @@ pub struct Settings {
     pub line: i32,
 }
 
+/// `getSourcePosition`: a Factory Gauge connected to the link, or the block it is on.
+fn source_of(link: Pos, facing: Dir) -> Pos {
+    let gauge = state().lock().ok().and_then(|st| st.gauges.all.linked_to(link).next().map(|(at, _)| at.pos));
+    gauge.unwrap_or_else(|| add(link, facing.opposite().vector()))
+}
+
 /// `None` when it points nowhere.
 pub fn settings(host: &dyn Host, level: LevelRef, pos: Pos) -> Option<Settings> {
     let there = |pos| block_string(host, level, pos).unwrap_or_default();
@@ -1067,7 +1097,7 @@ pub fn settings(host: &dyn Host, level: LevelRef, pos: Pos) -> Option<Settings> 
     if offset == [0; 3] {
         return None;
     }
-    let source_pos = add(pos, facing_of(&there(pos)).opposite().vector());
+    let source_pos = source_of(pos, facing_of(&there(pos)));
     let target_pos = add(pos, offset);
     let (source_state, target_state) = (there(source_pos), there(target_pos));
     let config = child(&data, "Source").cloned().unwrap_or_default();
@@ -1088,7 +1118,7 @@ fn transfer(host: &mut dyn ServerHost, level: LevelRef, link: Pos, along: Dir, s
     let (Some(source), Some(target)) = (set.source, set.target) else { return false };
     let (rows, columns) = target.size(&*host, level, set.target_pos);
     let page = Page { source, target, config: &set.config, rows, columns };
-    let found = gather(host, level, set.source_pos, along, &page);
+    let found = gather(host, level, link, set.source_pos, along, &page);
     let by = Writer { link, target: set.target_pos, line: set.line.max(0) as usize };
     let lines = page.lines(&found);
     match target {
@@ -1220,7 +1250,7 @@ impl BlockEntityPart for LinkPart {
             crate::belt_hooks::set_state(host, level, pos, &with(&block, "powered", if powered { "true" } else { "false" }));
         }
         let along = facing.opposite();
-        let source_pos = add(pos, along.vector());
+        let source_pos = source_of(pos, facing);
         let source_state = block_string(&*host, level, source_pos).unwrap_or_default();
         let mut config = child(&data, "Source").cloned().unwrap_or_default();
         let source = Source::chosen(&config, &source_state);
@@ -1242,8 +1272,11 @@ impl BlockEntityPart for LinkPart {
             }
             timer.refresh += 1;
             let passed = state().lock().ok().and_then(|st| st.tunnels.get(source_pos).map(|t| t.passed));
-            let seen = tells(host, level, source, source_pos, &source_state);
-            let told = timer.seen.is_some() && seen != timer.seen;
+            let seen = tells(host, level, source, pos, source_pos, &source_state);
+            // Connecting a gauge, or loading one, tells the link too, even one with a signal.
+            let gauge = source == Source::GaugeStatus;
+            let told = (gauge || timer.seen.is_some()) && seen != timer.seen;
+            send |= gauge && told;
             timer.seen = seen;
             let due = !powered && (told || timer.refresh >= source.every());
             if timer.refresh >= source.every() {
@@ -1302,10 +1335,16 @@ impl BlockEntityPart for LinkPart {
 }
 
 /// What makes a source call `notifyGatherers` when it changes, and a target its links.
-fn tells(host: &dyn ServerHost, level: LevelRef, source: Source, pos: Pos, state: &str) -> Option<String> {
+fn tells(host: &dyn ServerHost, level: LevelRef, source: Source, link: Pos, pos: Pos, state: &str) -> Option<String> {
     match source {
         Source::NixieTube => host.block_entity(level, pos)?.data(host).map(|d| crate::nixie::full_text(&d)),
         Source::RedstonePower => prop(state, "power").map(str::to_owned),
+        // `notifyRedstoneOutputs`
+        Source::GaugeStatus => {
+            let st = crate::state().lock().ok()?;
+            let gauges = st.gauges.all.linked_to(link).map(|(at, g)| (at, g.satisfied, g.count, g.up_to));
+            Some(format!("{:?}", gauges.collect::<Vec<_>>()))
+        }
         Source::FillLevel => match &redstone().watchers.get(&pos)?.kind {
             Kind::Threshold(t) => Some(t.level.to_string()),
             Kind::Smart(_) | Kind::Hatch => None,

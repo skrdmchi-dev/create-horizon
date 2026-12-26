@@ -3,8 +3,8 @@ use mod_api::{Compound, Host, ItemStack, Tag};
 
 use crate::belt_hooks::{to_item, to_stack};
 use crate::engine::transport::Stack;
-use crate::stock::OrderData;
-use crate::persistence::{child, children, get, int, list, put, put_bool, put_int, put_text, text};
+use crate::stock::{Context, Craft, OrderData};
+use crate::persistence::{child, children, flag, get, int, list, put, put_bool, put_int, put_text, text};
 
 pub const CONTENTS: &str = "create:package_contents";
 pub const ADDRESS: &str = "create:package_address";
@@ -114,8 +114,8 @@ pub fn ordered(host: &dyn Host, package: &ItemStack, data: &OrderData<ItemStack>
     put_bool(&mut order, "is_final_link", data.final_link);
     put_int(&mut order, "fragment_index", data.fragment);
     put_bool(&mut order, "is_final", data.last);
-    if let Some(items) = &data.context {
-        let entries = items.iter().filter_map(|stack| {
+    if let Some(whole) = &data.context {
+        let entries = whole.items.iter().filter_map(|stack| {
             let mut entry = Compound::new();
             put(&mut entry, "item_stack", Tag::Compound(stack.payload.to_saved_nbt(host)?));
             put_int(&mut entry, "count", stack.count as i32);
@@ -125,7 +125,22 @@ pub fn ordered(host: &dyn Host, package: &ItemStack, data: &OrderData<ItemStack>
         put(&mut stacks, "entries", list(entries));
         let mut context = Compound::new();
         put(&mut context, "ordered_stacks", Tag::Compound(stacks));
-        put(&mut context, "ordered_crafts", Tag::List(Vec::new()));
+        let crafts = whole.crafts.iter().map(|craft| {
+            let pattern = craft.pattern.iter().filter_map(|item| {
+                let mut entry = Compound::new();
+                let item = item.as_ref().map_or_else(|| Some(Compound::new()), |i| i.to_saved_nbt(host));
+                put(&mut entry, "item_stack", Tag::Compound(item?));
+                put_int(&mut entry, "count", 1);
+                Some(entry)
+            });
+            let mut stacks = Compound::new();
+            put(&mut stacks, "entries", list(pattern));
+            let mut saved = Compound::new();
+            put(&mut saved, "pattern", Tag::Compound(stacks));
+            put_int(&mut saved, "count", craft.count as i32);
+            saved
+        });
+        put(&mut context, "ordered_crafts", list(crafts));
         put(&mut order, "order_context", Tag::Compound(context));
     }
     let mut saved = package.to_saved_nbt(host)?;
@@ -133,6 +148,42 @@ pub fn ordered(host: &dyn Host, package: &ItemStack, data: &OrderData<ItemStack>
     put(&mut components, ORDER, Tag::Compound(order));
     put(&mut saved, "components", Tag::Compound(components));
     ItemStack::from_saved_nbt(host, &saved)
+}
+
+/// `getCraftingInformation`: what goes into each crafter, when the order is one recipe.
+pub fn crafting(host: &dyn Host, package: &ItemStack) -> Option<Vec<Option<ItemStack>>> {
+    let mut crafts = order(host, package)?.context?.crafts;
+    crafts.pop().filter(|_| crafts.is_empty()).map(|craft| craft.pattern)
+}
+
+/// `PACKAGE_ORDER_DATA`: what `ordered` wrote.
+pub fn order(host: &dyn Host, package: &ItemStack) -> Option<OrderData<ItemStack>> {
+    let components = components(host, package)?;
+    let data = child(&components, ORDER)?;
+    let item = |c| to_stack(host, &ItemStack::from_saved_nbt(host, child(c, "item_stack")?)?).filter(|s| s.count > 0);
+    let amount = |c| int(c, "count").unwrap_or(1).max(0) as u32;
+    let context = child(data, "order_context").map(|context| Context {
+        items: child(context, "ordered_stacks")
+            .into_iter()
+            .flat_map(|c| children(c, "entries"))
+            .filter_map(|c| Some(Stack { count: amount(c), ..item(c)? }))
+            .collect(),
+        crafts: children(context, "ordered_crafts")
+            .filter_map(|c| {
+                let pattern = children(child(c, "pattern")?, "entries").map(|c| item(c).map(|s| s.payload)).collect();
+                Some(Craft { pattern, count: amount(c) })
+            })
+            .collect(),
+    });
+    let number = |key| int(data, key).unwrap_or(0);
+    Some(OrderData {
+        order: int(data, "order_id")?,
+        link: number("link_index"),
+        final_link: flag(data, "is_final_link"),
+        fragment: number("fragment_index"),
+        last: flag(data, "is_final"),
+        context,
+    })
 }
 
 /// The words of a sign's line, saved as text or as a component.

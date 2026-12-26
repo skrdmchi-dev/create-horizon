@@ -52,6 +52,20 @@ impl<T: Clone + PartialEq> Summary<T> {
     }
 }
 
+/// `PackageOrderWithCrafts`, with no more than one recipe.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Context<T> {
+    pub items: Vec<Stack<T>>,
+    pub crafts: Vec<Craft<T>>,
+}
+
+/// `PackageOrderWithCrafts.CraftingEntry`: what goes into each crafter of a grid, and how often.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Craft<T> {
+    pub pattern: Vec<Option<T>>,
+    pub count: u32,
+}
+
 /// `PackagingRequest`
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request<T> {
@@ -63,7 +77,7 @@ pub struct Request<T> {
     pub fragment: i32,
     pub order: i32,
     /// The whole order, on the first package only.
-    pub context: Option<Vec<Stack<T>>>,
+    pub context: Option<Context<T>>,
 }
 
 /// `PackageItem.PackageOrderData`
@@ -74,7 +88,7 @@ pub struct OrderData<T> {
     pub final_link: bool,
     pub fragment: i32,
     pub last: bool,
-    pub context: Option<Vec<Stack<T>>>,
+    pub context: Option<Context<T>>,
 }
 
 /// A link that takes part in an order: the Packager behind it, and what that one can reach.
@@ -86,6 +100,7 @@ pub struct Source<P, T> {
 /// `findPackagersForRequest`. The sources come in the order of their links' priority.
 pub fn plan<P: Copy + PartialEq, T: Clone + PartialEq>(
     order: &[Stack<T>],
+    craft: &[Option<T>],
     sources: &[Source<P, T>],
     address: &str,
     id: i32,
@@ -97,7 +112,8 @@ pub fn plan<P: Copy + PartialEq, T: Clone + PartialEq>(
     let mut looks: Vec<usize> = Vec::new();
     let mut tracker = None;
     let mut used: Vec<usize> = Vec::new();
-    let mut context = Some(order.to_vec());
+    let crafts = (!craft.is_empty()).then(|| Craft { pattern: craft.to_vec(), count: 1 });
+    let mut context = Some(Context { items: order.to_vec(), crafts: crafts.into_iter().collect() });
     for (i, entry) in stacks.iter().enumerate() {
         let mut remaining = entry.count;
         for (index, source) in sources.iter().enumerate() {
@@ -298,11 +314,11 @@ mod tests {
     #[test]
     fn an_order_is_split_between_links() {
         let sources = [source(1, &[some("iron", 40)]), source(2, &[some("iron", 100), some("gold", 5)])];
-        let plan = plan(&[some("iron", 60), some("gold", 9)], &sources, "Base", 7);
+        let plan = plan(&[some("iron", 60), some("gold", 9)], &[], &sources, "Base", 7);
         assert_eq!(plan.len(), 2);
         let (first, second) = (&plan[0].1, &plan[1].1);
         assert_eq!((first[0].item.count, first[0].link, first[0].final_link), (40, 0, false));
-        assert_eq!(first[0].context.as_ref().map(Vec::len), Some(2));
+        assert_eq!(first[0].context.as_ref().map(|c| c.items.len()), Some(2));
         assert_eq!(second.iter().map(|r| (r.item.count, r.link)).collect::<Vec<_>>(), [(20, 1), (5, 1)]);
         assert!(second.iter().all(|r| r.context.is_none() && r.address == "Base" && r.order == 7));
     }
@@ -310,19 +326,19 @@ mod tests {
     #[test]
     fn the_last_link_knows_it_is_last() {
         let sources = [source(1, &[some("iron", 40)]), source(2, &[some("iron", 100)])];
-        let plan = plan(&[some("iron", 60)], &sources, "", 7);
+        let plan = plan(&[some("iron", 60)], &[], &sources, "", 7);
         assert_eq!(plan.iter().map(|p| p.1[0].final_link).collect::<Vec<_>>(), [false, true]);
         let sources = [source(1, &[some("iron", 40), some("gold", 5)])];
-        let plan = super::plan(&[some("iron", 4), some("gold", 5)], &sources, "", 7);
+        let plan = super::plan(&[some("iron", 4), some("gold", 5)], &[], &sources, "", 7);
         assert!(plan[0].1.iter().all(|r| r.final_link && r.link == 0));
-        assert!(super::plan(&[some("dirt", 4)], &sources, "", 7).is_empty());
+        assert!(super::plan(&[some("dirt", 4)], &[], &sources, "", 7).is_empty());
     }
 
     #[test]
     fn a_big_order_takes_several_packages() {
         let mut chest = Chest(vec![some("iron", 64); 12]);
         let sources = [source(1, &chest.0)];
-        let mut queue: VecDeque<_> = plan(&[some("iron", 600)], &sources, "Base", 7).remove(0).1.into();
+        let mut queue: VecDeque<_> = plan(&[some("iron", 600)], &[], &sources, "Base", 7).remove(0).1.into();
         let total = |p: Packed<&str>| match p {
             Packed::Items(items) => items.iter().map(|i| i.count).sum::<u32>(),
             Packed::Package(_) => 0,
@@ -338,7 +354,7 @@ mod tests {
     fn a_mixed_order_shares_a_package() {
         let mut chest = Chest(vec![some("dirt", 9), some("gold", 30), some("iron", 64)]);
         let sources = [source(1, &chest.0)];
-        let mut queue: VecDeque<_> = plan(&[some("iron", 3), some("gold", 5)], &sources, "", 7).remove(0).1.into();
+        let mut queue: VecDeque<_> = plan(&[some("iron", 3), some("gold", 5)], &[], &sources, "", 7).remove(0).1.into();
         let (packed, _, data) = pack(&mut chest, kind, &mut queue).unwrap();
         assert_eq!(packed, Packed::Items(vec![some("iron", 3), some("gold", 5)]));
         assert!(data.last && queue.is_empty());
@@ -350,7 +366,7 @@ mod tests {
         let mut chest = Chest(vec![some("iron", 9), Stack { maximum: 1, ..some("shulker", 1) }]);
         let sources = [source(1, &chest.0)];
         let order = [some("iron", 3), Stack { maximum: 1, ..some("shulker", 1) }];
-        let mut queue: VecDeque<_> = plan(&order, &sources, "", 7).remove(0).1.into();
+        let mut queue: VecDeque<_> = plan(&order, &[], &sources, "", 7).remove(0).1.into();
         let (packed, _, data) = pack(&mut chest, kind, &mut queue).unwrap();
         assert_eq!((packed, data.last), (Packed::Items(vec![some("iron", 3)]), false));
         let (packed, _, data) = pack(&mut chest, kind, &mut queue).unwrap();
@@ -362,7 +378,7 @@ mod tests {
     fn what_is_gone_is_skipped() {
         let mut chest = Chest(vec![some("iron", 0)]);
         let sources = [source(1, &[some("iron", 5)])];
-        let mut queue: VecDeque<_> = plan(&[some("iron", 3)], &sources, "", 7).remove(0).1.into();
+        let mut queue: VecDeque<_> = plan(&[some("iron", 3)], &[], &sources, "", 7).remove(0).1.into();
         assert!(pack(&mut chest, kind, &mut queue).is_none() && queue.is_empty());
     }
 }

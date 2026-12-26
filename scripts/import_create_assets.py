@@ -672,6 +672,7 @@ def import_packages(source: str, create_assets: str) -> int:
                for p in glob.glob(os.path.join(main, "models", "item", "package", "*.json"))]
     copies.append((main, "models/item/package_transforms.json"))
     copies += [(main, f"models/block/packager/{n}.json") for n in ("tray", "hatch_open", "hatch_closed")]
+    copies.append((main, "models/block/repackager/tray.json"))
     copies += [(main, f"textures/block/{os.path.basename(p)}")
                for p in glob.glob(os.path.join(main, "textures", "block", "packager_*.png"))]
     items = [os.path.basename(p)[:-5] for p in glob.glob(os.path.join(made, "models", "item", "*_package*.json"))]
@@ -801,6 +802,64 @@ def import_frogport(source: str, create_assets: str) -> int:
         os.makedirs(os.path.dirname(target), exist_ok=True)
         shutil.copy(os.path.join(main, *name.split("/")), target)
     return len(copies)
+
+
+def import_gauge(source: str, create_assets: str) -> int:
+    """`--gauge <Create source>`: the panels, lights and arrows of a Factory Gauge, and its window."""
+    main = os.path.join(source, "src", "main", "resources", "assets", "create")
+    folder = os.path.join(main, "models", "block", "factory_gauge")
+    textures = ["", "_connections", "_connections_animated", "_dotted_connections", "_packager_mode"]
+    copies = [(f"textures/block/factory_panel{n}.png", None) for n in textures]
+    copies.append(("textures/block/factory_panel_connections_animated.png.mcmeta", None))
+    copies.append(("textures/gui/factory_gauge.png", "textures/gui/sprites/gui/factory_gauge.png"))
+    copies.append(("sounds/confirm_2.ogg", None))
+    for name, to in copies:
+        target = os.path.join(create_assets, *(to or name).split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copy(os.path.join(main, *name.split("/")), target)
+
+    def load(name):
+        with open(os.path.join(folder, *f"{name}.json".split("/"))) as f:
+            return json.load(f)
+
+    def inner(box):
+        """A box turned upside down shows its inner faces: the dial below the rim. The game refuses
+        such a box, so each face becomes a sheet that looks inwards."""
+        (x0, high, z0), (x1, low, z1) = box["from"], box["to"]
+        sheets = {
+            "north": ([x0, low, z0], [x1, high, z0], "south"),
+            "south": ([x0, low, z1], [x1, high, z1], "north"),
+            "west": ([x0, low, z0], [x0, high, z1], "east"),
+            "east": ([x1, low, z0], [x1, high, z1], "west"),
+            "up": ([x0, low, z0], [x1, low, z1], "up"),
+        }
+        return [{"from": a, "to": b, "faces": {to: box["faces"][side]}} for side, (a, b, to) in sheets.items()]
+
+    count = 0
+
+    def write(name, model):
+        nonlocal count
+        path = os.path.join(create_assets, "models", "block", "factory_gauge", *f"{name}.json".split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        elements = []
+        for box in model.get("elements", []):
+            elements += inner(box) if box["from"][1] > box["to"][1] else [box]
+        with open(path, "w") as f:
+            json.dump(model | {"render_type": "minecraft:cutout", "elements": elements}, f)
+        count += 1
+
+    for name in ("panel", "panel_with_bulb", "bulb_light", "bulb_red", "item"):
+        write(name, load(name))
+    for name in ("panel_restocker", "panel_restocker_with_bulb"):
+        write(name, load(name.replace("_restocker", "")) | {"textures": load(name)["textures"]})
+    for side in ("north", "east", "south", "west"):
+        for kind in ("arrow", "line", "dotted"):
+            model = load(f"connections/{kind}_{side}")
+            write(f"connections/{kind}_{side}", model)
+            if kind != "dotted":
+                moving = "create:block/factory_panel_connections_animated"
+                write(f"connections/{kind}_moving_{side}", model | {"textures": {"0": moving, "particle": moving}})
+    return len(copies) + count
 
 
 def import_tunnels(jar_path: str, create_assets: str) -> int:
@@ -1112,6 +1171,10 @@ def main():
     if "--frogport" in sys.argv[1:]:
         n = import_frogport(sys.argv[sys.argv.index("--frogport") + 1], os.path.join(repo_root, "assets", "create"))
         print(f"Wrote {n} Frogport files")
+        return
+    if "--gauge" in sys.argv[1:]:
+        n = import_gauge(sys.argv[sys.argv.index("--gauge") + 1], os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote {n} Factory Gauge files")
         return
     if "--packages" in sys.argv[1:]:
         n = import_packages(sys.argv[sys.argv.index("--packages") + 1], os.path.join(repo_root, "assets", "create"))

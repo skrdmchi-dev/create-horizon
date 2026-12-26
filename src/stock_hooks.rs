@@ -164,6 +164,11 @@ pub fn random_id() -> u128 {
 }
 
 impl Stock {
+    /// Counts the network again the next time.
+    pub fn forget(&mut self, freq: u128) {
+        self.summaries.remove(&freq);
+    }
+
     /// Follows the block at `pos`.
     pub fn set_state(&mut self, pos: Pos, now: Option<Block>) {
         if !matches!(now, Some(Block::Link(_)))
@@ -310,7 +315,7 @@ fn tuned(host: &dyn Host, stack: &ItemStack, freq: Option<u128>) -> Option<ItemS
 }
 
 pub fn is_linked_item(id: &str) -> bool {
-    matches!(id, LINK | TICKER | requester::ID)
+    matches!(id, LINK | TICKER | requester::ID | crate::gauge_hooks::ID)
 }
 
 pub fn colored(text: Text, color: &str) -> Text {
@@ -319,7 +324,7 @@ pub fn colored(text: Text, color: &str) -> Text {
     text.with_style(style)
 }
 
-fn tell(host: &mut dyn ServerHost, player: u128, key: &str, plain: &str, color: &str) {
+pub fn tell(host: &mut dyn ServerHost, player: u128, key: &str, plain: &str, color: &str) {
     let text = colored(Text::translate_with_fallback(format!("create.{key}"), plain, Vec::new()), color);
     if let Some(player) = host.player(player) {
         let _ = player.action_bar(host, text);
@@ -428,12 +433,7 @@ pub fn click_server(
             if !allowed {
                 tell(host, player, "logistically_linked.protected", "Logistics Network is Protected", "red");
             } else if click == Click::Tune {
-                let Some(who) = host.player(player) else { return };
-                let Some((slot, stack)) = hand_stack(&*host, who) else { return };
-                if let Some(stack) = tuned(&*host, &stack, Some(freq)) {
-                    let _ = who.set_inventory_slot(host, slot, Some(stack));
-                    tell(host, player, "logistically_linked.tuned", "Tuned to this network", "white");
-                }
+                tune(host, player, freq);
             } else if click == Click::Ticker && !kept {
                 let plain = "Seat a mob or blaze burner next to this block to use it";
                 tell(host, player, "stock_ticker.keeper_missing", plain, "white");
@@ -520,18 +520,19 @@ pub fn ticker_beside(stock: &Stock, burner: Pos) -> Option<Pos> {
 // ---------------------------------------------------------------------------------------------
 
 /// `getAvailableItems` of the Packager at `pos`, and where its inventory is.
-fn available(
+pub fn available(
     host: &mut dyn ServerHost,
     level: LevelRef,
     st: &mut CreateState,
     pos: Pos,
 ) -> Option<(Summary<ItemStack>, Option<Pos>)> {
-    let facing = st.storage.packagers.get(&pos)?.facing;
+    let facing = st.storage.packagers.get(&pos).filter(|p| !p.merges)?.facing;
     let CreateState { storage, belts, item_names, .. } = st;
     let mut summary = Summary::default();
     let Some(mut target) =
         Target::find(host, level, storage, Some(belts), item_names, 0, pos, facing).filter(|t| !t.is_packager())
     else {
+        crate::gauge_hooks::counted(st, pos, &summary);
         return Some((summary, None));
     };
     use crate::funnels::Slots;
@@ -541,6 +542,7 @@ fn available(
         }
     }
     let identity = target.identity();
+    crate::gauge_hooks::counted(st, pos, &summary);
     Some((summary, Some(identity)))
 }
 
@@ -552,11 +554,25 @@ pub fn fresh_summary(host: &mut dyn ServerHost, level: LevelRef, st: &mut Create
 
 /// `getSummaryOfNetwork`, not older than a second.
 pub fn summary(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, freq: u128) -> Summary<ItemStack> {
+    recount(host, level, st, freq);
+    st.stock.summaries.get(&freq).map(|s| s.1.clone()).unwrap_or_default()
+}
+
+/// How much of `item` that says there is.
+pub fn count_of(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, freq: u128, item: &ItemStack) -> u32 {
+    recount(host, level, st, freq);
+    st.stock.summaries.get(&freq).map_or(0, |s| s.1.count_of(item))
+}
+
+/// `getUnloadedLinkCount`
+pub fn any_unloaded(host: &dyn ServerHost, level: LevelRef, st: &CreateState, freq: u128) -> bool {
+    st.stock.links.iter().any(|(pos, l)| l.freq == freq && level.block_state(host, *pos).is_none())
+}
+
+fn recount(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, freq: u128) {
     let now = st.tick_counter;
-    if let Some((then, summary)) = st.stock.summaries.get(&freq)
-        && now.wrapping_sub(*then) < SUMMARY_TICKS
-    {
-        return summary.clone();
+    if st.stock.summaries.get(&freq).is_some_and(|(then, _)| now.wrapping_sub(*then) < SUMMARY_TICKS) {
+        return;
     }
     crate::ensure_item_cache(&*host, st);
     let mut all = Summary::default();
@@ -572,9 +588,11 @@ pub fn summary(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState,
     }
     let all = all.sorted();
     st.stock.summaries.retain(|_, s| now.wrapping_sub(s.0) < SUMMARY_TICKS);
-    st.stock.summaries.insert(freq, (now, all.clone()));
-    all
+    st.stock.summaries.insert(freq, (now, all));
 }
+
+/// What each Packager has to send.
+pub type Plan = Vec<(Pos, Vec<stock::Request<ItemStack>>)>;
 
 /// `broadcastPackageRequest`: whether it was carried out. Adds the links that answered to `flashes`.
 pub fn request(
@@ -590,11 +608,52 @@ pub fn request(
     if order.is_empty() {
         return false;
     }
+    let Some(plan) = plan(host, level, st, freq, (order, &[]), address, None, busy) else { return false };
+    send(host, level, st, plan, flashes);
+    true
+}
+
+/// `getStockOf`: what is anywhere but in the inventory `except`.
+pub fn elsewhere(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    st: &mut CreateState,
+    freq: u128,
+    item: &ItemStack,
+    except: Pos,
+) -> u32 {
+    let mut seen = vec![except];
+    let mut count = 0u32;
+    for packager in st.stock.packagers(freq) {
+        let Some((found, inventory)) = available(host, level, st, packager) else { continue };
+        if inventory.is_none_or(|i| !seen.contains(&i)) {
+            count = count.saturating_add(found.count_of(item));
+        }
+        seen.extend(inventory);
+    }
+    count
+}
+
+/// `findPackagersForRequest`, or None when one of them has `busy` packages waiting.
+#[allow(clippy::too_many_arguments)]
+pub fn plan(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    st: &mut CreateState,
+    freq: u128,
+    (order, craft): (&[Stack<ItemStack>], &[Option<ItemStack>]),
+    address: &str,
+    except: Option<Pos>,
+    busy: usize,
+) -> Option<Plan> {
     crate::ensure_item_cache(&*host, st);
     // One link for each inventory, picked at random.
     let mut groups: Vec<(Option<Pos>, Vec<Source<Pos, ItemStack>>)> = Vec::new();
     for packager in st.stock.packagers(freq) {
         let Some((stock, inventory)) = available(host, level, st, packager) else { continue };
+        if inventory.is_some() && inventory == except {
+            continue;
+        }
         let source = Source { packager, stock };
         match groups.iter_mut().find(|g| inventory.is_some() && g.0 == inventory) {
             Some(group) => group.1.push(source),
@@ -608,10 +667,13 @@ pub fn request(
             group.swap_remove(n)
         })
         .collect();
-    let plan = stock::plan(order, &sources, address, random_id() as i32);
-    if plan.iter().any(|(p, _)| st.storage.packagers.get(p).is_none_or(|p| p.queue.len() >= busy)) {
-        return false;
-    }
+    let plan = stock::plan(order, craft, &sources, address, random_id() as i32);
+    let full = |p: &Pos| st.storage.packagers.get(p).is_none_or(|p| p.queue.len() >= busy);
+    (!plan.iter().any(|(p, _)| full(p))).then_some(plan)
+}
+
+/// `performPackageRequests`
+pub fn send(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, plan: Plan, flashes: &mut Vec<Pos>) {
     for (packager, requests) in plan {
         flashes.extend(st.stock.link_on(packager));
         let mut queue = requests.into();
@@ -621,7 +683,25 @@ pub fn request(
             }
         }
     }
-    true
+}
+
+/// Lets the links that sent something shine and ring.
+pub fn flash(st: &mut CreateState, flashes: Vec<Pos>, sounds: &mut Vec<(Pos, &'static str, f32, f32)>) {
+    for pos in flashes {
+        let (volume, pitch) = if st.stock.links.contains_key(&pos) { (0.75, 1.25) } else { (1.0, 1.0) };
+        sounds.push((pos, "create:stock_link", volume, pitch));
+        st.stock.flash(pos);
+    }
+}
+
+/// Gives what a player holds the network `freq`.
+pub fn tune(host: &mut dyn ServerHost, player: u128, freq: u128) {
+    let Some(who) = host.player(player) else { return };
+    let Some((slot, stack)) = hand_stack(&*host, who) else { return };
+    if let Some(stack) = tuned(&*host, &stack, Some(freq)) {
+        let _ = who.set_inventory_slot(host, slot, Some(stack));
+        tell(host, player, "logistically_linked.tuned", "Tuned to this network", "white");
+    }
 }
 
 #[derive(Default)]
@@ -698,11 +778,7 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, wr
         }
     }
     requester::tick(host, level, st, &mut writes.requesters, &mut flashes);
-    for pos in flashes {
-        let (volume, pitch) = if st.stock.links.contains_key(&pos) { (0.75, 1.25) } else { (1.0, 1.0) };
-        writes.sounds.push((pos, "create:stock_link", volume, pitch));
-        st.stock.flash(pos);
-    }
+    flash(st, flashes, &mut writes.sounds);
 }
 
 pub fn apply_writes(host: &mut dyn ServerHost, level: LevelRef, writes: StockWrites) {

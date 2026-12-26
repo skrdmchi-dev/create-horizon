@@ -438,6 +438,9 @@ def import_shapes(blocks):
         block = blocks[name]
         block["shapes"] = shape_table(block, *outline)
         block["collision_shapes"] = shape_table(block, *collision)
+        if name == "factory_gauge":
+            # Until its block entity tells which of its four gauges are there.
+            block["shapes_from_block_entity"] = True
         changed += save(path, block)
     print(f"shapes: {changed} of {len(SHAPES)} blocks changed")
 

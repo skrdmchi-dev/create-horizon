@@ -172,5 +172,6 @@
   },
   "collision_shapes": {
     "default": []
-  }
+  },
+  "shapes_from_block_entity": true
 }

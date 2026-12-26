@@ -18,6 +18,8 @@ pub struct Packager<T> {
     /// Away from the inventory it works on.
     pub facing: Dir,
     pub powered: bool,
+    /// A Re-Packager: `RepackagerBlockEntity`.
+    pub merges: bool,
     /// `redstonePowered`: still packing because of a signal.
     pub active: bool,
     pub held: Option<Stack<T>>,
@@ -45,6 +47,7 @@ impl<T: Clone> Packager<T> {
         Self {
             facing,
             powered,
+            merges: false,
             active: powered,
             held: None,
             queue: VecDeque::new(),
@@ -251,6 +254,28 @@ pub fn fits<T: Clone + PartialEq>(inventory: &mut impl Slots<T>, mut items: Vec<
     items.iter().all(|i| i.count == 0)
 }
 
+/// `CrafterUnpackingHandler`: one item for each crafter, where the order wants it.
+pub fn lay_out<T: Clone + PartialEq>(
+    inventory: &mut impl Slots<T>,
+    mut items: Vec<Stack<T>>,
+    pattern: &[Option<T>],
+    simulate: bool,
+) -> bool {
+    for (slot, wanted) in pattern.iter().enumerate().take(inventory.slots()) {
+        let Some(wanted) = wanted else { continue };
+        if inventory.stack(slot).is_some_and(|s| s.count > 0) {
+            continue;
+        }
+        for item in items.iter_mut().filter(|i| i.count > 0 && i.payload == *wanted) {
+            if inventory.put(slot, &Stack { count: 1, ..item.clone() }, simulate) > 0 {
+                item.count -= 1;
+                break;
+            }
+        }
+    }
+    items.iter().all(|i| i.count == 0)
+}
+
 /// `ItemHandlerHelper.insertItemStacked` for each item.
 pub fn unload<T: Clone + PartialEq>(inventory: &mut impl Slots<T>, items: Vec<Stack<T>>) {
     for mut item in items {
@@ -342,6 +367,17 @@ mod tests {
         let mut chest = Chest(vec![some("box", 1), some("dirt", 5)]);
         assert_eq!(pack(&mut chest, kind), Some(Packed::Package(some("box", 1).unwrap())));
         assert_eq!(chest.0, [None, some("dirt", 5)]);
+    }
+
+    #[test]
+    fn recipes_go_where_they_belong() {
+        let some = |payload, count| Stack { payload, count, maximum: 64 };
+        let mut grid = Chest(vec![None; 4]);
+        let pattern = [Some("stick"), None, Some("iron"), Some("iron")];
+        assert!(!lay_out(&mut grid, vec![some("iron", 3), some("stick", 1)], &pattern, true));
+        assert!(lay_out(&mut grid, vec![some("iron", 2), some("stick", 1)], &pattern, false));
+        let there: Vec<_> = grid.0.iter().map(|s| s.as_ref().map(|s| s.payload)).collect();
+        assert_eq!(there, pattern);
     }
 
     #[test]

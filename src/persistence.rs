@@ -41,6 +41,7 @@ use crate::engine::contraption::{QuarterTurn, glue::Volume};
 use crate::contraptions::{Body, Held, Owner};
 use crate::engine::contraption::windmill::Windmill;
 use crate::windmills::Bearing;
+use crate::gauges::{At, Connection, Gauge, Promises, Slot};
 use crate::stock_hooks::{Network, id_tag, read_id};
 use crate::CreateState;
 
@@ -366,6 +367,115 @@ fn read_frogport(items: &impl Items<ItemStack>, c: &Compound) -> crate::frogport
 type Conveyor = crate::chain_conveyor::Conveyor<Stack<ItemStack>>;
 
 /// `ChainConveyorBlockEntity.write`
+fn write_promises(items: &impl Items<ItemStack>, promises: &Promises<ItemStack>) -> Tag {
+    list(promises.0.iter().filter_map(|(stack, age)| {
+        let mut c = write_stack(items, stack)?;
+        put_int(&mut c, "TicksExisted", *age);
+        Some(c)
+    }))
+}
+
+fn read_promises(items: &impl Items<ItemStack>, c: &Compound, key: &str) -> Promises<ItemStack> {
+    let one = |c| Some((read_stack(items, c)?, int(c, "TicksExisted").unwrap_or(0)));
+    Promises(children(c, key).filter_map(one).collect())
+}
+
+/// `FactoryPanelPosition`, from the block the gauge is on.
+fn write_at(c: &mut Compound, pos: Pos, at: At) {
+    put(c, "Offset", Tag::IntArray((0..3).map(|i| at.pos[i] - pos[i]).collect()));
+    put_int(c, "Slot", at.slot as i32);
+}
+
+fn read_at(c: &Compound, pos: Pos) -> Option<At> {
+    let Some(Tag::IntArray(offset)) = get(c, "Offset") else { return None };
+    let offset = <Pos>::try_from(offset.to_vec()).ok()?;
+    let slot = usize::try_from(int(c, "Slot")?).ok()?;
+    Some(At { pos: crate::tunnels::add(pos, offset), slot: *Slot::ALL.get(slot)? })
+}
+
+fn write_connection(c: &mut Compound, connection: &Connection) {
+    put_int(c, "Amount", connection.amount as i32);
+    put_int(c, "ArrowBending", connection.bend);
+}
+
+fn read_connection(c: &Compound) -> Connection {
+    Connection::new(count(c, "Amount").unwrap_or(1), int(c, "ArrowBending").unwrap_or(-1))
+}
+
+/// `FactoryPanelBehaviour.write`
+fn write_gauge(items: &impl Items<ItemStack>, pos: Pos, gauge: &Gauge<ItemStack>) -> Compound {
+    let mut c = Compound::new();
+    if let Some(filter) = gauge.filter.as_ref().and_then(|f| items.write(f)) {
+        put(&mut c, "Filter", Tag::Compound(filter));
+    }
+    for (key, value) in [
+        ("FilterAmount", gauge.count as i32),
+        ("Timer", gauge.timer),
+        ("LastLevel", gauge.in_storage as i32),
+        ("LastPromised", gauge.promised as i32),
+        ("RecipeOutput", gauge.output as i32),
+        ("PromiseClearingInterval", gauge.expiry),
+    ] {
+        put_int(&mut c, key, value);
+    }
+    for (key, value) in [
+        ("UpTo", gauge.up_to),
+        ("Satisfied", gauge.satisfied),
+        ("PromisedSatisfied", gauge.promised_satisfied),
+        ("Waiting", gauge.waiting),
+        ("RedstonePowered", gauge.powered),
+    ] {
+        put_bool(&mut c, key, value);
+    }
+    put_text(&mut c, "RecipeAddress", &gauge.address);
+    put(&mut c, "Freq", id_tag(gauge.network));
+    let one = |at: &At| {
+        let mut c = Compound::new();
+        write_at(&mut c, pos, *at);
+        c
+    };
+    put(&mut c, "Targeting", list(gauge.targeting.iter().map(one)));
+    put(&mut c, "TargetedBy", list(gauge.inputs.iter().map(|(at, connection)| {
+        let mut c = one(at);
+        write_connection(&mut c, connection);
+        c
+    })));
+    put(&mut c, "TargetedByLinks", list(gauge.links.iter().map(|(link, (slot, connection))| {
+        let mut c = one(&At { pos: *link, slot: *slot });
+        write_connection(&mut c, connection);
+        c
+    })));
+    put(&mut c, "Craft", list(gauge.arrangement.iter().map(|item| {
+        item.as_ref().and_then(|i| items.write(i)).unwrap_or_default()
+    })));
+    put(&mut c, "Promises", write_promises(items, &gauge.promises));
+    c
+}
+
+fn read_gauge(items: &impl Items<ItemStack>, pos: Pos, c: &Compound) -> Option<Gauge<ItemStack>> {
+    let mut gauge = Gauge::new(read_id(c, "Freq")?);
+    gauge.filter = child(c, "Filter").and_then(|f| items.read(f));
+    gauge.count = count(c, "FilterAmount").unwrap_or(0);
+    gauge.timer = int(c, "Timer").unwrap_or(0);
+    gauge.in_storage = count(c, "LastLevel").unwrap_or(0);
+    gauge.promised = count(c, "LastPromised").unwrap_or(0);
+    gauge.output = count(c, "RecipeOutput").unwrap_or(1);
+    gauge.expiry = int(c, "PromiseClearingInterval").unwrap_or(-1);
+    gauge.up_to = flag(c, "UpTo");
+    gauge.satisfied = flag(c, "Satisfied");
+    gauge.promised_satisfied = flag(c, "PromisedSatisfied");
+    gauge.waiting = flag(c, "Waiting");
+    gauge.powered = flag(c, "RedstonePowered");
+    gauge.address = text(c, "RecipeAddress").unwrap_or_default();
+    gauge.targeting = children(c, "Targeting").filter_map(|c| read_at(c, pos)).collect();
+    gauge.inputs = children(c, "TargetedBy").filter_map(|c| Some((read_at(c, pos)?, read_connection(c)))).collect();
+    let link = |c| read_at(c, pos).map(|at| (at.pos, (at.slot, read_connection(c))));
+    gauge.links = children(c, "TargetedByLinks").filter_map(link).collect();
+    gauge.arrangement = children(c, "Craft").map(|c| items.read(c)).collect();
+    gauge.promises = read_promises(items, c, "Promises");
+    Some(gauge)
+}
+
 fn write_conveyor(items: &impl Items<ItemStack>, conveyor: &Conveyor) -> Compound {
     let packages = |all: &[crate::chain_conveyor::Package<Stack<ItemStack>>]| {
         list(all.iter().filter_map(|p| {
@@ -1766,7 +1876,21 @@ fn machines(host: &dyn Host, st: &CreateState) -> (BTreeMap<Pos, Compound>, Hash
             }
         }
         put_bool(&mut c, "Locked", network.locked);
+        // One link keeps what is promised to the whole network.
+        let first = st.stock.links.iter().filter(|l| l.1.freq == link.freq).map(|l| *l.0).min();
+        if let Some(promises) = st.gauges.promises.get(&link.freq).filter(|_| first == Some(pos)) {
+            put(&mut c, "Promises", write_promises(&host, promises));
+        }
         add(pos, "StockLink", c);
+    }
+    for (&pos, block) in &st.gauges.all.0 {
+        blocks.insert(pos);
+        let mut c = Compound::new();
+        put_bool(&mut c, "Restocker", block.restocker);
+        for (slot, gauge) in block.active() {
+            put(&mut c, slot.name(), Tag::Compound(write_gauge(&host, pos, gauge)));
+        }
+        add(pos, "FactoryGauge", c);
     }
     for (&pos, port) in &storage.frogports.0 {
         blocks.insert(pos);
@@ -2167,6 +2291,18 @@ pub fn restore_ghost(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, 
             if let Some((c, freq)) = child(c, "StockLink").and_then(|c| Some((c, read_id(c, "Freq")?))) {
                 let network = Network { owner: read_id(c, "Owner"), locked: flag(c, "Locked") };
                 st.stock.restore_link(pos, freq, read_id(c, "PlacedBy"), network);
+                let promises = read_promises(&host, c, "Promises");
+                if !promises.0.is_empty() {
+                    st.gauges.promises.entry(freq).or_insert(promises);
+                }
+            }
+        }
+        crate::gauge_hooks::ID => {
+            if let (Some(c), Some(block)) = (child(c, "FactoryGauge"), st.gauges.all.0.get_mut(&pos)) {
+                block.restocker = flag(c, "Restocker");
+                for slot in Slot::ALL {
+                    block.panels[slot as usize] = child(c, slot.name()).and_then(|c| read_gauge(&host, pos, c));
+                }
             }
         }
         crate::requester::ID => {
@@ -2198,7 +2334,7 @@ pub fn restore_ghost(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, 
                 crate::conveyor_hooks::restore(st, pos, conveyor);
             }
         }
-        crate::packager::ID => {
+        crate::packager::ID | crate::repackager::ID => {
             if let (Some(saved), Some(packager)) = (child(c, "Packager"), st.storage.packagers.get_mut(&pos)) {
                 read_packager(&host, saved, packager);
             }

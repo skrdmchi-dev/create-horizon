@@ -417,7 +417,7 @@ pub const ITEMS: &[(&str, &str, u32, [u8; 3], u8)] = &[
     ("create:exposed_copper_tile_stairs", "create:item/exposed_copper_tile_stairs", 0xFFFFFFFF, [0, 1, 2], 4),
     ("create:exposed_copper_tiles", "create:item/exposed_copper_tiles", 0xFFFFFFFF, [0, 1, 2], 4),
     ("create:extendo_grip", "create:item/extendo_grip", 0xFFFFFFFF, [27, 28, 29], 0),
-    ("create:factory_gauge", "create:item_3d/create/factory_gauge", 0xFFFFFFFF, [30, 31, 32], 4),
+    ("create:factory_gauge", "create:item/factory_gauge", 0xFFFFFFFF, [30, 31, 32], 4),
     ("create:filter", "create:item_3d/create/filter", 0xFFFFFFFF, [3, 4, 5], 1),
     ("create:fluid_pipe", "create:item/fluid_pipe", 0xFFFFFFFF, [6, 1, 2], 4),
     ("create:fluid_tank", "create:item/fluid_tank", 0xFFFFFFFF, [0, 1, 2], 4),

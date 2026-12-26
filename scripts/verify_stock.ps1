@@ -5,13 +5,13 @@
 param(
     [Parameter(Mandatory)][string]$Build,
     [string]$Tag = "after",
-    [ValidateSet("", "order", "links", "request")][string]$Part = "",
+    [ValidateSet("", "order", "links", "request", "restock", "recipe", "merge")][string]$Part = "",
     [string]$Version = "nightly-2026-12-20-c666da0"
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "stock-verify\$Tag"
-$parts = "order", "links", "request"
+$parts = "order", "links", "request", "restock", "recipe", "merge"
 if (-not $Part) {
     $children = foreach ($p in $parts) {
         Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $Build -Tag $Tag -Part $p"
@@ -216,6 +216,94 @@ try {
         Do-Ctl command "item replace block 2 120 2 container.1 with minecraft:air"; Do-Ctl wait 5; Do-Ctl setblock 5 120 7 minecraft:redstone_block; Do-Ctl wait 3; Shot "07_denied"; Do-Ctl wait 25
         State "no comparator without success" "powered=false" 7 120 7; Holds "nothing was taken" '"count":55' 2 120 2
         Do-Ctl setblock 5 120 7 minecraft:air; Restart; Do-Ctl select 9; Stand 6.0 120 9.5; Click 6.5 120.6 7.9; Do-Ctl wait 10; Shot "08_after_restart"
+    }
+    function Sneak($on) { Do-Ctl key shift $(if ($on) { "down" } else { "up" }); Do-Ctl wait 3 }
+    # Factory Gauges. Their windows are centred; a part of one is at $x, $y from its corner.
+    function Screen-Size { Add-Type -AssemblyName System.Drawing; $p = [System.Drawing.Image]::FromFile("$out\00_size.png"); $script:w = [int][math]::Ceiling($p.Width / 2); $script:h = [int][math]::Ceiling($p.Height / 2); $p.Dispose() }
+    function Part-At($tall, $x, $y) { @(([math]::Floor(($w - 200) / 2) + $x), ([math]::Floor(($h - $tall) / 2) + $y)) }
+    function Press($tall, $x, $y) { $at = Part-At $tall $x $y; Do-Ctl click-at $at[0] $at[1]; Do-Ctl wait 3 }
+    # Holds the value box and leaves the board on an amount, moved there by the wheel.
+    function Amount($x, $y, $z, $notches, $shot) {
+        Do-Ctl look-at $x $y $z; Start-Sleep -Milliseconds 300; Do-Ctl mouse right down; Do-Ctl wait 12
+        # `ValueSettingsScreen`: the label is 33 wide, the bar 247.
+        $at = [math]::Floor(($w - 304) / 2) + 33 + 18 + [math]::Floor(($notches - 1) / 10) * 4 + $notches * 2 + 6; $row = [math]::Floor(($h - 22) / 2) + 5
+        Shot $shot; Do-Ctl drag-at right ($w / 2) ($h / 2) $at $row; Do-Ctl mouse right up; Do-Ctl wait 8
+    }
+    if ($Part -eq "restock") {
+        Store 2 2 @("minecraft:wheat 64"); Store 5 2 @("minecraft:apple 3")
+        Hold "create:factory_gauge" 3; Stand 4.0 121 5.0; Shot "00_size"; Screen-Size
+        Aim 5 121 2 south; Says "it wants to be tuned" "[Tt]une to a stock link"; State "it does not stand" "air" 5 121 3
+        Hold "create:stock_link" 1; Aim 2 121 2 south; Hold "create:factory_gauge" 3; Aim 2 121 3 south; Says "the gauge is tuned" "[Tt]uned to this network"
+        # At the lower left of the Packager, then a second one beside it, taken off again.
+        Click 5.25 121.25 3.0; State "it hangs on the Packager" "factory_gauge\[face=wall,facing=south" 5 121 3
+        Do-Ctl look-at 5.25 121.25 3.0; Do-Ctl wait 4; Shot "01_first"
+        Click 5.75 121.75 3.0; Do-Ctl wait 4; Shot "02_second"; Do-Ctl mouse left click; Do-Ctl wait 6; State "one is still there" "factory_gauge" 5 121 3; Shot "03_one_left"
+        Hold "minecraft:wheat" 1; Click 5.25 121.25 3.1; Do-Ctl wait 4; Shot "04_item"
+        Do-Ctl command "clear @s"; Amount 5.25 121.25 3.1 20 "05_amount"; Shot "06_no_address"
+        Click 5.25 121.25 3.1; Do-Ctl wait 6; Shot "07_window"; Press 104 60 57; Do-Ctl type "Shop"; Do-Ctl wait 3; Shot "08_named"; Press 104 175 88; Do-Ctl wait 4
+        Do-Ctl look-at 5.25 121.25 3.1; foreach ($n in 1..4) { Do-Ctl wait 25; Shot "09_asks_$n" }
+        Holds "twenty wheat left the first barrel" '"count":44' 2 120 2
+        # Carried over by hand: the promise is kept and the gauge has enough.
+        Click 2.5 122.0 2.5; Do-Ctl wait 4; $held = (Ctl inventory).Trim(); Note ("{0} the package is for Shop" -f $(if ($held -match 'package_address[^,}]*Shop' -and $held -match 'count:20,id:\\"minecraft:wheat') { "PASS" } else { "FAIL" })); Add-Content $log $held
+        Click 5.5 122.0 2.5; Do-Ctl wait 40; Holds "the wheat arrived" '"count":20,"item":"minecraft:wheat"' 5 120 2
+        Do-Ctl look-at 5.25 121.25 3.1; Do-Ctl wait 30; Shot "10_enough"; Holds "it asks no more" '"count":44' 2 120 2
+        Restart; Stand 4.0 121 5.0; Do-Ctl look-at 5.25 121.25 3.1; Do-Ctl wait 45; Shot "11_after_restart"; Holds "still nothing more" '"count":44' 2 120 2
+        # Some is taken out: it asks again.
+        Do-Ctl command "item replace block 5 120 2 container.1 with minecraft:air"; Do-Ctl command "item replace block 5 120 2 container.0 with minecraft:air"; Do-Ctl wait 130; Holds "it asks again" '"count":24' 2 120 2
+        Hold "create:wrench" 1; Sneak $true; Do-Ctl wait 3; Click 5.25 121.25 3.1; Sneak $false; Do-Ctl wait 6; State "the wrench takes the last one" "air" 5 121 3
+    }
+    if ($Part -eq "recipe") {
+        Store 2 2 @("minecraft:wheat 64")
+        Do-Ctl fill 8 120 2 14 124 2 minecraft:smooth_stone
+        Hold "create:stock_link" 1; Stand 4.0 121 5.0; Shot "00_size"; Screen-Size; Aim 2 121 2 south
+        Hold "create:factory_gauge" 8; Aim 2 121 3 south; Stand 11.5 121 6.5
+        Click 9.25 121.25 3.0; Click 12.25 122.75 3.0; Click 12.25 121.25 3.0; State "they stand" "factory_gauge" 9 121 3
+        Do-Ctl setblock 14 123 3 "create:redstone_link[facing=south,powered=false,receiver=false]"; Do-Ctl wait 3
+        Hold "minecraft:wheat" 1; Click 9.25 121.25 3.1; Hold "minecraft:bread" 1; Click 12.25 122.75 3.1; Do-Ctl wait 3
+        Do-Ctl command "clear @s"; Amount 12.25 122.75 3.1 5 "01_amount"
+        # The first gauge makes bread out of the wheat of the second.
+        Click 12.25 122.75 3.1; Do-Ctl wait 6; Shot "02_window"; Press 160 40 56; Do-Ctl wait 6; Shot "03_connecting"; Click 9.25 121.25 3.1; Says "connected" "Now using"; Do-Ctl wait 4; Shot "04_connected"
+        Click 12.25 122.75 3.1; Do-Ctl wait 6; Press 160 40 56; Do-Ctl wait 4; Click 14.5 123.5 3.2; Says "the link too" "Gauge connected to"; Do-Ctl wait 6; Shot "05_link"
+        Hold "create:wrench" 1; Click 9.25 121.25 3.1; Says "the arrows bend" "Cycled arrow"; Do-Ctl wait 4; Shot "06_bent"; Do-Ctl command "clear @s"
+        Click 12.25 122.75 3.1; Do-Ctl wait 6; Press 160 40 36; Shot "07_crafting"; $at = Part-At 160 76 56; Do-Ctl mouse-move $at[0] $at[1]; Do-Ctl wait 3; Shot "08_tip"
+        Press 160 60 113; Do-Ctl type "Crafters"; Do-Ctl wait 3; Shot "09_named"; Press 160 175 144; Do-Ctl look-at 11.5 122.2 3.0; foreach ($n in 1..4) { Do-Ctl wait 6; Shot "10_asks_$n" }
+        Do-Ctl wait 100; Holds "three wheat were sent, a loaf at a time" '"count":(6[01]|5[0-9]|4[0-9])' 2 120 2
+        Stand 4.0 121 5.0; Click 2.5 122.0 2.5; Do-Ctl wait 4; $held = (Ctl inventory).Trim(); Note ("{0} the package knows the recipe" -f $(if ($held -match 'Crafters' -and $held -match 'ordered_crafts:\[\{') { "PASS" } else { "FAIL" })); Add-Content $log $held
+        State "the link is off" "powered=false" 14 123 3
+        Do-Ctl command "item replace block 2 120 2 container.5 with minecraft:bread 9"; Do-Ctl wait 40; State "enough bread powers the link" "powered=true" 14 123 3
+        Do-Ctl select 9; Stand 11.5 121 6.5; Do-Ctl look-at 11.5 122.2 3.0; Do-Ctl wait 4; Shot "11_enough"
+        # A Display Link beside them tells a sign how the bread is doing.
+        Do-Ctl setblock 11 120 4 "minecraft:oak_sign[rotation=0]"
+        Do-Ctl command "setblock 11 121 3 create:display_link[facing=south,powered=false]{TargetOffset:[I;0,-1,1],TargetLine:0,Source:{Id:'create:gauge_status'}}"; State "a Display Link beside the gauges" "display_link" 11 121 3; Do-Ctl wait 3
+        Click 12.25 122.75 3.1; Do-Ctl wait 6; Press 160 40 56; Do-Ctl wait 4; Click 11.5 121.5 3.3; Says "the Display Link too" "Gauge connected to"; Do-Ctl wait 10; Do-Ctl look-at 11.4 121.4 3.0; Do-Ctl wait 4; Shot "11_shown"; Do-Ctl command "item replace block 2 120 2 container.5 with minecraft:bread 1"; Do-Ctl wait 45; Shot "11_too_few"; Do-Ctl command "item replace block 2 120 2 container.5 with minecraft:bread 9"; Do-Ctl wait 40
+        Restart; Do-Ctl select 9; Stand 11.5 121 6.5; Do-Ctl look-at 12.25 122.75 3.1; Do-Ctl wait 40; Shot "12_after_restart"; State "the link stays on" "powered=true" 14 123 3
+        # Moved to another place on the wall.
+        Click 12.25 122.75 3.1; Do-Ctl wait 6; Press 160 40 76; Do-Ctl wait 3; Do-Ctl look-at 11.25 123.75 3.0; Do-Ctl wait 4; Shot "13_moving"; Do-Ctl mouse right click; Do-Ctl wait 6; State "it moved" "factory_gauge" 11 123 3; Shot "14_moved"
+        Has "the advancement" "entity @s[advancements={create:factory_gauge=true}]"
+    }
+    if ($Part -eq "merge") {
+        # An order from two barrels comes in two packages: a Re-Packager makes one of them.
+        Store 2 2 @("minecraft:wheat 64"); Store 5 2 @("minecraft:iron_ingot 40")
+        Do-Ctl setblock 11 120 2 "minecraft:barrel[facing=up]"
+        Hold "create:repackager" 1; Stand 11.5 121 5.0; Sneak $true; Aim 11 120 2 up; Sneak $false; State "it turns its back to the barrel" "repackager\[facing=up" 11 121 2
+        Hold "create:stock_link" 1; Aim 11 121 2 south; State "it takes no Stock Link" "air" 11 121 3
+        Stand 4.0 121 5.0; Aim 2 121 2 south; Aim 2 121 3 south; Aim 5 121 2 south
+        Hold "create:stock_ticker" 1; Aim 2 121 3 south; Stand 7.0 120 5.5; Aim 8 119 3 up; Do-Ctl setblock 9 120 3 "create:blaze_burner[blaze=smouldering,facing=south]"; Do-Ctl wait 10
+        Do-Ctl command "clear @s"; Do-Ctl select 1; Stand 8.5 120 6.5; Click 9.5 120.5 3.9; Do-Ctl wait 45; Shot "00_size"; Screen-Size
+        $rest = ($h - 10 - 116) % 20; $tall = [math]::Min($h - 10 - $rest, 456); $x = [math]::Floor(($w - 226) / 2); $y = [math]::Floor(($h - $tall) / 2)
+        foreach ($n in 0, 1, 1) { Do-Ctl click-at ($x + 24 + 20 * $n + 9) ($y + 46) }
+        Do-Ctl click-at ($x + 40) ($y + $tall - 31); Do-Ctl type "Main Base"; Do-Ctl wait 3; Shot "01_order"; Do-Ctl click-at ($x + 180) ($y + $tall - 30); Do-Ctl wait 40; Do-Ctl key esc tap; Do-Ctl wait 5
+        Stand 4.0 122 4.5; Click 2.5 122.0 2.5; Do-Ctl wait 4; Stand 11.5 121 5.0; Click 11.5 122.0 2.5; Do-Ctl wait 8; Shot "02_taken_in"; Do-Ctl wait 25; Holds "the first package went in whole" "_package" 11 120 2
+        Do-Ctl setblock 12 121 2 minecraft:redstone_block; Do-Ctl wait 40; Holds "it waits for the other" "_package" 11 120 2; Do-Ctl setblock 12 121 2 minecraft:air
+        Stand 4.0 122 4.5; Click 5.5 122.0 2.5; Do-Ctl wait 4; Stand 11.5 121 5.0; Click 11.5 122.0 2.5; Do-Ctl wait 60; Shot "03_both"
+        Do-Ctl setblock 12 121 2 minecraft:redstone_block; Do-Ctl wait 14; Shot "04_merging"; Do-Ctl wait 40; Holds "both were taken out" "^(?!.*_package)" 11 120 2; Shot "05_merged"
+        Click 11.5 122.0 2.5; Do-Ctl wait 4; $held = (Ctl inventory).Trim(); Add-Content $log $held
+        Note ("{0} one package has everything" -f $(if ($held -match 'package_address[^,}]*Main Base' -and $held -match 'count:1,id:\\"minecraft:wheat' -and $held -match 'count:2,id:\\"minecraft:iron_ingot') { "PASS" } else { "FAIL" }))
+        # One without an order goes on, with the address of the sign.
+        Do-Ctl command "clear @s"; Do-Ctl setblock 12 121 2 minecraft:air; Do-Ctl command "setblock 11 121 3 minecraft:oak_wall_sign[facing=south]{front_text:{messages:['Depot','','','']}}"
+        Do-Ctl command "item replace block 11 120 2 container.0 with create:cardboard_package_12x12[create:package_contents=[{slot:0,item:{id:'minecraft:apple',count:3}}]]"; Do-Ctl wait 45
+        Do-Ctl setblock 12 121 2 minecraft:redstone_block; Do-Ctl wait 40; Restart; Do-Ctl select 1; Stand 11.5 121 5.0; Do-Ctl wait 40; Shot "06_after_restart"; Click 11.5 122.0 2.5; Do-Ctl wait 4; $held = (Ctl inventory).Trim(); Add-Content $log $held
+        Note ("{0} a package without an order gets the address of the sign, and stays over a restart" -f $(if ($held -match 'package_address[^,}]*Depot' -and $held -match 'minecraft:apple') { "PASS" } else { "FAIL" }))
     }
 }
 catch { Note "FAILED: $_" }

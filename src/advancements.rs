@@ -9,7 +9,7 @@ use crate::world_kinetics::Pos;
 use crate::{CreateState, state};
 
 /// The machines that remember who placed them.
-const OWNED: [&str; 10] = [
+const OWNED: [&str; 11] = [
     "create:windmill_bearing",
     "create:mechanical_bearing",
     "create:mechanical_piston",
@@ -20,6 +20,7 @@ const OWNED: [&str; 10] = [
     "create:package_frogport",
     crate::fixtures::CLOCK,
     crate::fixtures::SURPRISE_CLOCK,
+    "create:factory_gauge",
 ];
 
 pub fn is_owned(id: &str) -> bool {
