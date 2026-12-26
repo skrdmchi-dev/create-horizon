@@ -750,6 +750,32 @@ def import_copycats(source: str, create_assets: str) -> int:
     return len(files)
 
 
+def import_tracks(source: str, create_assets: str) -> int:
+    """`--tracks <Create source>`: the ties, rails and girders that curves of tracks are drawn with."""
+    models = os.path.join(source, "src", "main", "resources", "assets", "create", "models", "block")
+    names = [f"track/{n}.{end}" for n in ("tie", "segment_left", "segment_right") for end in ("json", "obj")]
+    names += [f"metal_girder/segment_{n}.json" for n in ("top", "middle", "bottom")]
+    for name in names:
+        target = os.path.join(create_assets, "models", "block", *name.split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copy(os.path.join(models, *name.split("/")), target)
+    # One block face of the hints for where a track can go on to.
+    special = os.path.join(source, "src", "main", "resources", "assets", "create", "textures", "special")
+    texture = "create:block/thin_checkerboard_face"
+    target = os.path.join(create_assets, "textures", "block", "thin_checkerboard_face.png")
+    shutil.copy(os.path.join(special, "thin_checkerboard.png"), target)
+    with open(os.path.join(create_assets, "models", "block", "thin_checkerboard_face.json"), "w") as f:
+        json.dump({
+            "ambientocclusion": False,
+            "textures": {"tile": texture, "particle": texture},
+            "elements": [{
+                "from": [0, 16, 0], "to": [16, 16, 16], "shade": False,
+                "faces": {"up": {"uv": [0, 0, 16, 16], "texture": "#tile"}},
+            }],
+        }, f)
+    return len(names) + 2
+
+
 def import_doors(source: str, create_assets: str) -> int:
     """`--doors <Create source>`: sliding doors, which are drawn apart from the world while they move."""
     written = 0
@@ -1295,6 +1321,10 @@ def main():
     if "--doors" in sys.argv[1:]:
         n = import_doors(sys.argv[sys.argv.index("--doors") + 1], os.path.join(repo_root, "assets", "create"))
         print(f"Wrote {n} sliding door files")
+        return
+    if "--tracks" in sys.argv[1:]:
+        n = import_tracks(sys.argv[sys.argv.index("--tracks") + 1], os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote {n} track files")
         return
     if "--stock" in sys.argv[1:]:
         n = import_stock(sys.argv[sys.argv.index("--stock") + 1], os.path.join(repo_root, "assets", "create"))
