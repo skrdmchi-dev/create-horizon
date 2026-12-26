@@ -545,7 +545,7 @@ pub fn register(registrar: &mut dyn Registrar) {
 // ---------------------------------------------------------------------------------------------
 
 /// `LangNumberFormat`: at most two decimals.
-fn number(value: f32) -> String {
+pub fn number(value: f32) -> String {
     let rounded = (f64::from(value) * 100.0).round() / 100.0;
     let mut text = format!("{rounded:.2}");
     text.truncate(text.trim_end_matches('0').trim_end_matches('.').len());

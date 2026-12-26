@@ -2087,18 +2087,31 @@ pub fn draw_stock(
     host: &dyn ClientHost,
     models: &CreateModels,
     stock: &crate::stock_hooks::Stock,
+    links: &HashMap<[i32; 3], crate::links::Bulb>,
     view: &WorldRenderView,
     partial: f32,
     draw: &mut dyn WorldDrawContext,
 ) {
     use crate::steam_hooks as steam;
     use crate::stock_hooks::Face;
-    for (&pos, link) in &stock.links {
-        let glow = link.glow[0] + (link.glow[1] - link.glow[0]) * partial;
+    let shine = |draw: &mut dyn WorldDrawContext, pos: [i32; 3], [was, now]: [f32; 2], out: Dir, at: [f32; 3]| {
+        let glow = was + (now - was) * partial;
         if glow < 0.125 {
-            continue;
+            return;
         }
         let glow = (1.0 - 2.0 * (glow - 0.75).powi(2)).clamp(0.0, 1.0);
+        let pose = Pose::IDENTITY
+            .translate([0.5; 3])
+            .rotate(Axis::Y, crate::funnels::horizontal_angle(out) + 180.0)
+            .rotate(Axis::X, -steam::vertical_angle(out) - 90.0)
+            .translate([-0.5; 3])
+            .translate(at);
+        let tube = make_instance(pos, pose.transform(), LightCoords::FULL_BRIGHT);
+        submit_parts(draw, models.stock_parts[0], &[tube]);
+        let color = ((200.0 * glow) as u32) << 24 | 0xFF_FFFF;
+        submit_parts(draw, models.stock_parts[1], &[tube.with_color(color)]);
+    };
+    for (&pos, link) in &stock.links {
         let out = link.layout.connected();
         // `getBulbOffset`
         let angle = crate::funnels::horizontal_angle(link.layout.facing);
@@ -2110,17 +2123,12 @@ pub fn draw_stock(
         let (sin, cos) = angle.to_radians().sin_cos();
         let (dx, dz) = (x / 16.0 - 0.5, z / 16.0 - 0.5);
         let bulb = [0.5 + dx * cos + dz * sin, y / 16.0, 0.5 - dx * sin + dz * cos];
-        let pose = Pose::IDENTITY
-            .translate([0.5; 3])
-            .rotate(Axis::Y, crate::funnels::horizontal_angle(out) + 180.0)
-            .rotate(Axis::X, -steam::vertical_angle(out) - 90.0)
-            .translate([-0.5; 3])
-            .translate(bulb);
-        let tube = make_instance(pos, pose.transform(), LightCoords::FULL_BRIGHT);
-        submit_parts(draw, models.stock_parts[0], &[tube]);
-        let color = ((200.0 * glow) as u32) << 24 | 0xFF_FFFF;
-        let shine = make_instance(pos, pose.transform(), LightCoords::FULL_BRIGHT).with_color(color);
-        submit_parts(draw, models.stock_parts[1], &[shine]);
+        shine(draw, pos, link.glow, out, bulb);
+    }
+    for (&pos, bulb) in links {
+        // `getBulbOffset`
+        let at = if matches!(bulb.facing, Dir::Up | Dir::Down) { [5.0, 7.0, 11.0] } else { [11.0, 7.0, 5.0] };
+        shine(draw, pos, bulb.glow, bulb.facing, at.map(|v| v / 16.0));
     }
     let level = host.client_session().client_level();
     for wifi in &stock.wifi {
@@ -2807,6 +2815,11 @@ pub fn draw_outlines(
                 if outline.faces {
                     crate::glue::box_faces(*volume).for_each(|(pos, side)| face(pos, side, 0.5, inside));
                 }
+                let grow = if inside { -1.0 / 128.0 } else { 1.0 / 128.0 };
+                push_box_lines(&mut quads, low.map(|c| c - grow), high.map(|c| c + grow), width, solid);
+            }
+            Shape::Part(low, high) => {
+                let inside = (0..3).all(|i| (low[i]..high[i]).contains(&view.camera[i]));
                 let grow = if inside { -1.0 / 128.0 } else { 1.0 / 128.0 };
                 push_box_lines(&mut quads, low.map(|c| c - grow), high.map(|c| c + grow), width, solid);
             }

@@ -930,6 +930,7 @@ def import_jei_pages(repo_root, source=None):
         ("gui/icons.png", "gui/sprites/gui/icons.png"),
         ("gui/sequencer.png", "gui/sprites/gui/sequencer.png"),
         ("gui/threshold_switch.png", "gui/sprites/gui/threshold_switch.png"),
+        ("gui/display_link.png", "gui/sprites/gui/display_link.png"),
         ("gui/widgets.png", "gui/sprites/gui/widgets.png"),
         ("gui/advancements.png", "gui/advancements.png"),
         ("fluid/potion_still.png", "fluid/potion_still.png"),

@@ -59,6 +59,8 @@ mod stock_hooks;
 mod stock_screen;
 mod whistles;
 mod boards;
+mod links;
+mod link_screen;
 mod nixie;
 mod observers;
 mod threshold_screen;
@@ -186,6 +188,8 @@ struct CreateState {
     requester_ui: Option<requester::Ui>,
     sequencer_ui: Option<gearshifts::Ui>,
     threshold_ui: Option<threshold_screen::Ui>,
+    link_ui: Option<link_screen::Ui>,
+    links: links::Links,
     boards: HashMap<engine::kinetics::Pos, boards::Shown>,
     /// Instructions chosen on the client: by whom, and where.
     sequencer_edits: Vec<(u128, [i32; 3], Vec<sequenced_gearshift::Instruction>)>,
@@ -241,6 +245,8 @@ impl CreateState {
         requester::forget_world();
         self.sequencer_ui = None;
         self.threshold_ui = None;
+        self.link_ui = None;
+        self.links = links::Links::default();
         self.boards.clear();
         self.sequencer_edits.clear();
         gearshifts::forget_world();
@@ -1575,13 +1581,14 @@ fn draw_machines(
             storage,
             arm_selection,
             stock,
+            links,
             ..
         } = &mut *st;
         render::draw_saw_items(host, models, kinetics, storage, view, partial, draw);
         render::draw_deployer_items(host, models, item_names, kinetics, storage, view, partial, draw);
         render::draw_crafters(host, models, item_names, kinetics, storage, view, partial, draw);
         render::draw_packagers(host, models, item_names, storage, view, partial, draw);
-        render::draw_stock(host, models, stock, view, partial, draw);
+        render::draw_stock(host, models, stock, &links.glow, view, partial, draw);
         render::draw_arms(host, models, item_names, kinetics, storage, arm_selection, view, partial, draw);
         render::draw_windmills(host, models, item_names, storage, view, partial, draw);
         render::draw_actuators(host, models, storage, view, partial, draw);
@@ -1791,6 +1798,7 @@ impl Hooks for CreateMod {
         observers::register(registrar);
         nixie::register(registrar);
         boards::register(registrar);
+        links::register(registrar);
         package_entity::register(registrar);
         let tunnel: Arc<dyn BlockPart> = Arc::new(tunnel_hooks::TunnelPart);
         for id in tunnel_hooks::TUNNEL_BLOCKS {
@@ -2140,7 +2148,7 @@ impl Hooks for CreateMod {
         }
         if event.hand == Hand::Main
             && event.key == mod_api::InteractionKey::Use
-            && (gearshifts::click_client(host) || threshold_screen::click_client(host))
+            && (gearshifts::click_client(host) || threshold_screen::click_client(host) || link_screen::click_client(host))
         {
             return Flow::Cancel;
         }
@@ -2179,6 +2187,7 @@ impl Hooks for CreateMod {
         let _in = dims::at(&*host);
         if stock_screen::screen_key(host, event.key, event.modifiers) || gearshifts::screen_key(host, event.key)
             || threshold_screen::screen_key(host, event.key)
+            || link_screen::screen_key(host, event.key)
         {
             return Flow::Cancel;
         }
@@ -2187,7 +2196,7 @@ impl Hooks for CreateMod {
 
     fn screen_char_typed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenCharTypedPreEvent<'_>) -> Flow {
         let _in = dims::at(&*host);
-        if stock_screen::screen_char(host, event.c) {
+        if stock_screen::screen_char(host, event.c) || link_screen::screen_char(host, event.c) {
             return Flow::Cancel;
         }
         jei::screen_char_typed_pre(host, event)
@@ -2198,6 +2207,7 @@ impl Hooks for CreateMod {
         if stock_screen::screen_pressed(host, event.screen, event.button, event.modifiers)
             || gearshifts::screen_pressed(host, event.screen, event.button)
             || threshold_screen::screen_pressed(host, event.screen, event.button)
+            || link_screen::screen_pressed(host, event.screen, event.button)
         {
             return Flow::Cancel;
         }
@@ -2267,6 +2277,8 @@ impl Hooks for CreateMod {
         glue::client_tick(host);
         gearshifts::client_tick(host);
         threshold_screen::client_tick(host);
+        link_screen::client_tick(host);
+        links::client_tick(host);
         stock_screen::client_tick(host);
         let use_down = host
             .mapping("key.use")
@@ -2667,6 +2679,7 @@ impl Hooks for CreateMod {
         jei::screen_render_post(host, event);
         gearshifts::screen_render_post(host, event);
         threshold_screen::screen_render_post(host, event);
+        link_screen::screen_render_post(host, event);
         stock_screen::screen_render_post(host, event);
         if host.mod_screen() != Some("create") {
             return;
@@ -2734,6 +2747,7 @@ impl Hooks for CreateMod {
         if stock_screen::screen_scrolled(host, event.screen, dy as f32, shift, control)
             || gearshifts::screen_scrolled(host, event.screen, dy > 0.0, shift)
             || threshold_screen::screen_scrolled(host, event.screen, dy > 0.0, shift)
+            || link_screen::screen_scrolled(host, event.screen, dy > 0.0, shift)
         {
             return Flow::Cancel;
         }
@@ -2780,6 +2794,7 @@ impl Hooks for CreateMod {
         jei::screen_closing(host, event);
         gearshifts::screen_closing(host);
         threshold_screen::screen_closing(host);
+        link_screen::screen_closing(host);
         stock_screen::screen_closing(host);
         if host.mod_screen() == Some("create") {
             if let Ok(mut st) = state().lock() {
@@ -3434,6 +3449,10 @@ impl Hooks for CreateMod {
                 }
                 let held = held_id.as_deref().zip(event.click.stack);
                 let has_text = || nixie::has_text(client, level, event.click.pos);
+                if links::classify(client, level, &state_str, event.click.pos, held, sneaking, click_face).is_some() {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
                 let at = |pos| belt_hooks::block_string(client, level, pos);
                 let free = |pos| at(pos).is_some_and(|s| is_replaceable_state(&s));
                 let on_board = boards::classify(
@@ -3809,6 +3828,11 @@ impl Hooks for CreateMod {
                 st.placing_tanks.push(tank_hooks::Placing { player: event.click.player, on: pos, face });
             }
             let held = held_id.as_deref().zip(event.click.stack);
+            if let Some(click) = links::classify(&*server, level, &state_str, pos, held, sneaking, click_face) {
+                links::click_server(server, level, pos, click_face, event.click.player, click);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
             let on_board = {
                 let at = |pos| belt_hooks::block_string(&*server, level, pos);
                 let free = |pos| at(pos).is_some_and(|s| is_replaceable_state(&s));

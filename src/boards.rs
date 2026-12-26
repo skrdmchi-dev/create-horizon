@@ -344,8 +344,18 @@ pub fn placed(
     column(&state, pos, at)
 }
 
+/// `isSpeedRequirementFulfilled` of the first block.
+pub fn runs(st: &crate::CreateState, first: Pos) -> bool {
+    st.kinetics.nodes.get(&first).is_some_and(|n| n.rpm.abs() >= NEEDED)
+}
+
+/// To the right as seen from the front.
+pub fn right_of(state: &str) -> Dir {
+    facing_of(state).clockwise(Axis::Y).opposite()
+}
+
 /// `getController`
-fn controller(state: &str, pos: Pos, at: impl Fn(Pos) -> Option<String>) -> Option<Pos> {
+pub fn controller(state: &str, pos: Pos, at: impl Fn(Pos) -> Option<String>) -> Option<Pos> {
     let side = facing_of(state).clockwise(Axis::Y).vector();
     let up = |pos: Pos| at(pos).filter(|s| is(s)).map(|s| connects(&s, "up"));
     let mut pos = pos;
@@ -399,9 +409,7 @@ pub fn classify(
         return place.map(|place| (Click::Extend(place), pos, 0));
     }
     let first = controller(state, pos, at)?;
-    let runs = || {
-        crate::state().lock().is_ok_and(|st| st.kinetics.nodes.get(&first).is_some_and(|n| n.rpm.abs() >= NEEDED))
-    };
+    let runs = || crate::state().lock().is_ok_and(|st| runs(&st, first));
     let click = match held {
         None => runs().then_some(Click::Clear)?,
         Some(("minecraft:glow_ink_sac", _)) => Click::Glow,

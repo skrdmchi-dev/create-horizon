@@ -1001,6 +1001,7 @@ impl<T: Clone + PartialEq + SameItem, A: BeltAccess<T>> ChainHooks<'_, T, A> {
         let movement = self.belt.direction();
         let entry = movement.opposite();
         let mut removed = false;
+        let transferred = u64::from(item.stack.count);
         let flat = self.belt.slope == Slope::Horizontal;
         let mut junction = false;
         if let Some(tunnel) = self.tunnel(upcoming) {
@@ -1055,6 +1056,11 @@ impl<T: Clone + PartialEq + SameItem, A: BeltAccess<T>> ChainHooks<'_, T, A> {
             if let Some(tunnel) = self.tunnel(upcoming) {
                 tunnel.flap(entry, true);
             }
+        }
+        // `sendToGatherers`
+        if let Some(tunnel) = self.tunnel(upcoming) {
+            tunnel.passed[0] += transferred;
+            tunnel.passed[1] += 1;
         }
         removed
     }

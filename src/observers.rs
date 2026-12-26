@@ -126,7 +126,7 @@ impl Watcher {
         self.lazy = 0;
     }
 
-    fn passes(&self, item: ItemKey) -> bool {
+    pub fn passes(&self, item: ItemKey) -> bool {
         self.filter.as_ref().is_none_or(|f| f.item() == item)
     }
 }
@@ -350,7 +350,7 @@ pub struct Writes {
 }
 
 /// The fluid tanks at `pos`: what is in them, how much, and how much fits.
-fn tanks(st: &CreateState, pos: Pos) -> Option<Vec<(Option<(String, i32)>, i32)>> {
+pub fn tanks(st: &CreateState, pos: Pos) -> Option<Vec<(Option<(String, i32)>, i32)>> {
     let s = &st.storage;
     let one = |fluid: Option<(String, u32)>, fits: i32| vec![(fluid.map(|(id, n)| (id, n as i32)), fits)];
     if let Some((_, tank)) = s.tanks.tank(pos) {
@@ -427,7 +427,7 @@ fn count(
 }
 
 /// `FilterItemStack.test(FluidStack)`: only what empties into a fluid lets that one through.
-fn lets_fluid(wanted: Option<&str>, fluid: &str) -> bool {
+pub fn lets_fluid(wanted: Option<&str>, fluid: &str) -> bool {
     wanted.is_none_or(|item| emptied(item).is_some_and(|e| e.2 == fluid))
 }
 

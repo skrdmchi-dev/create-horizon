@@ -74,7 +74,7 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 /// `walkNixies`: the row's tubes from the left.
-fn row(start: Pos, state: &str, at: impl Fn(Pos) -> Option<String>) -> Vec<Pos> {
+pub fn row(start: Pos, state: &str, at: impl Fn(Pos) -> Option<String>) -> Vec<Pos> {
     let left = left_of(state);
     let joins = |pos| at(pos).is_some_and(|there| same(&there, state));
     let mut first = start;
@@ -92,6 +92,11 @@ fn row(start: Pos, state: &str, at: impl Fn(Pos) -> Option<String>) -> Vec<Pos> 
 
 fn int(data: &Compound, key: &str) -> i32 {
     crate::persistence::int(data, key).unwrap_or(0)
+}
+
+/// `getFullText`
+pub fn full_text(data: &Compound) -> String {
+    text(data).unwrap_or_else(|| int(data, "RedstoneStrength").to_string())
 }
 
 fn text(data: &Compound) -> Option<String> {
