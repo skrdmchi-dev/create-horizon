@@ -9,7 +9,7 @@ const WATER_PER_LEVEL: i32 = 10;
 const PASSIVE_EFFICIENCY: f32 = 1.0 / 8.0;
 pub const MAX_LEVEL: i32 = 18;
 
-/// What a tank becomes while an engine sits on it.
+/// What a tank becomes while an engine or whistle sits on it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Boiler {
     /// Water that came in since the last sample, in mB.
@@ -22,6 +22,7 @@ pub struct Boiler {
     /// In mB per tick.
     pub supply: f32,
     pub engines: u32,
+    pub whistles: u32,
 }
 
 /// `BoilerHeaters`: None gives no heat, `Some(0)` a little.
@@ -36,7 +37,7 @@ pub fn burner_heat(level: &str) -> Option<i32> {
 
 impl Boiler {
     pub fn active(&self) -> bool {
-        self.engines > 0
+        self.engines + self.whistles > 0
     }
 
     /// `BoilerFluidHandler.fill`: it takes all the water it is given.

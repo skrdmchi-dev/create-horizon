@@ -14,6 +14,7 @@ use crate::engine::visual::{angle as create_angle, rotation_offset};
 use crate::fan_hooks::unit;
 use crate::funnels::horizontal_angle;
 use crate::tunnels::add;
+use crate::whistles::Whistle;
 use crate::world_kinetics::{KineticWorld, axis_from_str, dir_from_str};
 use crate::{CreateState, is_replaceable_state, state};
 
@@ -66,6 +67,16 @@ pub struct Jet {
 }
 
 impl Jet {
+    pub fn new(at: [f64; 3], [x, y, z]: [f64; 3], roll: f32) -> Self {
+        Jet {
+            at,
+            yaw: x.atan2(z).to_degrees() as f32 - 180.0,
+            pitch: y.atan2(x.hypot(z)).to_degrees() as f32 - 90.0,
+            roll,
+            age: 0,
+        }
+    }
+
     /// `SpriteSet.get(age, lifetime)`
     pub fn frame(&self) -> usize {
         (self.age.clamp(0, JET_TICKS) as usize * (JET_FRAMES - 1)) / JET_TICKS as usize
@@ -78,6 +89,9 @@ pub struct Steam {
     shafts: BTreeMap<Pos, Shaft>,
     pub dials: HashMap<Pos, Dial>,
     pub jets: Vec<Jet>,
+    pub whistles: BTreeMap<Pos, Whistle>,
+    /// Sounds of whistles that are gone.
+    pub ending: Vec<SoundRef>,
     /// `SoundPool`, one for each side of a boiler: ticks waited, and where from.
     pools: HashMap<(Pos, u8), (u8, Vec<Pos>)>,
     /// Puffs to hear: where, how loud and how high.
@@ -112,12 +126,12 @@ pub fn layout(id: &str, face: Option<&str>, facing: Option<&str>) -> Option<(Dir
     Some((out, facing))
 }
 
-fn prop<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+pub fn prop<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     let (_, list) = text.strip_suffix(']')?.split_once('[')?;
     list.split(',').find_map(|p| p.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
 }
 
-fn id_of(text: &str) -> &str {
+pub fn id_of(text: &str) -> &str {
     text.split('[').next().unwrap_or(text)
 }
 
@@ -226,14 +240,11 @@ fn jet(pos: Pos, out: Dir, mut random: impl FnMut() -> f32) -> Jet {
     let offset = rotate([side[0], side[1], 1.0], vertical_angle(out), Axis::X);
     let offset = rotate(offset, horizontal_angle(out), Axis::Y);
     let ahead = out.vector().map(f64::from);
-    let [x, y, z]: [f64; 3] = std::array::from_fn(|i| offset[i] - ahead[i] * 0.75);
-    Jet {
-        at: std::array::from_fn(|i| f64::from(pos[i]) + 0.5 + offset[i] * 0.5),
-        yaw: x.atan2(z).to_degrees() as f32 - 180.0,
-        pitch: y.atan2(x.hypot(z)).to_degrees() as f32 - 90.0,
-        roll: random() * 180.0,
-        age: 0,
-    }
+    Jet::new(
+        std::array::from_fn(|i| f64::from(pos[i]) + 0.5 + offset[i] * 0.5),
+        std::array::from_fn(|i| offset[i] - ahead[i] * 0.75),
+        random() * 180.0,
+    )
 }
 
 /// `PoweredShaftBlock.stillValid`, asked of the world: our records may not be complete yet.
@@ -253,10 +264,15 @@ pub fn tick(host: &dyn Host, level: LevelRef, st: &mut CreateState, writes: &mut
     let (steam, tanks) = (&mut storage.steam, &mut storage.tanks);
 
     // `BoilerData.evaluate`
-    let mut engines: BTreeMap<Pos, u32> = BTreeMap::new();
+    let mut engines: BTreeMap<Pos, (u32, u32)> = BTreeMap::new();
     for (&pos, engine) in &steam.engines {
         if let Some(root) = tanks.controller(back(pos, engine.out)) {
-            *engines.entry(root).or_default() += 1;
+            engines.entry(root).or_default().0 += 1;
+        }
+    }
+    for (&pos, whistle) in &steam.whistles {
+        if let Some(root) = tanks.controller(add(pos, whistle.layout.attached.vector())) {
+            engines.entry(root).or_default().1 += 1;
         }
     }
     tanks.set_engines(&engines);
@@ -566,6 +582,9 @@ pub fn goggles(boiler: &Boiler, size: i32) -> Vec<Vec<(String, u32)>> {
         line.extend(runs.map(|(n, color)| ("|".repeat(n as usize), color)));
         lines.push(line);
     }
+    if boiler.engines == 0 {
+        return lines;
+    }
     lines.push(Vec::new());
     if room > 0 && water == 0 && heat > 0 {
         lines.push(vec![text("Water input rate", GRAY)]);
@@ -652,6 +671,8 @@ mod tests {
         b.supply = 10.0;
         assert_eq!(all(&b)[0], "Boiler Status:  Lvl 1");
         assert_eq!(all(&b)[6], " 16,384su via 1 engine");
+        (b.engines, b.whistles) = (0, 1);
+        assert_eq!(all(&b).len(), 4, "a whistle alone gives no stress");
         assert_eq!(number(5.4), "5.4");
         assert_eq!(number(1234567.0), "1,234,567");
     }

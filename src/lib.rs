@@ -46,6 +46,7 @@ mod tank_hooks;
 mod tanks;
 mod vault_hooks;
 mod steam_hooks;
+mod whistles;
 mod windmills;
 mod gearshifts;
 mod glue;
@@ -778,6 +779,7 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     windmills::ID,
     windmills::MECHANICAL,
     steam_hooks::ID,
+    whistles::ID,
     "create:sail_frame",
     "create:white_sail",
     "create:orange_sail",
@@ -1141,6 +1143,25 @@ impl BlockPart for CreatePlacementPart {
                     }
                 }
             }
+            whistles::ID => {
+                let (facing, wall) = whistles::placement(face, horiz);
+                let on = tunnels::add(dest, if wall { facing } else { Dir::Down }.vector());
+                let there = level.block_state(on).and_then(|b| level.state_string(b));
+                if there.is_none_or(|t| tanks::kind(&t).is_none()) {
+                    return Some(None);
+                }
+                let powered = level.try_has_neighbor_signal(dest) == Some(true);
+                for (key, value) in [
+                    ("facing", facing.name()),
+                    ("wall", if wall { "true" } else { "false" }),
+                    ("powered", if powered { "true" } else { "false" }),
+                    ("size", "medium"),
+                ] {
+                    if let Ok(ns) = s.with(&meta, key, value) {
+                        s = ns;
+                    }
+                }
+            }
             "create:mechanical_pump" => {
                 let facing = pipe_hooks::pump_facing(look, sneaking, |d| {
                     let v = d.vector();
@@ -1239,6 +1260,7 @@ fn apply_block_change(
     let crafter = crafter_hooks::layout_from(id, |key| new.property(meta, key).ok().flatten());
     let ceiling = new.property(meta, "ceiling").ok().flatten();
     let engine = steam_hooks::layout(id, new.property(meta, "face").ok().flatten(), facing);
+    let whistle = whistles::layout(id, |key| new.property(meta, key).ok().flatten().map(|v| v.to_string()));
     let arm = (id == arm_hooks::ID).then_some(ceiling == Some("true"));
     if let Ok(mut st) = state().lock() {
         if dimension == LevelDimension::Overworld {
@@ -1262,6 +1284,7 @@ fn apply_block_change(
                 .then(|| (dir_from_str(facing.as_deref().unwrap_or("north")), id == windmills::MECHANICAL));
             windmills::set_state(&mut st, pos, bearing);
             steam_hooks::set_state(&mut st, pos, id, engine);
+            whistles::set_state(&mut st, pos, whistle);
             let vault = (id == vaults::ID).then(|| axis_from_str(axis.as_deref().unwrap_or("z")));
             let held = st.storage.vaults.set_state(pos, vault);
             st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
@@ -1397,6 +1420,7 @@ fn adopt_block(
                     windmills::set_state(st, pos, p.facing.map(|f| (dir_from_str(f), mechanical)));
                 }
                 steam_hooks::set_state(st, pos, p.id, steam_hooks::layout_of(&s));
+                whistles::set_state(st, pos, whistles::layout_of(&s));
                 if let Some(layout) = packager_hooks::layout(&s) {
                     let _ = packager_hooks::set_state(&mut st.storage, pos, Some(layout));
                 }
@@ -1474,6 +1498,7 @@ impl Hooks for CreateMod {
             st.glue.slime = Some(slime);
         }
         steam_hooks::register(registrar);
+        whistles::register(registrar);
         redstone::register(registrar);
         package_entity::register(registrar);
         let tunnel: Arc<dyn BlockPart> = Arc::new(tunnel_hooks::TunnelPart);
@@ -1997,6 +2022,7 @@ impl Hooks for CreateMod {
         }
         millstone::client_tick(host);
         steam_hooks::client_tick(host);
+        whistles::client_tick(host);
         belt_hooks::connector_preview(host);
         glue::client_tick(host);
         gearshifts::client_tick(host);
@@ -2776,6 +2802,15 @@ impl Hooks for CreateMod {
             goggles_hud::draw_chute_goggles_overlay(&mut st.goggles_hud, event.draw, goggles_key, &lines, wear);
             return;
         }
+        if parsed.id == whistles::ID
+            && let Ok(mut st) = state().lock()
+            && let Some(pitch) = st.storage.steam.whistles.get(&bpos).map(|w| w.pitch)
+        {
+            let lines = whistles::goggles(pitch, |key| host.translate(key));
+            let wear = st.wearing_goggles;
+            goggles_hud::draw_chute_goggles_overlay(&mut st.goggles_hud, event.draw, goggles_key, &lines, wear);
+            return;
+        }
         if parsed.id == steam_hooks::ID || parsed.id == steam_hooks::POWERED {
             let Ok(mut st) = state().lock() else { return };
             let st = &mut *st;
@@ -3119,6 +3154,10 @@ impl Hooks for CreateMod {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
+                if whistles::classify(&state_str, event.click.pos, held_id.as_deref(), sneaking, click_point).is_some() {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
                 if let Some(click) = steam_hooks::classify(
                     &state_str, event.click.pos, held_id.as_deref(), sneaking, click_face, click_point,
                 ) {
@@ -3388,6 +3427,11 @@ impl Hooks for CreateMod {
                     st.last_basin_bucket_tick = st.tick_counter;
                 }
                 tank_hooks::click_server(server, level, pos, event.click.player, held_id.as_deref(), click);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if let Some(click) = whistles::classify(&state_str, pos, held_id.as_deref(), sneaking, click_point) {
+                whistles::click_server(server, level, pos, &state_str, event.click.player, click);
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
@@ -4426,6 +4470,7 @@ impl CreateMod {
             windmills::tick(host, overworld, &mut st, &mut windmill_writes);
             glue_requests = std::mem::take(&mut st.glue.requests);
             steam_hooks::tick(host, overworld, &mut st, &mut steam_writes);
+            whistles::tick(host, overworld, &mut st);
 
             // 11. Encased Fans.
             fan_hooks::tick(

@@ -37,9 +37,9 @@
     }
   },
   "default_state": {
-    "facing": "east",
+    "facing": "north",
     "powered": "false",
-    "size": "large",
+    "size": "medium",
     "wall": "false"
   },
   "shapes": {

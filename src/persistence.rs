@@ -402,6 +402,7 @@ fn write_tank(part: &crate::tanks::Part) -> Compound {
                 put_int(&mut b, "ActiveHeat", part.boiler.heat);
                 put_bool(&mut b, "PassiveHeat", part.boiler.passive);
                 put_int(&mut b, "Engines", part.boiler.engines as i32);
+                put_int(&mut b, "Whistles", part.boiler.whistles as i32);
                 put(&mut c, "Boiler", Tag::Compound(b));
             }
         }
@@ -426,6 +427,7 @@ fn read_tank(c: &Compound, creative: bool) -> crate::tanks::Part {
                 flag(b, "PassiveHeat"),
                 int(b, "Engines").unwrap_or(0).max(0) as u32,
             );
+            part.boiler.whistles = int(b, "Whistles").unwrap_or(0).max(0) as u32;
         }
     }
     part

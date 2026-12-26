@@ -434,13 +434,13 @@ impl Tanks {
         Some((id, *amount))
     }
 
-    /// `updateBoilerState`: the number of engines on each tank, by its controller.
-    pub fn set_engines(&mut self, engines: &BTreeMap<Pos, u32>) {
+    /// `updateBoilerState`: the number of engines and whistles on each tank, by its controller.
+    pub fn set_engines(&mut self, engines: &BTreeMap<Pos, (u32, u32)>) {
         let known = std::mem::take(&mut self.boilers);
         for pos in known.union(&engines.keys().copied().collect()).copied() {
             let Some(part) = self.parts.get_mut(&pos).filter(|p| p.controller.is_none()) else { continue };
             let was = part.boiler.active();
-            part.boiler.engines = engines.get(&pos).copied().unwrap_or(0);
+            (part.boiler.engines, part.boiler.whistles) = engines.get(&pos).copied().unwrap_or_default();
             if !part.boiler.active() {
                 continue;
             }
@@ -570,7 +570,7 @@ mod tests {
         let mut t = world([[0, 0, 0], [0, 1, 0]]);
         t.tick();
         assert_eq!(t.fill([0, 1, 0], "minecraft:lava", 500, false), 500);
-        t.set_engines(&BTreeMap::from([([0, 0, 0], 1)]));
+        t.set_engines(&BTreeMap::from([([0, 0, 0], (1, 0))]));
         assert!(!t.get([0, 0, 0]).unwrap().window);
         t.toggle_windows([0, 1, 0]);
         assert!(!t.get([0, 0, 0]).unwrap().window);
@@ -579,7 +579,7 @@ mod tests {
         assert!(t.fluid([0, 0, 0]).is_none() && t.drain([0, 0, 0], 1, false).is_none());
         t.set_engines(&BTreeMap::new());
         assert_eq!(t.fluid([0, 0, 0]), Some(("minecraft:lava", 500)), "it had its own all along");
-        t.set_engines(&BTreeMap::from([([0, 0, 0], 1)]));
+        t.set_engines(&BTreeMap::from([([0, 0, 0], (1, 0))]));
         t.set_state([0, 1, 0], None);
         assert!(!t.get([0, 0, 0]).unwrap().boiler.active());
     }

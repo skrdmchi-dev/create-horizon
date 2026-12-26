@@ -572,6 +572,11 @@ def import_steam(source: str, create_assets: str) -> int:
     made = os.path.join(source, "src", "generated", "resources", "assets", "create")
     copies = [(main, f"models/block/steam_engine/{n}.json", None)
               for n in ("piston", "linkage", "shaft_connector", "gauge", "gauge_dial")]
+    whistle = "models/block/steam_whistle"
+    copies += [(main, f"{whistle}/{n}_mouth.json", None) for n in ("small", "medium", "large")]
+    copies += [(main, f"{whistle}/extension/{os.path.basename(p)}", None)
+               for p in glob.glob(os.path.join(main, *whistle.split("/"), "extension", "*.json"))]
+    copies.append((made, "blockstates/steam_whistle_extension.json", None))
     copies += [(main, "models/block/powered_shaft.json", None), (made, "blockstates/powered_shaft.json", None),
                (main, "textures/block/boiler_gauge.png", None)]
     frames = range(23)
