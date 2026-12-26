@@ -1,7 +1,7 @@
 //! `SeatBlock` and `SeatEntity`. The game lets nothing ride an entity of a mod, so the seat itself
 //! is an empty item display with a tag.
 //!
-//! Left out: packages don't sit, and everything stands as deep in a seat as a player does.
+//! Left out: packages don't sit, and players stand as high on a seat as everything else.
 use std::sync::{Arc, Mutex};
 
 use mod_api::*;
@@ -245,11 +245,18 @@ impl BlockPart for SeatPart {
     }
 
     fn fall_on(&self, _: &mut dyn LevelRandomHost, event: &mut FallOnEvent<'_>) {
+        // Create's seat is too low for a player to land on: the block below counts.
+        if event.kind == "minecraft:player" {
+            return;
+        }
         event.damage = half(event.damage, event.distance);
         landed(event.entity, event.kind, event.pos);
     }
 
     fn bounce_restitution(&self, side: LevelSide, event: &mut BounceRestitutionEvent<'_>) {
+        if event.kind == "minecraft:player" {
+            return;
+        }
         event.factor = 0.66;
         if matches!(side, LevelSide::Server(_)) {
             landed(event.entity, event.kind, event.pos);
