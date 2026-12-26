@@ -412,7 +412,7 @@ pub fn click_client(host: &dyn ClientHost) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stage {
+pub enum Stage {
     Opening,
     Open,
     Closing,
@@ -478,7 +478,7 @@ fn corner([w, h]: [f32; 2]) -> [f32; 2] {
     [((w - SIZE[0]) / 2.0).trunc() - 20.0, ((h - SIZE[1]) / 2.0).trunc()]
 }
 
-fn inside(mouse: [f32; 2], [x, y, w, h]: [f32; 4]) -> bool {
+pub fn inside(mouse: [f32; 2], [x, y, w, h]: [f32; 4]) -> bool {
     mouse[0] >= x && mouse[1] >= y && mouse[0] < x + w && mouse[1] < y + h
 }
 
@@ -530,7 +530,7 @@ impl Ui {
     }
 }
 
-fn line(text: &str, color: &str, italic: bool) -> Text {
+pub fn line(text: &str, color: &str, italic: bool) -> Text {
     let mut style = TextStyle::default();
     style.color = Some(color.to_owned());
     style.italic = italic.then_some(true);

@@ -44,7 +44,7 @@ def import_tags(source, blocks):
     for tag in ("mineable/pickaxe", "mineable/axe", "needs_stone_tool", "needs_iron_tool"):
         path = os.path.join(TAGS, tag + ".json")
         ours = load(path) if os.path.exists(path) else {"values": []}
-        known = set(ours["values"])
+        known = {v if isinstance(v, str) else v["id"] for v in ours["values"]}
         added = [
             v
             for v in load(os.path.join(source, "minecraft", "tags", "block", tag + ".json"))["values"]
@@ -112,6 +112,24 @@ def import_loot(source, blocks):
     for path in glob.glob(os.path.join(LOOT, "*.json")):
         changed += save(path, upgrade_loot(load(path)))
     print(f"loot tables: {added} added, {changed} rewritten for 26.3")
+
+
+DYES = {"white": 8, "magenta": 16, "light_blue": 17, "yellow": 18, "lime": 19, "pink": 20, "gray": 21, "light_gray": 22,
+        "cyan": 23, "purple": 24, "blue": 25, "brown": 26, "green": 27, "red": 28, "black": 29}
+
+
+def import_nixie_tubes(blocks):
+    """`AllBlocks.NIXIE_TUBES`: the orange one in the other colours, without an item."""
+    orange = blocks["nixie_tube"]
+    faces = orange["state_properties"]["double_face"]["values"]
+    orange["default_state"] = {"double_face": "floor", "facing": "north", "waterlogged": "false"}
+    orange["state_light"] = {"property": "double_face", "values": {face: 5 for face in faces}}
+    save(os.path.join(BLOCKS, "nixie_tube.json"), orange)
+    for dye, color in DYES.items():
+        tube = {k: v for k, v in orange.items() if k != "item"}
+        tube["properties"] = {**orange["properties"], "map_color": color}
+        blocks[f"{dye}_nixie_tube"] = tube
+        save(os.path.join(BLOCKS, f"{dye}_nixie_tube.json"), tube)
 
 
 # --- Shapes ---------------------------------------------------------------------------------
@@ -425,6 +443,7 @@ def main():
     java = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(ROOT), "Create-mc1.21.1-dev")
     source = os.path.join(java, "src", "generated", "resources", "data")
     blocks = {os.path.basename(p)[:-5]: load(p) for p in glob.glob(os.path.join(BLOCKS, "*.json"))}
+    import_nixie_tubes(blocks)
     import_tags(source, blocks)
     import_loot(source, blocks)
     import_shapes(blocks)

@@ -677,6 +677,18 @@ impl<T: Clone + PartialEq + SameItem> BeltWorld<T> {
         taken
     }
 
+    /// Whether an item that passes is within `distance` of the segment's middle.
+    pub fn any_centred(&mut self, pos: Pos, distance: f32, test: impl Fn(&T) -> bool) -> bool {
+        let Some((controller, segment)) = self.index.get(&pos).copied() else { return false };
+        let Some(chain) = self.chains.get_mut(&controller) else { return false };
+        let mut found = false;
+        chain.inventory.apply_to_each_within(segment as f32 + 0.5, distance, |item| {
+            found |= test(&item.stack.payload);
+            None
+        });
+        found
+    }
+
     /// `handleProcessingOnAllItems`: `process` gets every item on the segment and where it is.
     pub fn process_at(
         &mut self,

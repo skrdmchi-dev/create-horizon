@@ -138,7 +138,7 @@ pub(crate) fn put_int(c: &mut Compound, key: &str, value: i32) {
     put(c, key, Tag::Int(value));
 }
 
-fn put_float(c: &mut Compound, key: &str, value: f32) {
+pub(crate) fn put_float(c: &mut Compound, key: &str, value: f32) {
     put(c, key, Tag::Float(value.to_bits()));
 }
 
@@ -165,7 +165,7 @@ fn count(c: &Compound, key: &str) -> Option<u32> {
     int(c, key).and_then(|v| u32::try_from(v).ok())
 }
 
-fn float(c: &Compound, key: &str) -> Option<f32> {
+pub(crate) fn float(c: &Compound, key: &str) -> Option<f32> {
     match get(c, key)? {
         Tag::Float(bits) => Some(f32::from_bits(*bits)).filter(|v| v.is_finite()),
         _ => None,
@@ -973,6 +973,53 @@ pub fn dyed_color(stack: &Compound) -> Option<i32> {
 }
 
 /// `RedstoneLinkBlockEntity.write` and `LinkBehaviour.write`
+/// `ThresholdSwitchBlockEntity.write` and `SmartObserverBlockEntity.write`
+fn write_watcher(items: &impl Items<ItemStack>, watcher: &crate::observers::Watcher) -> Compound {
+    use crate::observers::Kind;
+    let mut c = Compound::new();
+    match &watcher.kind {
+        Kind::Smart(ticks) => put_int(&mut c, "TurnOff", i32::from(*ticks)),
+        Kind::Threshold(t) => {
+            put_int(&mut c, "OnAboveAmount", t.on);
+            put_int(&mut c, "OffBelowAmount", t.off);
+            put_int(&mut c, "CurrentAmount", t.level);
+            put_int(&mut c, "CurrentMinAmount", t.min);
+            put_int(&mut c, "CurrentMaxAmount", t.max);
+            put_bool(&mut c, "InStacks", t.stacks);
+            put_bool(&mut c, "Powered", t.state);
+            put_bool(&mut c, "Inverted", t.inverted);
+            put_bool(&mut c, "PoweredAfterDelay", t.powered);
+        }
+    }
+    if let Some(ticks) = watcher.scheduled {
+        put_int(&mut c, "Scheduled", i32::from(ticks));
+    }
+    if let Some(filter) = watcher.filter.as_ref().and_then(|f| items.write(f)) {
+        put(&mut c, "Filter", Tag::Compound(filter));
+    }
+    c
+}
+
+fn read_watcher(items: &impl Items<ItemStack>, c: &Compound, watcher: &mut crate::observers::Watcher) {
+    use crate::observers::Kind;
+    match &mut watcher.kind {
+        Kind::Smart(ticks) => *ticks = int(c, "TurnOff").unwrap_or(0) as u8,
+        Kind::Threshold(t) => {
+            t.on = int(c, "OnAboveAmount").unwrap_or(t.on);
+            t.off = int(c, "OffBelowAmount").unwrap_or(t.off);
+            t.level = int(c, "CurrentAmount").unwrap_or(t.level);
+            t.min = int(c, "CurrentMinAmount").unwrap_or(t.min);
+            t.max = int(c, "CurrentMaxAmount").unwrap_or(t.max);
+            t.stacks = flag(c, "InStacks");
+            t.state = flag(c, "Powered");
+            t.inverted = flag(c, "Inverted");
+            t.powered = flag(c, "PoweredAfterDelay");
+        }
+    }
+    watcher.scheduled = int(c, "Scheduled").filter(|t| *t > 0).map(|t| t as u8);
+    watcher.filter = child(c, "Filter").and_then(|f| items.read(f));
+}
+
 fn write_link(items: &impl Items<ItemStack>, link: &Link) -> Compound {
     let mut c = Compound::new();
     put_int(&mut c, "Receive", link.received);
@@ -1324,10 +1371,13 @@ fn collect(host: &dyn Host, st: &CreateState) -> BTreeMap<Chunk, Compound> {
     }
 
     // Copied out first: writing an item asks the game.
-    let (links, diodes) = {
+    let (links, diodes, watchers) = {
         let r = redstone();
-        (r.links.clone(), r.diodes.clone())
+        (r.links.clone(), r.diodes.clone(), r.watchers.clone())
     };
+    for (pos, watcher) in watchers {
+        add(pos, "Watcher", write_watcher(&host, &watcher));
+    }
     for (pos, link) in links {
         add(pos, "Link", write_link(&host, &link));
     }
@@ -1482,6 +1532,13 @@ fn restore(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, c: &Compou
         crate::crusher::ID => {
             if let Some(crusher) = child(c, "Crusher") {
                 st.storage.crushers.insert(pos, read_crusher(&host, crusher));
+            }
+        }
+        crate::observers::THRESHOLD | crate::observers::SMART => {
+            let old = redstone().watchers.get(&pos).cloned();
+            if let (Some(c), Some(mut watcher)) = (child(c, "Watcher"), old) {
+                read_watcher(&host, c, &mut watcher);
+                redstone().watchers.insert(pos, watcher);
             }
         }
         crate::redstone::LINK => {

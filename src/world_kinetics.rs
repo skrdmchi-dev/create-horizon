@@ -78,6 +78,7 @@ pub fn is_kinetic_block(id: &str) -> bool {
             | "create:mechanical_bearing"
             | "create:powered_shaft"
             | "create:windmill_bearing"
+            | crate::boards::ID
     )
 }
 
@@ -297,6 +298,8 @@ impl KineticRecord {
                     bottom_shaft: self.bottom_shaft,
                 }
             }
+            // A cogwheel without a shaft, and without impact.
+            crate::boards::ID => Kind::EncasedCog { large: false, top_shaft: false, bottom_shaft: false },
             "create:gearbox" => Kind::Gearbox,
             "create:clutch" => Kind::Clutch {
                 powered: self.powered,

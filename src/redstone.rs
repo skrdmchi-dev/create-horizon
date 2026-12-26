@@ -13,6 +13,7 @@ use mod_api::*;
 use crate::engine::kinetics::{Axis, Pos};
 use crate::engine::placement::Direction as Dir;
 use crate::funnels::{Slot, horizontal_angle};
+use crate::observers::{SMART, THRESHOLD, Watcher};
 use crate::tunnels::add;
 use crate::{dir_from_api, dir_from_str, replace_prop_in_state_str as with};
 
@@ -266,6 +267,12 @@ pub struct Redstone {
     gone: Vec<[Pos; 2]>,
     /// Pulse blocks clicked on their value box, and by whom.
     pub clicked: Vec<(Pos, u128)>,
+    /// Threshold Switches and Smart Observers.
+    pub watchers: BTreeMap<Pos, Watcher>,
+    /// What went through a funnel this tick.
+    pub passed: Vec<(Pos, ItemKey)>,
+    /// What the Threshold Switch's window sent.
+    pub edits: Vec<crate::observers::Edit>,
 }
 
 static REDSTONE: Mutex<Redstone> = Mutex::new(Redstone {
@@ -273,6 +280,9 @@ static REDSTONE: Mutex<Redstone> = Mutex::new(Redstone {
     diodes: BTreeMap::new(),
     gone: Vec::new(),
     clicked: Vec::new(),
+    watchers: BTreeMap::new(),
+    passed: Vec::new(),
+    edits: Vec::new(),
 });
 
 /// Don't call the game with the result in hand.
@@ -359,6 +369,19 @@ impl Redstone {
                 }
             }
         }
+        match id.filter(|i| matches!(*i, SMART | THRESHOLD)) {
+            // Another one of the same kind is only turned, or shows another level.
+            Some(id) => {
+                let smart = |w: &Watcher| matches!(w.kind, crate::observers::Kind::Smart(_));
+                let same = self.watchers.get(&pos).is_some_and(|w| smart(w) == (id == SMART));
+                if !same && let Some(new) = Watcher::of(id) {
+                    self.watchers.insert(pos, new);
+                }
+            }
+            None => {
+                self.watchers.remove(&pos);
+            }
+        }
         match text.and_then(|t| Some((Kind::of(id_of(t))?, facing_of(t)))) {
             Some((kind, facing)) => {
                 let diode = self.diodes.entry(pos).or_insert_with(|| Diode::new(kind, facing));
@@ -380,7 +403,7 @@ pub fn set_state(pos: Pos, text: Option<&str>) {
 
 /// Whether a change to or from this block is one to follow.
 pub fn follows(id: &str) -> bool {
-    id == LINK || DIODES.contains(&id)
+    matches!(id, LINK | THRESHOLD | SMART) || DIODES.contains(&id)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -490,7 +513,7 @@ pub fn classify(
     hit: [f64; 3],
 ) -> Option<Click> {
     let id = id_of(text);
-    if !follows(id) {
+    if !follows(id) || crate::observers::is(text) {
         return None;
     }
     if held == Some(WRENCH) {

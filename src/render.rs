@@ -890,7 +890,7 @@ pub fn draw_kinetics(
                     head_light,
                 ));
             }
-            crate::crafter_hooks::ID => {
+            crate::crafter_hooks::ID | crate::boards::ID => {
                 cogs_shaftless.push(make_instance(pos, world_spin_y(axis_dir, deg, [0.0; 3]), light));
             }
             "create:mechanical_mixer" => {
@@ -2842,6 +2842,31 @@ pub fn draw_redstone(
 
     let link_pose = |facing, first| slot_pose(link_slot(facing, first)).scale(LINK_SCALE / 0.5);
     let mut quads = Vec::new();
+    let watched: Vec<_> = {
+        let r = redstone();
+        let near = r.watchers.iter().filter(|(p, _)| away(p) <= 100.0);
+        near.filter_map(|(p, w)| Some((*p, w.filter.clone()?))).collect()
+    };
+    for (pos, item) in &watched {
+        let state = level.and_then(|l| crate::belt_hooks::block_string(host, l, *pos));
+        let (Some(state), Some(id)) = (state, names.get(&item.item())) else { continue };
+        for side in Dir::ALL {
+            let Some(slot) = crate::observers::slot_on(&state, side) else { continue };
+            let light = sample_light(host, level, crate::tunnels::add(*pos, side.vector()));
+            match models.item_look(id) {
+                Some(look) => {
+                    let named = (id.as_str(), Some(item));
+                    if let Some(copy) = filter_copy(host, models, &look, named, *pos, slot_pose(slot), light) {
+                        submit_parts(draw, Some(look.model), &[copy]);
+                    }
+                }
+                None => push_filter_box(&mut quads, *pos, slot_pose(slot), id),
+            }
+        }
+    }
+    if let Some((pos, slot)) = crate::observers::aimed_slot(host).filter(|_| host.current_screen().is_none()) {
+        push_slot_corners(&mut quads, pos, slot_pose(slot), watched.iter().any(|(p, _)| *p == pos));
+    }
     for (pos, link) in &links {
         let light = sample_light(host, level, *pos);
         for (i, item) in link.items.iter().enumerate() {
