@@ -500,6 +500,7 @@ try {
             @("create:deployer[facing=south]", "Filtering:{$dirt}", "Filter:\{[^}]*dirt"),
             @("create:basin", "Filtering:{$dirt}", "Filter:\{[^}]*dirt"),
             @("create:mechanical_saw[facing=up]", "Filtering:{$dirt}", "Filter:\{[^}]*dirt"),
+            @("create:linear_chassis[axis=x]", "Chassis:{Value:11,Row:0}", "Chassis:\{Row:0,Value:11"),
             @("create:content_observer[facing=south]", "Filtering:{$dirt}", "Filter:\{[^}]*dirt"),
             @("create:smart_fluid_pipe[face=floor,facing=south]", "Filtering:{$dirt}", "Filter:\{[^}]*dirt"))
         foreach ($m in $all) {

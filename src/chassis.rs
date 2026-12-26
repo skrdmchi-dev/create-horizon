@@ -233,6 +233,16 @@ pub fn set(pos: Pos, value: i32) {
     SET.lock().push((pos, (value + 1).clamp(1, i32::from(MAX_RANGE)) as u8, all));
 }
 
+/// What a Clipboard copies from the one there, as `getValueSettings`.
+pub fn copied(pos: Pos) -> i32 {
+    i32::from(RANGES.lock().get(&pos).map_or(DEFAULT_RANGE, |r| r[0])) - 1
+}
+
+/// `setValueSettings` from a Clipboard, which never changes the whole group.
+pub fn paste(pos: Pos, value: i32) {
+    SET.lock().push((pos, (value + 1).clamp(1, i32::from(MAX_RANGE)) as u8, false));
+}
+
 pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
     let set = std::mem::take(&mut *SET.lock());
     for (pos, range, all) in set {
