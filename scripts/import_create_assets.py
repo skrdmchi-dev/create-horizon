@@ -783,6 +783,40 @@ def import_frogport(source: str, create_assets: str) -> int:
     return len(copies)
 
 
+def import_cloths(source: str, create_assets: str) -> int:
+    """`--cloths <Create source>`: the corners of a Table Cloth in every look, and the price tags."""
+    main = os.path.join(source, "src", "main", "resources", "assets", "create")
+    models = os.path.join(main, "models", "block", "table_cloth")
+    textures = os.path.join(main, "textures", "block", "table_cloth")
+    for name in os.listdir(textures):
+        target = os.path.join(create_assets, "textures", "block", "table_cloth", name)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copy(os.path.join(textures, name), target)
+    looks = sorted(n[:-4] for n in os.listdir(textures) if n.endswith(".png") and n != "price_tag.png")
+    count = 0
+
+    def write(name, model):
+        nonlocal count
+        with open(os.path.join(create_assets, "models", "block", "table_cloth", f"{name}.json"), "w") as f:
+            json.dump(model, f)
+        count += 1
+
+    def load(name):
+        with open(os.path.join(models, f"{name}.json")) as f:
+            return json.load(f)
+
+    os.makedirs(os.path.join(create_assets, "models", "block", "table_cloth"), exist_ok=True)
+    for corner in ("south_west", "north_west", "north_east", "south_east"):
+        model = load(corner)
+        for look in looks:
+            texture = f"create:block/table_cloth/{look}"
+            write(f"{look}_{corner}", model | {
+                "render_type": "minecraft:cutout_mipped", "textures": {"0": texture, "particle": texture}})
+    for name in ("price_tag_side", "price_tag_top"):
+        write(name, load(name) | {"render_type": "minecraft:cutout"})
+    return count
+
+
 def import_gauge(source: str, create_assets: str) -> int:
     """`--gauge <Create source>`: the panels, lights and arrows of a Factory Gauge, and its window."""
     main = os.path.join(source, "src", "main", "resources", "assets", "create")
@@ -1146,6 +1180,10 @@ def main():
     if "--frogport" in sys.argv[1:]:
         n = import_frogport(sys.argv[sys.argv.index("--frogport") + 1], os.path.join(repo_root, "assets", "create"))
         print(f"Wrote {n} Frogport files")
+        return
+    if "--cloths" in sys.argv[1:]:
+        n = import_cloths(sys.argv[sys.argv.index("--cloths") + 1], os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote {n} Table Cloth models")
         return
     if "--gauge" in sys.argv[1:]:
         n = import_gauge(sys.argv[sys.argv.index("--gauge") + 1], os.path.join(repo_root, "assets", "create"))

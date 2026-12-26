@@ -416,7 +416,12 @@ pub fn open(host: &dyn ClientHost, burner: Pos) -> bool {
     let Some(player) = host.local_player().map(|p| p.uuid()) else { return false };
     let slot = host.local_selected_slot().map_or(0, usize::from);
     let held = host.local_inventory().and_then(|mut all| all.get_mut(slot)?.take());
-    let held = held.filter(|s| resolve_item_id(host, s.item()).as_deref() == Some(crate::requester::ID));
+    let id = held.as_ref().and_then(|s| resolve_item_id(host, s.item()));
+    // `interactWithShop`: the server takes the payment.
+    if id.as_deref() == Some(crate::cloths::LIST) {
+        return false;
+    }
+    let held = held.filter(|_| id.is_some_and(|id| id == crate::requester::ID || crate::cloths::is_cloth(&id)));
     let Ok(mut st) = state().lock() else { return false };
     let Some(pos) = ticker_beside(&st.stock, burner) else { return false };
     let Some(ticker) = st.stock.tickers.get(&pos) else { return false };

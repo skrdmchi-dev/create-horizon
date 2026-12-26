@@ -5,13 +5,13 @@
 param(
     [Parameter(Mandatory)][string]$Build,
     [string]$Tag = "after",
-    [ValidateSet("", "order", "links", "request", "restock", "recipe", "merge")][string]$Part = "",
+    [ValidateSet("", "order", "links", "request", "restock", "recipe", "merge", "shop")][string]$Part = "",
     [string]$Version = "nightly-2026-12-20-c666da0"
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "stock-verify\$Tag"
-$parts = "order", "links", "request", "restock", "recipe", "merge"
+$parts = "order", "links", "request", "restock", "recipe", "merge", "shop"
 if (-not $Part) {
     $children = foreach ($p in $parts) {
         Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $Build -Tag $Tag -Part $p"
@@ -304,6 +304,48 @@ try {
         Do-Ctl command "item replace block 11 120 2 container.0 with create:cardboard_package_12x12[create:package_contents=[{slot:0,item:{id:'minecraft:apple',count:3}}]]"; Do-Ctl wait 45
         Do-Ctl setblock 12 121 2 minecraft:redstone_block; Do-Ctl wait 40; Restart; Do-Ctl select 1; Stand 11.5 121 5.0; Do-Ctl wait 40; Shot "06_after_restart"; Click 11.5 122.0 2.5; Do-Ctl wait 4; $held = (Ctl inventory).Trim(); Add-Content $log $held
         Note ("{0} a package without an order gets the address of the sign, and stays over a restart" -f $(if ($held -match 'package_address[^,}]*Depot' -and $held -match 'minecraft:apple') { "PASS" } else { "FAIL" }))
+    }
+    if ($Part -eq "shop") {
+        Store 2 2 @("minecraft:wheat 64", "minecraft:diamond 3")
+        Hold "create:stock_link" 1; Stand 4.0 121 5.0; Shot "00_size"; Screen-Size; Aim 2 121 2 south
+        Hold "create:stock_ticker" 1; Aim 2 121 3 south; Stand 7.0 120 5.5; Aim 8 119 3 up; Do-Ctl setblock 9 120 3 "create:blaze_burner[blaze=smouldering,facing=south]"; Do-Ctl wait 10
+        # Plain cloths first: a row of three over tables, and things laid on one of them.
+        foreach ($i in 14..16) { Do-Ctl setblock $i 120 2 minecraft:spruce_planks }
+        Hold "create:red_table_cloth" 3; Stand 15.0 120 6.0; Aim 14 120 2 up; State "a cloth lies on the table" "red_table_cloth" 14 121 2
+        Click 14.95 121.0625 2.5; State "the next goes beside it" "red_table_cloth" 15 121 2; Do-Ctl setblock 16 121 2 create:copper_table_cloth
+        foreach ($i in "minecraft:apple", "minecraft:diamond_block", "minecraft:iron_sword") { Hold $i 1; Click 14.4 121.0625 2.6; Do-Ctl wait 4 }
+        Do-Ctl select 9; Quiet; Do-Ctl look-at 15.2 121.0 2.5; Do-Ctl wait 4; Shot "01_cloths"
+        Do-Ctl command "clear @s"; Do-Ctl select 1; Click 14.4 121.0625 2.6; Has "an empty hand takes the last one back" "items entity @s hotbar.0 minecraft:iron_sword"
+        # Programmed at the keeper: four wheat and a diamond.
+        Hold "create:white_table_cloth" 1; Stand 8.5 120 6.5; Click 9.5 120.5 3.9; Do-Ctl wait 45
+        $rest = ($h - 10 - 116) % 20; $tall = [math]::Min($h - 10 - $rest, 456); $x = [math]::Floor(($w - 226) / 2); $y = [math]::Floor(($h - $tall) / 2)
+        foreach ($n in 1..4) { Do-Ctl click-at ($x + 33) ($y + 46) }; Do-Ctl click-at ($x + 53) ($y + 46)
+        Do-Ctl click-at ($x + 40) ($y + $tall - 31); Do-Ctl type "Counter"; Do-Ctl wait 3; Shot "02_ordered"; Do-Ctl click-at ($x + 180) ($y + $tall - 30); Do-Ctl wait 10
+        Has "the cloth knows what it sells" "items entity @s hotbar.0 *[minecraft:custom_data]"
+        Do-Ctl open-inventory; Do-Ctl wait 10; Do-Ctl mouse-move ([int]($w * 0.373)) ([int]($h * 0.644)); Do-Ctl wait 4; Shot "03_item"; Do-Ctl key esc tap; Do-Ctl wait 5
+        Do-Ctl setblock 5 120 8 minecraft:spruce_planks; Stand 5.5 120 11.5; Aim 5 120 8 up; State "the shop stands" "white_table_cloth" 5 121 8; Says "it knows its keeper" "[Cc]onnected to Stock"
+        Do-Ctl wait 15; Quiet; Do-Ctl look-at 5.5 121.0 8.5; Do-Ctl wait 20; Shot "04_shop"
+        # Nothing is sold without a price. The tag hangs on the skirt, before the table.
+        Do-Ctl command "clear @s"; Do-Ctl select 1; Click 5.5 121.06 8.5; Says "no price yet" "price first"
+        Hold "minecraft:iron_ingot" 1; Do-Ctl look-at 5.75 120.83 9.06; Do-Ctl wait 4; Shot "05_tag"; Click 5.75 120.83 9.06; Do-Ctl wait 4; Shot "06_priced"
+        Do-Ctl command "clear @s"; Amount 5.75 120.83 9.06 5 "07_amount"; Do-Ctl look-at 5.5 121.06 8.5; Do-Ctl wait 20; Shot "08_overlay"
+        Hold "minecraft:stick" 1; Click 5.5 121.06 8.5; Says "a full hand buys nothing" "[Ee]mpty hand"
+        # Two purchases on a list, a third one is more than there are diamonds.
+        Do-Ctl command "clear @s"; Do-Ctl select 1; Click 5.5 121.06 8.5; Do-Ctl wait 4; Has "a list is in the hand" "items entity @s hotbar.0 create:shopping_list"; Click 5.5 121.06 8.5; Do-Ctl wait 20; Shot "09_two"
+        Do-Ctl open-inventory; Do-Ctl wait 10; Do-Ctl mouse-move ([int]($w * 0.373)) ([int]($h * 0.644)); Do-Ctl wait 4; Shot "10_list"; Do-Ctl key esc tap; Do-Ctl wait 5
+        Click 5.5 121.06 8.5; Click 5.5 121.06 8.5; Says "no more than there are" "[Ss]tock limit"
+        # Handed to the keeper, first without the money.
+        Stand 8.5 120 6.5; Click 9.5 120.5 3.9; Says "too poor" "cannot afford"
+        Do-Ctl command "item replace entity @s hotbar.3 with minecraft:iron_ingot 20"; Click 9.5 120.5 3.9; Do-Ctl wait 10; Shot "11_paid"; Do-Ctl wait 40
+        Has "fifteen ingots were paid" "items entity @s hotbar.3 minecraft:iron_ingot[count=5]"; Hasnt "the list is gone" "items entity @s hotbar.0 create:shopping_list"
+        Holds "twelve wheat were sent" '"count":52,"item":"minecraft:wheat"' 2 120 2; Holds "and the three diamonds" "^(?!.*diamond)" 2 120 2
+        Do-Ctl select 1; Stand 4.0 121 5.0; Click 2.5 122.0 2.5; Do-Ctl wait 4; $held = (Ctl inventory).Trim(); Add-Content $log $held; Note ("{0} the package goes to the shop's address" -f $(if ($held -match 'package_address[^,}]*Counter' -and $held -match 'count:12,id:\\"minecraft:wheat') { "PASS" } else { "FAIL" }))
+        Do-Ctl command "clear @s"; Restart; Do-Ctl select 1; Stand 5.5 120 11.5; Do-Ctl look-at 5.5 121.06 8.5; Do-Ctl wait 40; Shot "12_after_restart"; Click 5.5 121.06 8.5; Says "sold out" "[Oo]ut of [Ss]tock"
+        Stand 8.5 120 6.5; Do-Ctl look-at 8.5 120.5 3.6; Do-Ctl wait 10; Shot "13_register"; Click 8.5 120.5 3.6; Do-Ctl wait 4; Has "the ticker hands out the payment" "items entity @s hotbar.* minecraft:iron_ingot[count=15]"
+        # A broken shop is the item it was, a list is thrown away by a sneaking click.
+        Do-Ctl command "clear @s"; Stand 5.5 120 11.5; Do-Ctl command "setblock 5 121 8 air destroy"; Do-Ctl wait 4; Has "it drops as a shop" "items entity @e[type=item] contents *[minecraft:custom_data]"
+        Stand 15.0 120 6.0; Hold "create:shopping_list" 1; Sneak $true; Click 14.4 121.0625 2.6; Sneak $false; Says "the list is thrown away" "discarded"; Hasnt "and is gone" "items entity @s hotbar.0 *"
+        Has "the advancement" "entity @s[advancements={create:table_cloth_shop=true}]"
     }
 }
 catch { Note "FAILED: $_" }

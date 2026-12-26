@@ -74,6 +74,7 @@ mod windmills;
 mod carried_tools;
 mod contraptions;
 mod turning;
+mod cloths;
 mod gauge_hooks;
 mod gauge_screen;
 mod gauges;
@@ -197,6 +198,7 @@ struct CreateState {
     chains: conveyor_hooks::Chains,
     frog: frogport_hooks::Client,
     gauges: gauge_hooks::Gauging,
+    cloths: cloths::Cloths,
     stock_ui: Option<stock_screen::Ui>,
     requester_ui: Option<requester::Ui>,
     sequencer_ui: Option<gearshifts::Ui>,
@@ -256,6 +258,7 @@ impl CreateState {
         self.chains.forget();
         self.frog = frogport_hooks::Client::default();
         self.gauges = gauge_hooks::Gauging::default();
+        self.cloths = cloths::Cloths::default();
         frogport_hooks::forget_world();
         self.stock_ui = None;
         self.requester_ui = None;
@@ -327,6 +330,9 @@ impl CreateState {
                 let count = panel.hovered.value.max(0) as u32;
                 self.gauges.asks.push(gauge_hooks::Ask::Amount { at, count, up_to: panel.hovered.row == 0 });
             }
+        } else if panel.board == value_settings::Board::Price {
+            let change = funnel_hooks::FilterChange::Price(panel.hovered.value.max(1) as u32);
+            self.pending_filters.push((panel.pos, change));
         } else if panel.board == value_settings::Board::Interval {
             let change = funnel_hooks::FilterChange::Interval(panel.hovered.row, panel.hovered.value);
             self.pending_filters.push((panel.pos, change));
@@ -642,6 +648,20 @@ fn make_stack(host: &dyn Host, id: &str, count: u32) -> Option<ItemStack> {
 fn goggles_item_key(host: &dyn Host) -> Option<ItemKey> {
     let ident = Identifier::parse("create:goggles").ok()?;
     host.item_key(&ident)
+}
+
+/// `ShoppingListItem.use`: a sneaking click with the list.
+fn throws_list_away(host: &HostSide, player: u128, stack: Option<&ItemStack>) -> bool {
+    let Some(stack) = stack else { return false };
+    match host {
+        HostSide::Client(client) => {
+            client.is_key_down("key.keyboard.left.shift") && cloths::is_list(&**client, stack)
+        }
+        HostSide::Server(server) => {
+            cloths::is_list(&**server, stack)
+                && server.player(player).and_then(|p| p.is_secondary_use_active(&**server)).unwrap_or(false)
+        }
+    }
 }
 
 fn is_replaceable_state(s: &str) -> bool {
@@ -1561,6 +1581,7 @@ fn apply_block_change(
         st.stock.set_state(pos, on_network);
         frogport_hooks::set_state(&mut st, pos, id == frogport_hooks::ID);
         gauge_hooks::set_state(&mut st, pos, gauge);
+        cloths::set_state(&mut st, pos, id);
         st.chains.set_state(pos, id == conveyor_hooks::ID);
         drill::neighbour_changed(&mut st, pos);
         st.belts.set_state(pos, belt);
@@ -1676,6 +1697,7 @@ fn draw_machines(
             arm_selection,
             stock,
             gauges,
+            cloths,
             links,
             chains,
             frog,
@@ -1689,6 +1711,7 @@ fn draw_machines(
         render::draw_conveyors(host, models, item_names, kinetics, chains, view, partial, draw);
         render::draw_frogports(host, models, item_names, storage, chains, frog, view, partial, draw);
         render::draw_gauges(host, models, item_names, gauges, &links.glow, view, partial, draw);
+        render::draw_cloths(host, models, item_names, cloths, view, partial, draw);
         render::draw_arms(host, models, item_names, kinetics, storage, arm_selection, view, partial, draw);
         render::draw_windmills(host, models, item_names, storage, view, partial, draw);
         render::draw_actuators(host, models, storage, view, partial, draw);
@@ -1789,6 +1812,7 @@ fn adopt_block(
     st.stock.set_state(pos, None);
     frogport_hooks::set_state(st, pos, false);
     gauge_hooks::set_state(st, pos, None);
+    cloths::set_state(st, pos, "");
     st.chains.set_state(pos, false);
     let held = st.storage.vaults.set_state(pos, None);
     st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
@@ -1843,6 +1867,7 @@ fn adopt_ghost(st: &mut CreateState, pos: [i32; 3], s: &str, above_basin: bool) 
     st.stock.set_state(pos, stock_hooks::layout_of(s));
     frogport_hooks::set_state(st, pos, p.id == frogport_hooks::ID);
     gauge_hooks::set_state(st, pos, gauge_hooks::layout_of(s));
+    cloths::set_state(st, pos, p.id);
     st.chains.set_state(pos, p.id == conveyor_hooks::ID);
     if let Some(layout) = packager_hooks::layout(s) {
         let _ = packager_hooks::set_state(&mut st.storage, pos, Some(layout));
@@ -2383,6 +2408,7 @@ impl Hooks for CreateMod {
     fn item_tooltip(&self, host: &dyn ClientHost, event: &mut mod_api::ItemTooltipEvent<'_>) {
         let _in = dims::at(&*host);
         stock_hooks::item_tooltip(host, event);
+        cloths::item_tooltip(host, event);
         jei::item_tooltip(host, event);
     }
 
@@ -2412,6 +2438,7 @@ impl Hooks for CreateMod {
         conveyor_hooks::client_tick(host);
         frogport_hooks::client_tick(host);
         gauge_hooks::client_tick(host);
+        cloths::client_tick(host);
         let use_down = host
             .mapping("key.use")
             .ok()
@@ -2476,6 +2503,7 @@ impl Hooks for CreateMod {
                 .or_else(|| actuators::aimed_slot(host).map(|(pos, ..)| pos))
                 .or_else(|| steam_hooks::aimed_slot(host).map(|(pos, ..)| pos))
                 .or(aimed_gauge.map(|at| at.pos))
+                .or_else(|| cloths::aimed(host))
                 .or_else(|| match redstone::aimed(host)? {
                     redstone::Aimed::Interval(pos) => Some(pos),
                     redstone::Aimed::Tone(..) => None,
@@ -2640,6 +2668,10 @@ impl Hooks for CreateMod {
                         .or_else(|| {
                             let gauge = st.gauges.all.get(held_gauge?)?;
                             Some((value_settings::Board::Gauge, i32::from(!gauge.up_to), gauge.count as i32))
+                        })
+                        .or_else(|| {
+                            let cloth = st.cloths.all.get(&pos).filter(|c| c.price.is_some())?;
+                            Some((value_settings::Board::Price, 0, cloth.amount as i32))
                         });
                     if !use_down {
                         if held_gauge.is_some() {
@@ -2648,7 +2680,7 @@ impl Hooks for CreateMod {
                             if let Some(player) = host.local_player() {
                                 redstone::redstone().clicked.push((pos, player.uuid()));
                             }
-                        } else if mode.is_some() {
+                        } else if mode.is_some_and(|m| m.0 != value_settings::Board::Price) {
                             // `ScrollValueBehaviour` has no short interaction.
                         } else if let Some(player) = host.local_player() {
                             let change = funnel_hooks::FilterChange::Item {
@@ -3059,7 +3091,7 @@ impl Hooks for CreateMod {
             }
         }
 
-        if let Some(tip) = gauge_hooks::hover_tip(host) {
+        if let Some(tip) = gauge_hooks::hover_tip(host).or_else(|| cloths::hover_tip(host)) {
             let tip: Vec<&str> = tip.iter().map(String::as_str).collect();
             value_settings::draw_hover_tip(event.draw, &tip);
         }
@@ -3231,6 +3263,17 @@ impl Hooks for CreateMod {
                     st.goggles_hud.hover_frames = 0;
                 }
             }
+            return;
+        }
+
+        if parsed.id == stock_hooks::TICKER
+            && let Some(lines) = cloths::register_lines(host, bpos)
+            && let Ok(mut st) = state().lock()
+        {
+            goggles_hud::draw_chute_goggles_overlay(&mut st.goggles_hud, event.draw, goggles_key, &lines, true);
+            return;
+        }
+        if cloths::draw_overlay(host, event.draw) {
             return;
         }
 
@@ -3447,6 +3490,13 @@ impl Hooks for CreateMod {
         }
         let click_face = Dir::from_vector(event.click.hit.face).unwrap_or(Dir::Up);
         let click_point = event.click.hit.point;
+        if throws_list_away(&host, event.click.player, event.click.stack) {
+            if let HostSide::Server(server) = host {
+                cloths::discard(server, event.click.player);
+            }
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
+        }
 
         // CRITICAL 1:1 FIX: Also cancel on `LogicalSide::Client` for Basin buckets, Blaze Burner
         // fuel, Hand Crank, Depot, and Placement Helpers so vanilla `BucketItem.use()` NEVER
@@ -3471,6 +3521,19 @@ impl Hooks for CreateMod {
                 .stack
                 .and_then(|s| resolve_item_id(client, s.item()));
 
+            if dims::runs()
+                && let Some(who) = client.local_player()
+                && let Some((pos, face, point)) = cloths::clicked(client, who.entity(), click_point)
+                && let Some(text) = belt_hooks::block_string(client, level, pos)
+                && let Some(click) =
+                    cloths::classify(&text, pos, held_id.as_deref(), event.click.player, sneaking, face, point)
+            {
+                if let Ok(mut st) = state().lock() {
+                    cloths::click_client(&mut st, pos, click);
+                }
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
             if dims::runs() {
                 if let Some(click) = arm_hooks::classify(
                     client, level, &state_str, event.click.pos, held_id.as_deref(), sneaking, click_face, click_point,
@@ -3826,6 +3889,17 @@ impl Hooks for CreateMod {
             .and_then(|p| p.is_secondary_use_active(server))
             .unwrap_or(false);
 
+        if dims::runs()
+            && let Some(who) = player.as_ref()
+            && let Some((pos, face, point)) = cloths::clicked(&*server, who.entity(), click_point)
+            && let Some(text) = belt_hooks::block_string(&*server, level, pos)
+            && let Some(click) =
+                cloths::classify(&text, pos, held_id.as_deref(), event.click.player, sneaking, face, point)
+            && cloths::click_server(server, level, pos, event.click.player, point, click)
+        {
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
+        }
         if dims::runs() {
             if let Some(click) = funnel_hooks::classify(
                 &state_str,
@@ -3886,7 +3960,7 @@ impl Hooks for CreateMod {
                 && !(sneaking && held_id.is_some())
                 && stock_hooks::is_keeper(pos)
             {
-                stock_hooks::keeper_clicked(server, pos, event.click.player);
+                stock_hooks::keeper_clicked(server, level, pos, event.click.player);
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
@@ -4422,6 +4496,13 @@ impl Hooks for CreateMod {
         event: &mut RightClickItemEvent<'_>,
     ) -> Flow {
         let _in = dims::at_side(&host);
+        if event.click.hand == Hand::Main && throws_list_away(&host, event.click.player, Some(event.click.stack)) {
+            if let HostSide::Server(server) = host {
+                cloths::discard(server, event.click.player);
+            }
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
+        }
         let clears = match &host {
             HostSide::Client(client) => stock_hooks::clears(&**client, event.click.stack),
             HostSide::Server(server) => stock_hooks::clears(&**server, event.click.stack),
@@ -4572,7 +4653,14 @@ impl Hooks for CreateMod {
             return Flow::Cancel;
         }
         stock_hooks::block_placed(host, event);
+        cloths::block_placed(host, event);
         frogport_hooks::block_placed(host, event);
+        Flow::Continue
+    }
+
+    fn block_drops(&self, _: &dyn mod_api::LevelHost, event: &mut mod_api::BlockDropsEvent<'_>) -> Flow {
+        let _in = dims::enter(event.dimension);
+        cloths::block_drops(event);
         Flow::Continue
     }
 
@@ -5007,6 +5095,7 @@ impl CreateMod {
             stock_hooks::tick(host, overworld, &mut st, &mut stock_writes);
             frogport_hooks::tick(host, overworld, &mut st, &mut frogport_writes);
             gauge_hooks::tick(host, overworld, &mut st, &mut gauge_writes);
+            cloths::tick(&*host, overworld, &mut st);
             conveyor_hooks::tick(host, overworld, &mut st);
             vault_hooks::tick(&mut st, &mut vault_writes);
             pipe_hooks::tick(host, overworld, &mut st, &mut pipe_writes);

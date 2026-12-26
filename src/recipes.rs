@@ -206,6 +206,8 @@ pub struct MachineStorage {
     pub crafters: crate::crafter_hooks::Crafters<mod_api::ItemStack>,
     pub arms: HashMap<BlockKey3, crate::arm_hooks::Arm>,
     pub vaults: crate::vault_hooks::Vaults,
+    /// The payments in each Stock Ticker.
+    pub registers: HashMap<BlockKey3, crate::cloths::Register<ItemStack>>,
     pub windmills: crate::windmills::Windmills,
     pub actuators: crate::actuators::Actuators,
     pub bodies: crate::contraptions::Bodies,
