@@ -285,7 +285,7 @@ fn a_smart_chute_filters_counts_and_stops_on_redstone() {
     line.set_state(at, Some(ChuteState { powered: true, ..SMART }));
     run(&mut line, &mut world, 20);
     assert_eq!(world.chests[&[0, 2, 0]][0].count, 64);
-    assert_eq!(line.get_mut(at).unwrap().insert(&stack("iron", 1), true), 0);
+    assert_eq!(line.get_mut(at).unwrap().insert(&stack("iron", 1), true, &|f, i| f == i), 0);
     line.set_state(at, Some(SMART));
     run(&mut line, &mut world, 1);
     assert_eq!(line.get(at).unwrap().item, Some(stack("cobble", 64)));

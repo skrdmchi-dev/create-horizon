@@ -1543,7 +1543,7 @@ mod tests {
 
         for (filter, passes) in [("minecraft:water", true), ("minecraft:lava", false)] {
             let (mut w, mut p) = line("minecraft:water");
-            w.filter = Some(HeldItem::new(filter, 1));
+            w.filter = Some(filter.into());
             w.put(&mut p, [1, 0, 0], "create:smart_fluid_pipe[face=floor,facing=east]");
             w.tank_at([4, 0, 0], None);
             w.run(&mut p, 80);

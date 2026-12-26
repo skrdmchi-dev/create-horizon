@@ -492,8 +492,8 @@ mod tests {
     #[test]
     fn one_item_at_a_time_and_unknown_items_pass_through() {
         let mut saw = SawState::default();
-        assert!(saw.insert(HeldItem::new("minecraft:diamond", 1)));
-        assert!(!saw.insert(HeldItem::new("minecraft:diamond", 1)));
+        assert!(saw.insert(HeldItem::new("minecraft:diamond", 1), &PLAIN));
+        assert!(!saw.insert(HeldItem::new("minecraft:diamond", 1), &PLAIN));
         assert_eq!(saw.cycle.duration, 10.0);
         saw.apply(&PLAIN);
         assert_eq!(saw.take_all()[0].item_id, "minecraft:diamond");

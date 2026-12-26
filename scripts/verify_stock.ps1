@@ -5,13 +5,13 @@
 param(
     [Parameter(Mandatory)][string]$Build,
     [string]$Tag = "after",
-    [ValidateSet("", "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper")][string]$Part = "",
+    [ValidateSet("", "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes")][string]$Part = "",
     [string]$Version = "nightly-2026-12-20-c666da0"
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "stock-verify\$Tag"
-$parts = "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper"
+$parts = "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes"
 if (-not $Part) {
     $children = foreach ($p in $parts) {
         Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $Build -Tag $Tag -Part $p"
@@ -367,6 +367,47 @@ try {
         Has "the villager was paid" "items entity @s hotbar.3 minecraft:iron_ingot[count=19]"; Holds "and the wheat was sent" '"count":63,"item":"minecraft:wheat"' 2 120 2
         Restart; Do-Ctl select 1; Stand 8.5 120 6.5; Do-Ctl wait 30; Do-Ctl look-at 9.0 121.0 3.5; Do-Ctl wait 5; Shot "06_after_restart"
         Do-Ctl command "kill @e[type=villager]"; Do-Ctl wait 40; Click 8.5 120.5 3.6; Do-Ctl wait 4; Click 8.5 120.5 3.6; Says "nobody keeps it" "[Ss]eat a mob"
+    }
+    # The window of a filter: its corner, from its size and how far down it sits.
+    function Corner($wide, $tall, $down) { $script:x = [math]::Truncate(($w - $wide) / 2) - 11; $script:y = [math]::Truncate(($h - $tall - 112) / 2) + $down; $script:ix = $x + 11 + [math]::Truncate(($wide - 176) / 2); $script:iy = $y + $tall + 4 }
+    function At($dx, $dy) { Do-Ctl click-at ($x + $dx + 8) ($y + $dy + 8); Do-Ctl wait 3 }
+    function Bar($n) { Do-Ctl click-at ($ix + 16 + 18 * $n) ($iy + 84); Do-Ctl wait 3 }
+    function Use-Item { Do-Ctl look-at 5.5 140 -20; Do-Ctl wait 3; Do-Ctl mouse right click; Do-Ctl wait 8 }
+    function Over-Item { Do-Ctl open-inventory; Do-Ctl wait 10; Do-Ctl scroll-at ([int]($w * 0.373)) ([int]($h * 0.644)) 1; Do-Ctl wait 4 }
+    # A chest over a Smart Chute over a chest, and a click on the chute's slot.
+    function Column($at) { Do-Ctl setblock $at 121 2 "minecraft:chest[facing=north]"; Do-Ctl setblock $at 122 2 "create:smart_chute[powered=false]"; Do-Ctl setblock $at 123 2 "minecraft:chest[facing=north]"; Stand ($at + 0.5) 122 5.2; Click ($at + 0.5) 122.69 2.97; Do-Ctl wait 4 }
+    function Drops($what, $at, $item) { Do-Ctl command "setblock $at 122 2 air destroy"; Do-Ctl wait 4; Has $what "entity @e[type=item,x=$at.5,y=122,z=2.5,distance=..3,nbt={Item:{id:'$item'}}]" }
+
+    if ($Part -eq "list") {
+        Shot "00_size"; Screen-Size; Corner 214 99 5
+        Do-Ctl command "item replace entity @s hotbar.0 with create:filter 2"; Do-Ctl command "item replace entity @s hotbar.1 with minecraft:iron_ingot 5"; Do-Ctl command "item replace entity @s hotbar.2 with minecraft:oak_slab 3"
+        Do-Ctl select 1; Use-Item; Shot "01_empty"; Bar 1; At 23 25; Bar 1; Bar 2; At 41 25; Bar 2; Shot "02_two"; At 181 75; Do-Ctl wait 10
+        Has "the item keeps the list" "items entity @s hotbar.0 create:filter[create:filter_items]"; Over-Item; Shot "03_tooltip"; Do-Ctl key esc tap; Do-Ctl wait 5
+        Use-Item; Shot "04_again"; At 18 75; At 60 75; Shot "05_deny"; At 36 75; At 181 75; Do-Ctl wait 10
+        # On a Smart Chute, in survival: one is used up, and comes back when another takes its place.
+        Do-Ctl command "gamemode survival"; Column 3; Has "one filter was used" "items entity @s hotbar.0 create:filter[count=1]"
+        Do-Ctl container 3 123 2 minecraft:cobblestone 30 0; Do-Ctl container 3 123 2 minecraft:iron_ingot 20 1; Do-Ctl container 3 123 2 minecraft:oak_slab 7 2; Do-Ctl wait 60; Shot "06_chute"
+        Holds "iron and slabs pass" '"count":20,"item":"minecraft:iron_ingot".*"count":7,"item":"minecraft:oak_slab"' 3 121 2; Holds "stone stays" '"count":30,"item":"minecraft:cobblestone"' 3 123 2
+        # On a saw it picks the recipe.
+        Do-Ctl setblock 8 121 2 "create:mechanical_saw[facing=up,axis_along_first=false]"; Do-Ctl setblock 8 120 2 create:creative_motor; Stand 8.5 122 5.0; Do-Ctl look-at 8.5 121.9 2.5; Do-Ctl wait 4; Shot "07_saw"
+        Do-Ctl select 2; Stand 3.5 122 5.2; Click 3.5 122.69 2.97; Do-Ctl wait 5; Has "it comes back for a plain item" "items entity @s hotbar.0 create:filter[count=2]"; Has "which is not used" "items entity @s hotbar.1 minecraft:iron_ingot[count=5]"
+        Do-Ctl select 1; Click 3.5 122.69 2.97; Do-Ctl command "gamemode creative"; Restart; Stand 3.5 122 5.2; Do-Ctl look-at 3.5 122.69 2.97; Do-Ctl wait 8; Shot "08_after_restart"
+        Do-Ctl container 3 123 2 minecraft:oak_slab 9 3; Do-Ctl wait 40; Holds "it still sorts after a restart" '"count":16,"item":"minecraft:oak_slab"' 3 121 2; Holds "and stone still stays" '"count":30,"item":"minecraft:cobblestone"' 3 123 2
+        Drops "it drops with the chute" 3 "create:filter"
+        Hold "minecraft:dirt" 1; Column 11; Drops "the chute itself drops" 11 "create:smart_chute"; Hasnt "a plain filter does not" "entity @e[type=item,nbt={Item:{id:'minecraft:dirt'}}]"
+    }
+    if ($Part -eq "attributes") {
+        Shot "00_size"; Screen-Size; Corner 241 85 7
+        Do-Ctl command "item replace entity @s hotbar.0 with create:attribute_filter 1"; Do-Ctl command "item replace entity @s hotbar.1 with minecraft:iron_ore 5"
+        Do-Ctl select 1; Use-Item; Shot "01_empty"; Bar 1; At 16 27; Bar 1; Do-Ctl scroll-at ($x + 60) ($y + 35) 1; Do-Ctl wait 3; Shot "02_choices"
+        At 182 26; Shot "03_added"; Do-Ctl scroll-at ($x + 24) ($y + 70) 1; Do-Ctl wait 3; Shot "04_chosen"; At 208 61; Do-Ctl wait 10
+        Has "the item keeps the attribute" "items entity @s hotbar.0 create:attribute_filter[create:attribute_filter_matched_attributes]"; Over-Item; Shot "05_tooltip"; Do-Ctl key esc tap; Do-Ctl wait 5
+        # The first attribute of ore is that it can be placed.
+        Column 3; Do-Ctl container 3 123 2 minecraft:stick 30 0; Do-Ctl container 3 123 2 minecraft:cobblestone 20 1; Do-Ctl wait 50; Shot "06_chute"
+        Holds "blocks pass" '"count":20,"item":"minecraft:cobblestone"' 3 121 2; Holds "sticks stay" '"count":30,"item":"minecraft:stick"' 3 123 2; Drops "it drops with the chute" 3 "create:attribute_filter"
+        Corner 218 79 7; Hold "create:package_filter" 1; Use-Item; Shot "07_package"; Do-Ctl type "Main*"; Do-Ctl wait 3; Shot "08_address"; At 185 55; Do-Ctl wait 10; Over-Item; Shot "09_tooltip"; Do-Ctl key esc tap; Do-Ctl wait 5
+        Column 8; $n = 0; foreach ($to in "Main Base", "Depot") { Do-Ctl command "item replace block 8 123 2 container.$n with create:cardboard_package_12x12[create:package_address='$to']"; $n++ }; Do-Ctl wait 50
+        Has "the package for Main passes" "items block 8 121 2 container.* create:cardboard_package_12x12[create:package_address='Main Base']"; Has "the other stays" "items block 8 123 2 container.* create:cardboard_package_12x12[create:package_address='Depot']"; Hasnt "only one went" "items block 8 123 2 container.* create:cardboard_package_12x12[create:package_address='Main Base']"
     }
 }
 catch { Note "FAILED: $_" }
