@@ -5093,6 +5093,14 @@ impl Hooks for CreateMod {
         Flow::Continue
     }
 
+    fn explosion_start(&self, host: &mut dyn ServerHost, event: &mut mod_api::ExplosionStartEvent<'_>) -> Flow {
+        let _in = dims::at(&*host);
+        if let Some(level) = current_level(host).filter(|_| !event.cancelled) {
+            sliding_doors::wind_bursts(host, level, event.explosion);
+        }
+        Flow::Continue
+    }
+
     fn entity_place(&self, host: &mut dyn ServerHost, event: &mut mod_api::EntityPlaceEvent) -> Flow {
         let _in = dims::at(&*host);
         if glue::block_placed(host, event)
