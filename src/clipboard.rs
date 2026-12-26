@@ -690,6 +690,7 @@ fn set_value(st: &mut CreateState, pos: Pos, key: &str, Setting { row, value }: 
         "SelectionMode" => FilterChange::TunnelMode(crate::tunnels::Mode::from_index(value)),
         "MovementMode" | "RotationDirection" => FilterChange::BearingSetting(value),
         "Timings" => FilterChange::Interval(row, value),
+        "Chassis" => return crate::chassis::paste(pos, value),
         "Settings" => FilterChange::Valve(row, value),
         "Speed" => {
             st.kinetics.set_motor_rpm(pos, Setting { row, value: value.max(1) }.to_rpm());
@@ -707,7 +708,8 @@ fn set_value(st: &mut CreateState, pos: Pos, key: &str, Setting { row, value }: 
 fn copy(host: &dyn Host, st: &CreateState, pos: Pos, side: Dir, text: &str) -> Option<Compound> {
     let mut all = Compound::new();
     let mut valid = st.gauges.all.0.contains_key(&pos);
-    if let Some((key, Setting { row, value })) = value_at(host, st, pos) {
+    let chassis = crate::chassis::of_state(text).map(|_| ("Chassis", Setting { row: 0, value: crate::chassis::copied(pos) }));
+    if let Some((key, Setting { row, value })) = chassis.or_else(|| value_at(host, st, pos)) {
         let mut c = Compound::new();
         put_int(&mut c, "Value", value);
         put_int(&mut c, "Row", row);
@@ -737,9 +739,9 @@ fn copy(host: &dyn Host, st: &CreateState, pos: Pos, side: Dir, text: &str) -> O
     valid.then_some(all)
 }
 
-const KEYS: [&str; 9] = [
+const KEYS: [&str; 10] = [
     "SelectionMode", "MovementMode", "RotationDirection", "Timings", "Settings", "Speed", "Filtering", "Frequencies",
-    "Block",
+    "Block", "Chassis",
 ];
 
 /// `readFromClipboard` of each part, simulated: whether any of what was copied fits here.
