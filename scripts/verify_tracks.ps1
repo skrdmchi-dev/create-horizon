@@ -56,7 +56,8 @@ function Shot($name) {
         if ($reply -notmatch "suspended") { break }
         Set-Window -1; $reply = Ctl screenshot (Join-Path $out "$name.png"); Set-Window -2
     }
-    if ($reply -match "error") { throw "no picture of ${name}: $($reply.Trim())" }
+    # The checks after it still count.
+    if ($reply -match "error") { Note "FAIL no picture of ${name}: $($reply.Trim())"; return }
     Note "shot $name"
 }
 $script:floor = $null
