@@ -403,6 +403,8 @@ for colour in ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pi
     SHAPES[f"{colour}_toolbox"] = TOOLBOX
     SHAPES[f"{colour}_postbox"] = POSTBOX
     SHAPES[f"{colour}_valve_handle"] = VALVE
+    # `SEAT_COLLISION_PLAYERS`: the game can't tell who stands on it. Create has 6 for all but players.
+    SHAPES[f"{colour}_seat"] = (((), lambda s: [(0, 0, 0, 16, 8, 16)]), ((), lambda s: [(0, 0, 0, 16, 3, 16)]))
 SHAPES["copper_valve_handle"] = VALVE
 
 

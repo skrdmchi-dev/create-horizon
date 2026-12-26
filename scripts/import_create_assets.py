@@ -686,6 +686,27 @@ def import_packages(source: str, create_assets: str) -> int:
     return len(copies) + len(items)
 
 
+def import_fixtures(source: str, create_assets: str) -> int:
+    """`--fixtures <Create source>`: what moves on the Analog Lever, Desk Bell and Cuckoo Clocks."""
+    main = os.path.join(source, "src", "main", "resources", "assets", "create", "models", "block")
+    parts = {
+        "analog_lever": ("handle", "indicator"),
+        "desk_bell": ("bell", "plunger"),
+        "cuckoo_clock": ("hour_hand", "minute_hand", "left_door", "right_door", "pig", "creeper"),
+    }
+    files = [(folder, f"{name}.json") for folder, names in parts.items() for name in names]
+    for folder, name in files:
+        target = os.path.join(create_assets, "models", "block", folder, name)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(os.path.join(main, folder, name)) as f:
+            model = json.load(f)
+        # Create turns some boxes inside out to show their inner faces, which the game refuses.
+        model["elements"] = [e for e in model["elements"] if all(a <= b for a, b in zip(e["from"], e["to"]))]
+        with open(target, "w") as f:
+            json.dump(model, f)
+    return len(files)
+
+
 def import_stock(source: str, create_assets: str) -> int:
     """`--stock <Create source>`: the order screen, the bulb and rings of a Stock Link, the hat of
     a Stock Keeper, and the network's sounds."""
@@ -1075,6 +1096,10 @@ def main():
     if "--steam" in sys.argv[1:]:
         n = import_steam(sys.argv[sys.argv.index("--steam") + 1], os.path.join(repo_root, "assets", "create"))
         print(f"Wrote {n} Steam Engine files")
+        return
+    if "--fixtures" in sys.argv[1:]:
+        n = import_fixtures(sys.argv[sys.argv.index("--fixtures") + 1], os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote {n} lever, bell and clock models")
         return
     if "--stock" in sys.argv[1:]:
         n = import_stock(sys.argv[sys.argv.index("--stock") + 1], os.path.join(repo_root, "assets", "create"))

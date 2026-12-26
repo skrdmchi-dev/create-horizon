@@ -113,11 +113,11 @@ fn random(bound: u32) -> u32 {
 }
 
 /// Without the mod's state, which may be in use.
-fn item_id(host: &dyn Host, key: mod_api::ItemKey) -> Option<String> {
+pub fn item_id(host: &dyn Host, key: mod_api::ItemKey) -> Option<String> {
     Some(key.id(host)).filter(|id| !id.is_empty())
 }
 
-fn unit() -> f64 {
+pub fn unit() -> f64 {
     f64::from(random(10_000)) / 10_000.0
 }
 

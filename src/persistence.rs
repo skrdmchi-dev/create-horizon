@@ -1112,6 +1112,7 @@ fn write_watcher(items: &impl Items<ItemStack>, watcher: &crate::observers::Watc
     use crate::observers::Kind;
     let mut c = Compound::new();
     match &watcher.kind {
+        Kind::Hatch => {}
         Kind::Smart(ticks) => put_int(&mut c, "TurnOff", i32::from(*ticks)),
         Kind::Threshold(t) => {
             put_int(&mut c, "OnAboveAmount", t.on);
@@ -1137,6 +1138,7 @@ fn write_watcher(items: &impl Items<ItemStack>, watcher: &crate::observers::Watc
 fn read_watcher(items: &impl Items<ItemStack>, c: &Compound, watcher: &mut crate::observers::Watcher) {
     use crate::observers::Kind;
     match &mut watcher.kind {
+        Kind::Hatch => {}
         Kind::Smart(ticks) => *ticks = int(c, "TurnOff").unwrap_or(0) as u8,
         Kind::Threshold(t) => {
             t.on = int(c, "OnAboveAmount").unwrap_or(t.on);
@@ -1866,7 +1868,7 @@ pub fn restore_redstone(host: &dyn Host, all: &Mutex<Redstone>, pos: Pos, id: &s
             read_link(host, c, &mut link);
             lock().links.insert(pos, link);
         }
-    } else if crate::observers::is(id) {
+    } else if crate::observers::is(id) || id == crate::fixtures::HATCH {
         let old = lock().watchers.get(&pos).cloned();
         if let (Some(c), Some(mut watcher)) = (child(c, "Watcher"), old) {
             read_watcher(&host, c, &mut watcher);
