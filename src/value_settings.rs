@@ -403,8 +403,25 @@ pub fn sync_hovered_from_screen(panel: &mut Panel, screen: &ScreenView<'_>, shif
     }
 }
 
+thread_local! {
+    static TAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `showHoverTip` keeps only the last tip, and a clipboard's comes last. Draws it, if there is one, and
+/// skips every other this frame.
+pub fn draw_last_tip(draw: &mut dyn DrawContext, tip: Option<Vec<String>>) {
+    TAKEN.set(false);
+    if let Some(tip) = tip {
+        draw_hover_tip(draw, &tip.iter().map(String::as_str).collect::<Vec<_>>());
+        TAKEN.set(true);
+    }
+}
+
 /// `ValueSettingsClient.render`: a title and tips centred above the hotbar.
 pub fn draw_hover_tip(draw: &mut dyn DrawContext, lines: &[&str]) {
+    if TAKEN.get() {
+        return;
+    }
     let [sw, sh] = draw.size();
     let mut y = sh - 75.0 - 12.0 * lines.len() as f32;
     y = y.max(sh * 0.5 + 24.0);
