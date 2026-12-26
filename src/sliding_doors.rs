@@ -97,6 +97,12 @@ fn step(value: f32, open: bool) -> f32 {
     value + (to - value).clamp(-0.15, 0.15)
 }
 
+/// Placed beside a signal: the game opens it at once, before this mod has hidden it. In Create it is
+/// put down shut and opens after that, so it starts from there.
+fn just_placed(text: &str) -> bool {
+    flag(text, "open") && flag(text, "visible")
+}
+
 /// The server's side of a door, by its lower half.
 #[derive(Clone, Copy, Debug)]
 struct Door {
@@ -121,6 +127,8 @@ impl Door {
     fn new(text: &str, other: Option<&str>) -> Self {
         let (own, open) = (flag(text, "powered"), flag(text, "open"));
         let powered = own || open && other.is_some_and(|o| flag(o, "powered"));
+        // It is not open yet, so that the door beside it is taken along.
+        let open = open && !just_placed(text);
         Self { value: if open { 1.0 } else { 0.0 }, powered, own, open }
     }
 
@@ -216,6 +224,11 @@ fn tick(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) {
     let Some(mut text) = read(&*host, level, pos).filter(|t| prop(t, "half") == Some("lower")) else { return };
     let next = beside(&text, pos);
     let mut other = read(&*host, level, next).filter(|o| pairs(&text, o));
+    let is_new = !SERVER.lock().get_or_insert_default().contains_key(&pos);
+    if is_new && just_placed(&text) {
+        sound(host, level, pos, true, 1.0, pitch());
+        event(host, level, pos, true);
+    }
     let mut door = *SERVER
         .lock()
         .get_or_insert_default()
@@ -366,7 +379,7 @@ impl BlockEntityPart for DoorPart {
 
 impl Shown {
     fn new(text: &str) -> Self {
-        let open = flag(text, "open");
+        let open = flag(text, "open") && !just_placed(text);
         Self { value: [if open { 1.0 } else { 0.0 }; 2], bridge: if open { 2 } else { 0 } }
     }
 
@@ -474,7 +487,7 @@ mod tests {
         assert_eq!(verdict, Verdict { powered: true, open: Some(true), sound: true });
         // It loses its own signal while the other keeps one: the game shut it, and it opens again.
         let other = door("north", "right", true, true);
-        let was = Door::new(&now, Some(&other));
+        let was = Door::new(&opened(&now, true), Some(&other));
         let verdict = was.judge(&shut, false, Some((&other, true)));
         assert_eq!(verdict, Verdict { powered: true, open: Some(true), sound: false });
         // Shut by hand while powered, it stays shut.
@@ -493,6 +506,21 @@ mod tests {
         let [x, _, z] = offset(&door("north", "left", true, false), 1.0);
         assert_eq!((x, z), (-13.0 / 16.0, -1.0 / 32.0));
         assert_eq!(offset(&door("north", "right", true, false), 1.0)[0], 13.0 / 16.0);
+    }
+
+    #[test]
+    fn a_door_placed_beside_a_signal_slides_open() {
+        let placed = door("north", "left", true, true);
+        let was = Door::new(&placed, None);
+        assert!(was.value == 0.0 && was.powered && !was.open);
+        assert_eq!(was.judge(&placed, true, None).open, None);
+        let mut shown = Shown::new(&placed);
+        assert_eq!((shown.value, shown.bridge), ([0.0; 2], 0));
+        shown.tick(true, false);
+        assert_eq!(shown.value, [0.0, 0.15]);
+        // One that was open already, as after loading a world, stays so.
+        let settled = opened(&placed, true);
+        assert_eq!((Door::new(&settled, None).value, Shown::new(&settled).value), (1.0, [1.0; 2]));
     }
 
     #[test]
