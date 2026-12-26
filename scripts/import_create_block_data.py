@@ -396,6 +396,9 @@ SHAPES = {
     "track": ((("shape",), track),
               (("shape",), lambda s: [] if s["shape"] in ("ae", "aw", "an", "as") else [(0, 0, 0, 16, 2, 16)])),
     "redstone_contact": fixed(*FULL),
+    "copycat_panel": facing(directional([(0, 0, 0, 16, 3, 16)])),
+    "copycat_step": (("facing", "half"), lambda s: horizontal(
+        [(0, 8, 8, 16, 16, 16) if s["half"] == "top" else (0, 0, 8, 16, 8, 16)], "south")(s["facing"])),
 }
 for colour in ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan",
                "purple", "blue", "brown", "green", "red", "black"):
@@ -452,12 +455,38 @@ def hide_drawn_blocks(blocks):
             block["properties"]["render_shape"] = "ENTITYBLOCK_ANIMATED"
 
 
+def import_copycats(blocks):
+    """`BuilderTransformers.copycat`: as gold, but it lights up as its material does."""
+    for name, states in (
+        ("copycat_panel", {"facing": ["down", "east", "north", "south", "up", "west"]}),
+        ("copycat_step", {"facing": ["east", "north", "south", "west"], "half": ["bottom", "top"]}),
+    ):
+        block = blocks[name]
+        block["properties"].update({
+            "hardness": 3.0, "explosion_resistance": 6.0, "occludes": False, "requires_tool": True,
+            "sounds": "minecraft:gold_block", "dynamic_light": True, "skip_same_block_faces": False, "map_color": 0})
+        block["state_properties"] = {k: {"type": "enum", "values": v} for k, v in states.items()}
+        # Not in Create: the game asks for a block's light only when its state changes.
+        block["state_properties"]["light"] = {"type": "enum", "values": [str(n) for n in range(16)]}
+        block["state_properties"]["waterlogged"] = {"type": "boolean"}
+        block["default_state"] = {"facing": "up", "light": "0", "waterlogged": "false"} if name == "copycat_panel" else {
+            "facing": "south", "half": "bottom", "light": "0", "waterlogged": "false"}
+
+
+    # The look of one without a material. Create has no item for it either.
+    path = os.path.join(BLOCKS, "copycat_base.json")
+    blocks["copycat_base"] = {"template": "minecraft:stone", "item": False, "properties": {
+        "hardness": 3.0, "explosion_resistance": 6.0, "requires_tool": True, "sounds": "minecraft:gold_block"}}
+    save(path, blocks["copycat_base"])
+
+
 def main():
     java = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(ROOT), "Create-mc1.21.1-dev")
     source = os.path.join(java, "src", "generated", "resources", "data")
     blocks = {os.path.basename(p)[:-5]: load(p) for p in glob.glob(os.path.join(BLOCKS, "*.json"))}
     import_nixie_tubes(blocks)
     hide_drawn_blocks(blocks)
+    import_copycats(blocks)
     import_tags(source, blocks)
     import_loot(source, blocks)
     import_shapes(blocks)

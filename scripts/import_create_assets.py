@@ -731,6 +731,16 @@ def import_souls(source: str, create_assets: str) -> int:
     return len(frames)
 
 
+def import_copycats(source: str, create_assets: str) -> int:
+    """`--copycats <Create source>`: `copycat_base`, which one without a material looks like."""
+    files = (("main", "models/block/copycat_base/block.json"), ("generated", "blockstates/copycat_base.json"))
+    for part, name in files:
+        target = os.path.join(create_assets, *name.split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copy(os.path.join(source, "src", part, "resources", "assets", "create", *name.split("/")), target)
+    return len(files)
+
+
 def import_stock(source: str, create_assets: str) -> int:
     """`--stock <Create source>`: the order screen, the bulb and rings of a Stock Link, the hat of
     a Stock Keeper, and the network's sounds."""
@@ -1220,6 +1230,10 @@ def main():
     if "--souls" in sys.argv[1:]:
         n = import_souls(sys.argv[sys.argv.index("--souls") + 1], os.path.join(repo_root, "assets", "create"))
         print(f"Wrote {n} soul frames")
+        return
+    if "--copycats" in sys.argv[1:]:
+        n = import_copycats(sys.argv[sys.argv.index("--copycats") + 1], os.path.join(repo_root, "assets", "create"))
+        print(f"Wrote {n} copycat files")
         return
     if "--stock" in sys.argv[1:]:
         n = import_stock(sys.argv[sys.argv.index("--stock") + 1], os.path.join(repo_root, "assets", "create"))

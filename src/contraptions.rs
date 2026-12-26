@@ -916,9 +916,11 @@ fn take_contents(
             return false;
         }
         held.state = carried_state(&text);
-        if host.block_states().has_block_entity(state).unwrap_or(false) {
+        // For a mod's own blocks, the game doesn't say beforehand whether they have one.
+        let own = text.starts_with("create:");
+        if own || host.block_states().has_block_entity(state).unwrap_or(false) {
             held.data = host.block_entity(level, pos).and_then(|e| e.data(host));
-            if held.data.is_none() && !text.starts_with("create:") {
+            if held.data.is_none() && !own {
                 return false;
             }
         }
@@ -1674,7 +1676,11 @@ pub fn draw_body(host: &dyn ClientHost, pos: Pos, body: &Body, partial: f32, dra
         draw.push();
         draw.translate(held.at.map(|v| v as f32));
         draw.set_light(light);
-        draw.block(key, &properties);
+        if crate::copycats::is(id_of(&held.state)) {
+            crate::copycats::draw_held(host, cell, &held.state, held.data.as_ref(), draw);
+        } else {
+            draw.block(key, &properties);
+        }
         draw.pop();
     }
     draw.pop();
