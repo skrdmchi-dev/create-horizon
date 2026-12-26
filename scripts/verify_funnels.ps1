@@ -3,9 +3,9 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\verify_funnels.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\verify_belts.ps1 -Package   # after checking the shots
-#   ... -NoBuild   # reuse the newest build
+#   ... -Build native-c666da0-...   # test that build instead of making one
 param(
-    [switch]$NoBuild,
+    [string]$Build,
     # Without a part, both run side by side, each in its own game, world and folder.
     [ValidateSet("", "chests", "belts", "comparators")][string]$Part = "",
     [string]$Launcher = "$env:USERPROFILE\Downloads\horizon-launcher.exe",
@@ -14,6 +14,7 @@ param(
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "funnel-verify"
+if ($Build) { $out = Join-Path $out $Build }
 if ($Part) { $out = Join-Path $out $Part }
 $instance = "$env:APPDATA\horizon\instances\create"
 # The launcher finds instances through HORIZON_HOME, the game finds its saves through it: it must
@@ -34,24 +35,25 @@ if (-not (Test-Path "$repo\assets\create\models\block\belt_scroll")) {
     if ($LASTEXITCODE -ne 0) { throw "Belt frame generation failed" }
 }
 
-if ($NoBuild) {
-    $name = (Get-ChildItem $versions -Directory -Filter "native-c666da0-*" | Sort-Object LastWriteTime | Select-Object -Last 1).Name
+if ($Build) {
+    $name = $Build
 } else {
     # The launcher reports on stderr too, which Windows PowerShell would treat as an error.
     $ErrorActionPreference = "Continue"
-    $build = & $Launcher native-build $repo --instance create --version $Version --trust-native-code 2>&1 | Out-String
+    $result = & $Launcher native-build $repo --instance create --version $Version --trust-native-code 2>&1 | Out-String
     $ErrorActionPreference = "Stop"
-    Add-Content $log $build
-    if ($build -notmatch "(native-c666da0-[0-9a-f]+) built") { Write-Host $build; throw "Build failed, see $log" }
+    Add-Content $log $result
+    if ($result -notmatch "(native-c666da0-[0-9a-f]+) built") { Write-Host $result; throw "Build failed, see $log" }
     $name = $Matches[1]
 }
 $game = "$versions\$name\horizon-client.exe"
 Note "Using $name"
 if (-not $Part) {
     $children = foreach ($p in "chests", "belts", "comparators") {
-        Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -NoBuild -Part $p"
+        Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $name -Part $p"
     }
     $children | Wait-Process
+    if (-not $Build) { $out = Join-Path $out $name }
     foreach ($p in "chests", "belts", "comparators") {
         Get-Content "$out\$p\log.txt" | Where-Object { $_ -and $_ -notmatch "^[>{]" -and $_ -notmatch "^shot" }
     }
@@ -297,7 +299,8 @@ try {
     Ctl look-at 6 122 2.5 | Out-Null
     Ctl container 8 122 1 minecraft:cobblestone 12 | Out-Null
     foreach ($n in 1..4) { Start-Sleep -Milliseconds 450; Shot "04_belt_$n" }
-    Wait-Chest "end chest gets all 12" 2 122 2 '"count":12' 15
+    # Create keeps items a funnel puts on from the side one block apart: 27 s at 16 RPM.
+    Wait-Chest "end chest gets all 12" 2 122 2 '"count":12' 35
     Shot "05_belt_done"
     Chest "source (expect empty)" 8 122 1
     Ctl select create:brass_funnel | Out-Null

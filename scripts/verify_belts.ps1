@@ -1,75 +1,17 @@
-# Builds the mod, then drives the real game through every Mechanical Belt behaviour and saves
-# screenshots plus a log. Nothing outside a disposable world is touched.
+# Drives the real game through every Mechanical Belt behaviour and saves screenshots plus a log.
+# Nothing outside a disposable world is touched, and the game is silent.
 #
-#   powershell -ExecutionPolicy Bypass -File scripts\verify_belts.ps1
-#   powershell -ExecutionPolicy Bypass -File scripts\verify_belts.ps1 -Package   # after checking the shots
+#   powershell -ExecutionPolicy Bypass -File scripts\verify_belts.ps1 [-Build native-c666da0-...]
 param(
-    [switch]$Package,
+    [string]$Build,
     [string]$Launcher = "$env:USERPROFILE\Downloads\horizon-launcher.exe",
-    [string]$Version = "nightly-2026-12-20-c666da0"
+    [string]$Version = "nightly-2026-12-20-c666da0",
+    [int]$Left = 60
 )
-$ErrorActionPreference = "Stop"
-$repo = Split-Path $PSScriptRoot -Parent
-$out = Join-Path (Split-Path $repo -Parent) "belt-verify"
-$instance = "$env:APPDATA\horizon\instances\create"
-# The launcher finds instances through HORIZON_HOME, the game finds its saves through it: it must
-# be unset while building and only point at the instance once the game runs.
-Remove-Item Env:HORIZON_HOME -ErrorAction SilentlyContinue
-$versions = "$env:APPDATA\horizon-launcher\versions"
-$ctl = "$versions\$Version\horizon-ctl.exe"
-$world = "BeltVerifyTemp"
+$Suite = "belt"
+$Part = ""
+. "$PSScriptRoot\verify_common.ps1"
 
-if ($Package) {
-    $env:HMOD_SRC = $repo
-    $env:HMOD_DST = "$instance\horizon-native-mods\create.hmod"
-    @'
-import os, zipfile
-src, dst = os.environ["HMOD_SRC"], os.environ["HMOD_DST"]
-with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zf:
-    for f in ["horizon-mod.toml", "Cargo.toml"]:
-        zf.write(os.path.join(src, f), f)
-    for folder in ["src", "assets", "data"]:
-        for root, dirs, files in os.walk(os.path.join(src, folder)):
-            dirs[:] = [d for d in dirs if d != "__pycache__"]
-            for fn in files:
-                full = os.path.join(root, fn)
-                zf.write(full, os.path.relpath(full, src).replace(os.sep, "/"))
-print("Packaged", dst)
-'@ | python -
-    if ($LASTEXITCODE -ne 0) { throw "Packaging failed" }
-    & $Launcher native-build --instance create --version $Version --trust-native-code
-    exit $LASTEXITCODE
-}
-
-New-Item -ItemType Directory -Force $out | Out-Null
-Get-ChildItem $out -Filter *.png | Remove-Item
-$log = Join-Path $out "log.txt"
-"Belt verification $(Get-Date -Format s)" | Set-Content $log
-function Note($text) { Write-Host $text; Add-Content $log $text }
-
-python "$repo\scripts\import_create_assets.py" --belt-frames
-if ($LASTEXITCODE -ne 0) { throw "Belt frame generation failed" }
-
-# The launcher reports on stderr too, which Windows PowerShell would treat as an error.
-$ErrorActionPreference = "Continue"
-$build = & $Launcher native-build $repo --instance create --version $Version --trust-native-code 2>&1 | Out-String
-$ErrorActionPreference = "Stop"
-Add-Content $log $build
-if ($build -notmatch "(native-c666da0-[0-9a-f]+) built") { Write-Host $build; throw "Build failed, see $log" }
-$game = "$versions\$($Matches[1])\horizon-client.exe"
-Note "Built $($Matches[1])"
-$env:HORIZON_HOME = $instance
-
-function Ctl {
-    $ErrorActionPreference = "Continue"
-    $reply = & $ctl @args 2>&1 | Out-String
-    Add-Content $log "> $args`r`n$($reply.Trim())"
-    $reply
-}
-function Shot($name) { Ctl screenshot (Join-Path $out "$name.png") | Out-Null; Note "shot $name" }
-function Item($x, $y, $z, $id, $n) {
-    Ctl command "summon minecraft:item $x $y $z {Item:{id:'$id',count:$n}}" | Out-Null
-}
 # Two shafts joined with real Belt Connector clicks from a standing position within reach.
 # (Belts can't be placed block by block: as in Create, a lone segment destroys itself.)
 function Belt($from, $to, $axis, $stand) {
@@ -86,25 +28,8 @@ function Belt($from, $to, $axis, $stand) {
     Ctl select 9 | Out-Null
     Note ("belt $from -> ${to}: " + (Ctl block $from[0] $from[1] $from[2]).Trim())
 }
-function Clear-Deck {
-    Ctl fill -4 120 -8 24 132 14 minecraft:air | Out-Null
-    Ctl command "kill @e[type=minecraft:item]" | Out-Null
-    Start-Sleep -Milliseconds 600
-    Ctl command "kill @e[type=minecraft:item]" | Out-Null
-}
-
-Remove-Item -Recurse -Force "$instance\saves\$world" -ErrorAction SilentlyContinue
-try {
-    $reply = Ctl launch --game $game --world $world --seed 42 --wait --resources "$versions\$Version\.local\horizon-client\26.3"
-    if ($LASTEXITCODE -ne 0) { Write-Host $reply; throw "The game did not launch, see $log" }
-    $reply = Ctl wait-ready
-    if ($LASTEXITCODE -ne 0) { Write-Host $reply; throw "The world did not load, see $log" }
-    Ctl time 6000 | Out-Null
-    Ctl fill -8 119 -8 24 119 14 minecraft:stone | Out-Null
-    Clear-Deck
+Run-Tests {
     Ctl tp 5.5 120 5.5 | Out-Null
-    Ctl command "gamemode creative" | Out-Null
-
     # 1. Placement with the Belt Connector: dust line, two clicks, five belt blocks.
     Ctl setblock 3 121 2 "create:shaft[axis=z]" | Out-Null
     Ctl setblock 7 121 2 "create:shaft[axis=z]" | Out-Null
@@ -185,10 +110,5 @@ try {
     Start-Sleep -Seconds 18
     Shot "11_press_done"
     Note ("pressed output: " + (Ctl entities 16 item).Trim())
-}
-finally {
-    Ctl quit | Out-Null
-    Start-Sleep -Seconds 3
-    Remove-Item -Recurse -Force "$instance\saves\$world" -ErrorAction SilentlyContinue
 }
 Write-Host "`nDone. Screenshots and log.txt are in $out"

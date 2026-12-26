@@ -416,6 +416,27 @@ impl<'a> Target<'a> {
         })
     }
 
+    /// The whole inventory at `pos`, whichever side it is reached through: `bypassSidedness`.
+    pub fn whole(
+        host: &'a mut dyn ServerHost,
+        level: LevelRef,
+        storage: &'a mut MachineStorage,
+        belts: Option<&'a mut BeltWorld<ItemStack>>,
+        names: &'a HashMap<ItemKey, String>,
+        pos: Pos,
+    ) -> Option<Self> {
+        let state = block_string(host, level, pos)?;
+        if !state.starts_with("create:") {
+            host.block_entity(level, pos)?;
+            let place = Place::Container(level.capability(host, &ITEMS, pos, None)?);
+            let (angle, packages, changed) = (0, false, Vec::new());
+            return Some(Self { host, storage, belts, names, angle, pos, place, level, packages, changed });
+        }
+        // An Item Drain takes nothing from above, but holds its item all the same.
+        let side = if state.starts_with(crate::spout_hooks::DRAIN) { Dir::North } else { Dir::Up };
+        Self::find(host, level, storage, belts, names, 0, add(pos, side.vector()), side)
+    }
+
     pub fn for_packages(self) -> Self {
         Self { packages: true, ..self }
     }
@@ -788,6 +809,7 @@ pub fn feed_from_belt(
     let left = take_from_belt(&mut target, stack, amount, exact);
     target.finish();
     if left.is_some() {
+        crate::redstone::redstone().passed.push((pos, stack.payload.item()));
         funnel.flap.swing(true);
         sounds.push(pos);
     }
@@ -1002,6 +1024,9 @@ fn try_insert(
     };
     let left = insert_stacked(&mut target, stack, simulate);
     target.finish();
+    if !simulate && left.count != stack.count {
+        crate::redstone::redstone().passed.push((pos, stack.payload.item()));
+    }
     if !simulate && left.count != stack.count && funnel.state.has_flap() {
         funnel.flap.swing(true);
         writes.sounds.push(pos);
@@ -1150,6 +1175,7 @@ fn push_to_belt(
     );
     target.finish();
     let Some(stack) = stack else { return false };
+    crate::redstone::redstone().passed.push((pos, stack.payload.item()));
     if on_belt {
         belts.insert_direct(under, &probe(&stack), facing, false);
     } else {
@@ -1230,6 +1256,7 @@ fn drop_item(
     let Some(stack) = run(host, false).and_then(|s| to_item(&s)) else {
         return false;
     };
+    crate::redstone::redstone().passed.push((pos, stack.item()));
     let vertical = facing.axis() == Axis::Y;
     let up = facing == Dir::Up;
     let reach = match (vertical, up) {
@@ -1458,6 +1485,12 @@ fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut Funne
                             | "create:package_filter"
                     )
                 ) {
+                    continue;
+                }
+                if let Some(watcher) = crate::redstone::redstone().watchers.get_mut(&pos) {
+                    watcher.filter = held;
+                    watcher.look_again();
+                    writes.filter_sounds.push(pos);
                     continue;
                 }
                 if let FilterChange::TunnelItem { side, .. } = change {

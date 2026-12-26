@@ -310,6 +310,8 @@ pub struct Tunnel<T> {
     pub(crate) progress: i32,
     pub(crate) previous_output: usize,
     new_item: bool,
+    /// How many items went through on a belt, and how many stacks.
+    pub passed: [u64; 2],
     pub(crate) synced: bool,
     /// Filtered, then unfiltered.
     targets: [Vec<(Pos, Dir)>; 2],
@@ -329,6 +331,7 @@ impl<T: SameItem> Tunnel<T> {
             progress: 0,
             previous_output: 0,
             new_item: false,
+            passed: [0; 2],
             synced: false,
             targets: [Vec::new(), Vec::new()],
             fresh: true,

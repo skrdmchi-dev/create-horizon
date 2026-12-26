@@ -250,13 +250,14 @@ try {
     Start-Sleep -Milliseconds 500
     Views "02_before"
 
-    # A piston eight blocks from its end, stopped by the restart halfway.
+    # A piston eight blocks from its end, stopped by the restart halfway. Facing east it pushes
+    # when it turns backwards (`MechanicalPistonBlockEntity.getMovementSpeed`), so with a motor facing down.
     foreach ($x in -8..-1) { Ctl setblock $x 121 8 "create:piston_extension_pole[facing=east]" | Out-Null }
     Ctl setblock 0 121 8 "create:mechanical_piston[facing=east,axis_along_first=true]" | Out-Null
     Ctl setblock 1 121 8 minecraft:gold_block | Out-Null
     Stand 4.5 122 13
     Ctl look-at 4.5 121 8 | Out-Null
-    Ctl setblock 0 120 8 "create:creative_motor[facing=up]" | Out-Null
+    Ctl setblock 0 122 8 "create:creative_motor[facing=down]" | Out-Null
     Start-Sleep -Seconds 4
     $gold = 1..12 | Where-Object { (Ctl block $_ 121 8) -match "gold_block" }
     Check "the piston is on its way" (-not $gold) "gold blocks standing in the world: '$gold'"
@@ -283,11 +284,11 @@ try {
     Take "chute" 10 2 '"minecraft:emerald":7' south
 
     # Create moves a piston RPM / 512 blocks a tick: 256 ticks for 8 blocks at 16 RPM.
-    Ctl fill -10 120 8 12 121 8 minecraft:air | Out-Null
+    Ctl fill -10 120 8 12 122 8 minecraft:air | Out-Null
     foreach ($x in -8..-1) { Ctl setblock $x 121 8 "create:piston_extension_pole[facing=east]" | Out-Null }
     Ctl setblock 0 121 8 "create:mechanical_piston[facing=east,axis_along_first=true]" | Out-Null
     Ctl setblock 1 121 8 minecraft:gold_block | Out-Null
-    Ctl setblock 0 120 8 "create:creative_motor[facing=up]" | Out-Null
+    Ctl setblock 0 122 8 "create:creative_motor[facing=down]" | Out-Null
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while ((Ctl block 9 121 8) -notmatch "gold_block" -and $clock.Elapsed.TotalSeconds -lt 20) { Start-Sleep -Milliseconds 50 }
     $took = $clock.Elapsed.TotalSeconds

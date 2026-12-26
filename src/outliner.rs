@@ -11,10 +11,14 @@ pub enum Slot {
     Glue(Volume),
     Selection,
     Cluster,
+    /// What a Display Link in hand points at.
+    Link,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
+    /// Not made of whole blocks, and without faces.
+    Part([f64; 3], [f64; 3]),
     /// `AABBOutline`, whose faces are half as opaque.
     Box(Volume),
     /// `BlockClusterOutline`

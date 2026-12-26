@@ -326,7 +326,7 @@ fn tell(host: &mut dyn ServerHost, player: u128, key: &str, plain: &str, color: 
     }
 }
 
-fn hand_stack(host: &dyn Host, player: mod_api::PlayerRef) -> Option<(u32, ItemStack)> {
+pub fn hand_stack(host: &dyn Host, player: mod_api::PlayerRef) -> Option<(u32, ItemStack)> {
     let slot = player.selected_slot(host)? as u32;
     player.inventory_slots(host)?.into_iter().find(|(i, _)| *i == slot)
 }

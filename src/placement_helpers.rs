@@ -19,6 +19,7 @@ pub fn cog_size_of_id(id: &str) -> Option<bool> {
         | "create:millstone"
         | "create:mechanical_crafter"
         | "create:mechanical_pump"
+        | crate::boards::ID
         | "create:mechanical_arm" => Some(false),
         "create:large_cogwheel"
         | "create:andesite_encased_large_cogwheel"
