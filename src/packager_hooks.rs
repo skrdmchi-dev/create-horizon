@@ -207,8 +207,8 @@ pub fn send_request(
         eprintln!("[create] the Packager at {pos:?} could not make a package for an order");
         return true;
     };
-    if let Some(packager) = storage.packagers.get_mut(&pos) {
-        packager.enqueue(stack);
+    if storage.packagers.get_mut(&pos).is_some_and(|p| p.enqueue(stack)) {
+        crate::advancements::award(st, pos, "packager");
     }
     true
 }
@@ -239,6 +239,7 @@ fn send(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, pos: P
     };
     if let Some(packager) = storage.packagers.get_mut(&pos) {
         packager.send(stack);
+        crate::advancements::award(st, pos, "packager");
     }
 }
 

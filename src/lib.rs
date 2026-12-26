@@ -54,6 +54,11 @@ mod tanks;
 mod vault_hooks;
 mod steam_hooks;
 mod requester;
+mod chain_conveyor;
+mod conveyor_hooks;
+mod frogport_hooks;
+mod frogport_screen;
+mod frogports;
 mod stock;
 mod stock_hooks;
 mod stock_screen;
@@ -178,6 +183,8 @@ struct CreateState {
     shells: HashMap<contraptions::Owner, contraptions::Shell>,
     glue: glue::Handler,
     stock: stock_hooks::Stock,
+    chains: conveyor_hooks::Chains,
+    frog: frogport_hooks::Client,
     stock_ui: Option<stock_screen::Ui>,
     requester_ui: Option<requester::Ui>,
     sequencer_ui: Option<gearshifts::Ui>,
@@ -230,6 +237,9 @@ impl CreateState {
         self.shells.clear();
         self.glue.forget();
         self.stock = stock_hooks::Stock::default();
+        self.chains.forget();
+        self.frog = frogport_hooks::Client::default();
+        frogport_hooks::forget_world();
         self.stock_ui = None;
         self.requester_ui = None;
         requester::forget_world();
@@ -1441,6 +1451,8 @@ fn apply_block_change(
         let held = packager_hooks::set_state(&mut st.storage, pos, packager);
         st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
         st.stock.set_state(pos, on_network);
+        frogport_hooks::set_state(&mut st, pos, id == frogport_hooks::ID);
+        st.chains.set_state(pos, id == conveyor_hooks::ID);
         drill::neighbour_changed(&mut st, pos);
         st.belts.set_state(pos, belt);
         st.funnels.set_state(pos, funnel);
@@ -1554,6 +1566,8 @@ fn draw_machines(
             storage,
             arm_selection,
             stock,
+            chains,
+            frog,
             ..
         } = &mut *st;
         render::draw_saw_items(host, models, kinetics, storage, view, partial, draw);
@@ -1561,6 +1575,8 @@ fn draw_machines(
         render::draw_crafters(host, models, item_names, kinetics, storage, view, partial, draw);
         render::draw_packagers(host, models, item_names, storage, view, partial, draw);
         render::draw_stock(host, models, stock, view, partial, draw);
+        render::draw_conveyors(host, models, item_names, kinetics, chains, view, partial, draw);
+        render::draw_frogports(host, models, item_names, storage, chains, frog, view, partial, draw);
         render::draw_arms(host, models, item_names, kinetics, storage, arm_selection, view, partial, draw);
         render::draw_windmills(host, models, item_names, storage, view, partial, draw);
         render::draw_actuators(host, models, storage, view, partial, draw);
@@ -1659,6 +1675,8 @@ fn adopt_block(
     let held = packager_hooks::set_state(&mut st.storage, pos, None);
     st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
     st.stock.set_state(pos, None);
+    frogport_hooks::set_state(st, pos, false);
+    st.chains.set_state(pos, false);
     let held = st.storage.vaults.set_state(pos, None);
     st.dropped_stacks.extend(held.into_iter().map(|s| (pos, s)));
     None
@@ -1707,6 +1725,8 @@ fn adopt_ghost(st: &mut CreateState, pos: [i32; 3], s: &str, above_basin: bool) 
     steam_hooks::set_state(st, pos, p.id, steam_hooks::layout_of(s));
     whistles::set_state(st, pos, whistles::layout_of(s));
     st.stock.set_state(pos, stock_hooks::layout_of(s));
+    frogport_hooks::set_state(st, pos, p.id == frogport_hooks::ID);
+    st.chains.set_state(pos, p.id == conveyor_hooks::ID);
     if let Some(layout) = packager_hooks::layout(s) {
         let _ = packager_hooks::set_state(&mut st.storage, pos, Some(layout));
     }
@@ -1792,6 +1812,8 @@ impl Hooks for CreateMod {
         registrar.block_part(packager, packager_hooks::PackagerPart);
         let requester = registrar.block_key(requester::ID);
         registrar.block_part(requester, requester::RequesterPart);
+        let frogport = registrar.block_key(frogport_hooks::ID);
+        registrar.block_part(frogport, frogport_hooks::FrogportPart);
         let air_key = registrar.particle_key("create:air");
         let fan_particles = fan_hooks::Particles::register(registrar);
         let crit_key = registrar.particle_key("minecraft:crit");
@@ -1845,6 +1867,7 @@ impl Hooks for CreateMod {
             event.models.push(id.to_owned());
         }
         event.models.extend(render::belt_model_ids());
+        event.models.extend(render::conveyor_model_ids());
         event.models.extend(contraptions::model_ids());
         event.models.extend(item_models::ITEMS.iter().map(|item| item.1.to_owned()));
     }
@@ -2107,6 +2130,10 @@ impl Hooks for CreateMod {
         if event.key == mod_api::InteractionKey::Attack && arm_hooks::left_click_client(host) {
             return Flow::Cancel;
         }
+        if event.hand == Hand::Main && event.key == mod_api::InteractionKey::Use && conveyor_hooks::use_key(host) {
+            event.cancelled = true;
+            return Flow::Cancel;
+        }
         if package_entity::click(host, event) {
             event.cancelled = true;
             return Flow::Cancel;
@@ -2153,7 +2180,8 @@ impl Hooks for CreateMod {
 
     fn screen_key_pressed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenKeyPressedPreEvent<'_>) -> Flow {
         let _in = dims::at(&*host);
-        if stock_screen::screen_key(host, event.key, event.modifiers) || gearshifts::screen_key(host, event.key) {
+        if frogport_screen::screen_key(host, event.key)
+            || stock_screen::screen_key(host, event.key, event.modifiers) || gearshifts::screen_key(host, event.key) {
             return Flow::Cancel;
         }
         jei::screen_key_pressed_pre(host, event)
@@ -2161,7 +2189,7 @@ impl Hooks for CreateMod {
 
     fn screen_char_typed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenCharTypedPreEvent<'_>) -> Flow {
         let _in = dims::at(&*host);
-        if stock_screen::screen_char(host, event.c) {
+        if frogport_screen::screen_char(host, event.c) || stock_screen::screen_char(host, event.c) {
             return Flow::Cancel;
         }
         jei::screen_char_typed_pre(host, event)
@@ -2169,7 +2197,8 @@ impl Hooks for CreateMod {
 
     fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
         let _in = dims::at(&*host);
-        if stock_screen::screen_pressed(host, event.screen, event.button, event.modifiers)
+        if frogport_screen::screen_pressed(host, event.screen, event.button, event.modifiers)
+            || stock_screen::screen_pressed(host, event.screen, event.button, event.modifiers)
             || gearshifts::screen_pressed(host, event.screen, event.button)
         {
             return Flow::Cancel;
@@ -2240,6 +2269,8 @@ impl Hooks for CreateMod {
         glue::client_tick(host);
         gearshifts::client_tick(host);
         stock_screen::client_tick(host);
+        conveyor_hooks::client_tick(host);
+        frogport_hooks::client_tick(host);
         let use_down = host
             .mapping("key.use")
             .ok()
@@ -2639,6 +2670,7 @@ impl Hooks for CreateMod {
         jei::screen_render_post(host, event);
         gearshifts::screen_render_post(host, event);
         stock_screen::screen_render_post(host, event);
+        frogport_screen::screen_render_post(host, event);
         if host.mod_screen() != Some("create") {
             return;
         }
@@ -2750,6 +2782,7 @@ impl Hooks for CreateMod {
         jei::screen_closing(host, event);
         gearshifts::screen_closing(host);
         stock_screen::screen_closing(host);
+        frogport_screen::screen_closing(host);
         if host.mod_screen() == Some("create") {
             if let Ok(mut st) = state().lock() {
                 st.value_ui.panel = None;
@@ -3406,6 +3439,16 @@ impl Hooks for CreateMod {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
+                if frogport_hooks::takes_click(&state_str, held_id.as_deref(), sneaking) {
+                    frogport_hooks::click(client, event.click.pos, held_id.as_deref(), sneaking);
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
+                if conveyor_hooks::takes_click(&state_str, held_id.as_deref()) {
+                    conveyor_hooks::click_block(client, event.click.pos);
+                    *event.cancellation_result = conveyor_hooks::CLICKED;
+                    return Flow::Cancel;
+                }
                 let face = Dir::from_vector(event.click.hit.face);
                 if let Some(click) = stock_hooks::classify(&state_str, held_id.as_deref(), sneaking, face) {
                     if click == stock_hooks::Click::Requester {
@@ -3613,6 +3656,14 @@ impl Hooks for CreateMod {
             ) {
                 arm_hooks::click_server(server, pos, &state_str, event.click.player, click);
                 *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if frogport_hooks::takes_click(&state_str, held_id.as_deref(), sneaking) {
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if conveyor_hooks::takes_click(&state_str, held_id.as_deref()) {
+                *event.cancellation_result = conveyor_hooks::CLICKED;
                 return Flow::Cancel;
             }
             let face = Dir::from_vector(event.click.hit.face);
@@ -3901,6 +3952,9 @@ impl Hooks for CreateMod {
         if let Some(click) =
             wrench::classify(&state_str, held_id.as_deref(), sneaking, || wrench::in_pickup_tag(server, &state_str))
         {
+            if click == wrench::Click::PickUp && block_id == conveyor_hooks::ID {
+                conveyor_hooks::wrenched(server, pos, event.click.player);
+            }
             let did = wrench::click_server(server, level, pos, &state_str, event.click.player, click_face, click);
             if click == wrench::Click::Turn {
                 gantries::wrenched(server, level, pos);
@@ -4265,10 +4319,17 @@ impl Hooks for CreateMod {
 
     fn entity_place(&self, host: &mut dyn ServerHost, event: &mut mod_api::EntityPlaceEvent) -> Flow {
         let _in = dims::at(&*host);
-        if glue::block_placed(host, event) {
+        if glue::block_placed(host, event) || conveyor_hooks::refuses(host, event) {
             return Flow::Cancel;
         }
         stock_hooks::block_placed(host, event);
+        frogport_hooks::block_placed(host, event);
+        Flow::Continue
+    }
+
+    fn break_block(&self, host: &mut dyn ServerHost, event: &mut mod_api::BreakBlockEvent<'_>) -> Flow {
+        let _in = dims::at(&*host);
+        conveyor_hooks::breaking(host, event.pos);
         Flow::Continue
     }
 
@@ -4328,6 +4389,7 @@ impl CreateMod {
         let mut steam_writes = steam_hooks::Writes::default();
         let mut packager_writes = packager_hooks::PackagerWrites::default();
         let mut stock_writes = stock_hooks::StockWrites::default();
+        let mut frogport_writes = frogport_hooks::Writes::default();
         let mut fan_writes = fan_hooks::FanWrites::default();
         let mut crusher_writes = crusher::CrusherWrites::default();
         let mut basin_writes = basin_hooks::BasinWrites::default();
@@ -4335,6 +4397,8 @@ impl CreateMod {
         // Snapshot all live dropped item entities ONCE for Basin pickup + Mechanical Press ground pressing!
         package_entity::tick_all(host);
         package_entity::answer_clicks(host);
+        conveyor_hooks::answer(host, overworld);
+        frogport_hooks::answer(host, overworld);
         package_entity::spawn_dropped(host, overworld);
         let mut world_items: Vec<(mod_api::EntityRef, ItemStack, [f64; 3])> = overworld
             .item_entities(host)
@@ -4684,6 +4748,8 @@ impl CreateMod {
             hopper_hooks::tick(host, overworld, &mut st);
             packager_hooks::tick(host, overworld, &mut st, &mut packager_writes);
             stock_hooks::tick(host, overworld, &mut st, &mut stock_writes);
+            frogport_hooks::tick(host, overworld, &mut st, &mut frogport_writes);
+            conveyor_hooks::tick(host, overworld, &mut st);
             vault_hooks::tick(&mut st, &mut vault_writes);
             pipe_hooks::tick(host, overworld, &mut st, &mut pipe_writes);
             tank_hooks::tick(&mut st, &mut tank_writes);
@@ -4770,6 +4836,7 @@ impl CreateMod {
         steam_hooks::apply_writes(host, overworld, steam_writes);
         packager_hooks::apply_writes(host, overworld, packager_writes);
         stock_hooks::apply_writes(host, overworld, stock_writes);
+        frogport_hooks::apply_writes(host, overworld, frogport_writes);
         fan_hooks::apply_writes(host, overworld, fan_writes);
         crusher::apply_writes(host, overworld, crusher_writes);
         basin_hooks::apply_writes(host, overworld, basin_writes);

@@ -217,6 +217,7 @@ pub struct MachineStorage {
     pub glue: Vec<crate::engine::contraption::glue::Volume>,
     pub steam: crate::steam_hooks::Steam,
     pub packagers: HashMap<BlockKey3, crate::packager_hooks::Packager>,
+    pub frogports: crate::frogport_hooks::Frogports,
     /// The controllers between Crushing Wheels.
     pub crushers: HashMap<BlockKey3, crate::crusher::Crusher>,
 }

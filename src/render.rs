@@ -112,6 +112,14 @@ pub struct CreateModels {
     pub fluid_honey: Option<ModelRef>,
     pub fluid_tea: Option<ModelRef>,
     pub fluid_milk: Option<ModelRef>,
+    /// Wheel, shaft and guard of a Chain Conveyor, and a chain seen from afar.
+    conveyor_parts: [Option<ModelRef>; 4],
+    /// Pieces of chain by their length in pixels less one, from below and from above.
+    chain_pieces: [Vec<Option<ModelRef>>; 2],
+    /// `FROGPORT_PARTS`
+    frogport_parts: [Option<ModelRef>; 4],
+    /// What packages hang from: `PACKAGE_RIGGING`, by size.
+    rigging: Vec<(&'static str, Option<ModelRef>)>,
     /// By item id: `item_models::ITEMS`, resolved.
     item_looks: HashMap<&'static str, ItemLook>,
     pub real_items: crate::real_items::RealItems,
@@ -486,6 +494,15 @@ impl CreateModels {
             get(look.1)
         };
         crate::package_entity::set_models(&mut find);
+        self.conveyor_parts =
+            ["wheel", "shaft", "guard", "chain_far"].map(|n| get(&format!("create:block/chain_conveyor/{n}")));
+        self.frogport_parts = FROGPORT_PARTS.map(|n| get(&format!("create:block/package_frogport/{n}")));
+        self.chain_pieces = ["bottom", "top"].map(|end| {
+            (1..=16).map(|k| get(&format!("create:block/chain_conveyor/chain_{end}_{k}"))).collect()
+        });
+        self.rigging = ["12x12", "10x12", "10x8", "12x10"]
+            .map(|size| (size, get(&format!("create:item/package/rigging_{size}"))))
+            .to_vec();
         self.item_looks = item_models::ITEMS
             .iter()
             .filter_map(|&(item, model, tint, displays, flags)| {
@@ -2135,6 +2152,337 @@ pub fn draw_stock(
             .translate([-0.5; 3]);
         let sheet = make_instance(cell, pose.transform(), sample_light(host, level, cell));
         submit_parts(draw, models.wifi.get(wifi.age).copied().flatten(), &[sheet]);
+    }
+}
+
+/// The models of Chain Conveyors, what hangs from them, and Frogports.
+pub fn conveyor_model_ids() -> impl Iterator<Item = String> {
+    let parts = ["wheel", "shaft", "guard", "chain_far"].map(|n| format!("chain_conveyor/{n}"));
+    let pieces = (1..=16).flat_map(|k| ["bottom", "top"].map(|end| format!("chain_conveyor/chain_{end}_{k}")));
+    let frogs = FROGPORT_PARTS.map(|n| format!("package_frogport/{n}"));
+    let blocks = parts.into_iter().chain(pieces).chain(frogs).map(|n| format!("create:block/{n}"));
+    blocks.chain(["12x12", "10x12", "10x8", "12x10"].map(|size| format!("create:item/package/rigging_{size}")))
+}
+
+const FROGPORT_PARTS: [&str; 4] = ["body", "head", "head_goggles", "tongue"];
+
+/// `ChainConveyorRenderer`, and what the two chain handlers outline.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_conveyors(
+    host: &dyn ClientHost,
+    models: &CreateModels,
+    names: &HashMap<mod_api::ItemKey, String>,
+    world: &KineticWorld,
+    chains: &crate::conveyor_hooks::Chains,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    use crate::chain_conveyor as core;
+    if chains.all.is_empty() {
+        return;
+    }
+    let level = host.client_session().client_level();
+    let time = view.game_time.max(0) as f64 + f64::from(partial);
+    let mut parts: [Vec<ModelInstance>; 4] = Default::default();
+    let mut pieces: [Vec<Vec<ModelInstance>>; 2] = std::array::from_fn(|_| vec![Vec::new(); 16]);
+    let mut boxes: HashMap<&str, Vec<ModelInstance>> = HashMap::new();
+    let mut rigs: HashMap<&str, Vec<ModelInstance>> = HashMap::new();
+    let mix = |swing: [core::Vec3; 2]| core::lerp(swing[0], swing[1], f64::from(partial));
+    for (&pos, conveyor) in &chains.all {
+        let away = core::length(core::minus(pos.map(f64::from), view.camera));
+        if away > 256.0 {
+            continue;
+        }
+        let light = sample_light(host, level, pos);
+        let rpm = world.nodes.get(&pos).map_or(0.0, |n| n.rpm);
+        let middle = Pose::IDENTITY.translate([0.5; 3]);
+        parts[0].push(make_instance(pos, Pose::IDENTITY.transform(), light));
+        let turn = create_angle(time % 24000.0, rpm, rotation_offset(pos, Axis::Y, false));
+        parts[1].push(make_instance(pos, middle.rotate(Axis::Y, turn).translate([-0.5; 3]).transform(), light));
+        // How far the chain's texture has moved, in blocks.
+        let slide = (time * f64::from(rpm.abs()) / 360.0 - 0.5).rem_euclid(1.0) as f32;
+
+        for &c in &conveyor.connections {
+            let stats = core::stats(pos, c, conveyor.reversed);
+            let (yaw, pitch) = core::yaw_pitch(&stats);
+            let (yaw, pitch) = (yaw as f32, pitch as f32);
+            parts[2].push(make_instance(pos, middle.rotate(Axis::Y, yaw).translate([-0.5; 3]).transform(), light));
+            let start = core::minus(stats.start, pos.map(f64::from)).map(|v| v as f32);
+            let along = Pose::IDENTITY
+                .translate(start)
+                .rotate(Axis::Y, yaw)
+                .rotate(Axis::X, 90.0 + pitch)
+                .rotate(Axis::Y, 45.0);
+            let half = core::add(pos, c.map(|v| v / 2)).map(f64::from);
+            if core::length(core::minus(half, view.camera)) > 48.0 {
+                let mut pose = along;
+                for row in &mut pose.m {
+                    row[1] *= stats.length;
+                }
+                parts[3].push(make_instance(pos, pose.translate([-0.5, 0.0, -0.5]).transform(), light));
+                continue;
+            }
+            let end_light = sample_light(host, level, core::add(pos, c));
+            // From the far end, where the texture's `slide` row is.
+            let mut top = stats.length + slide;
+            while top > 0.0 {
+                let low = top - 1.0;
+                let light = if low + 0.5 > stats.length / 2.0 { end_light } else { light };
+                let piece = make_instance(pos, along.translate([-0.5, low, -0.5]).transform(), light);
+                let pixels = |length: f32| ((length * 16.0).ceil() as usize).clamp(1, 16) - 1;
+                if top > stats.length {
+                    pieces[0][pixels(stats.length - low)].push(piece);
+                } else {
+                    pieces[1][pixels(top)].push(piece);
+                }
+                top = low;
+            }
+        }
+
+        for package in conveyor.all() {
+            let Some(swing) = &package.swing else { continue };
+            let Some(id) = names.get(&package.item.payload.item()).map(String::as_str) else { continue };
+            let Some(look) = models.item_look(id) else { continue };
+            let (at, target) = (mix(swing.pos), mix(swing.target));
+            let yaw = swing.yaw[0] + core::wrap_degrees(swing.yaw[1] - swing.yaw[0]) * partial;
+            let dangle = core::minus(core::plus(target, [0.0, 0.5, 0.0]), at);
+            let dangle = core::rotate_y(dangle, f64::from(-yaw));
+            let lean = |v: f64| (v.atan2(dangle[1]).to_degrees() as f32 / 2.0).clamp(-25.0, 25.0);
+            let cell = target.map(|v| v.floor() as i32);
+            let light = sample_light(host, level, at.map(|v| v.floor() as i32));
+            let pose = Pose::IDENTITY
+                .translate(core::minus(target, cell.map(f64::from)).map(|v| v as f32))
+                .translate([0.0, 10.0 / 16.0, 0.0])
+                .rotate(Axis::Y, yaw)
+                .rotate(Axis::Z, lean(-dangle[0]))
+                .rotate(Axis::X, lean(dangle[2]));
+            let size = models.rigging.iter().find(|(size, _)| id.ends_with(size)).map_or("12x10", |r| r.0);
+            // `PackageStyle.riggingOffset`
+            let hook = match size {
+                "12x12" => 23.0,
+                "10x12" => 22.0,
+                "10x8" => 18.0,
+                _ => 21.0,
+            };
+            let hang = |pose: Pose| {
+                make_instance(cell, pose.translate([-0.5, -0.5 + (7.0 - hook) / 16.0, -0.5]).transform(), light)
+            };
+            rigs.entry(size).or_default().push(hang(if swing.flipped { pose.rotate(Axis::Y, 180.0) } else { pose }));
+            if let Some((id, _)) = names.get(&package.item.payload.item()).map(|n| (n.as_str(), look)) {
+                boxes.entry(id).or_default().push(hang(pose));
+            }
+        }
+    }
+    for (model, instances) in models.conveyor_parts.into_iter().zip(&parts) {
+        submit_parts(draw, model, instances);
+    }
+    for (models, lists) in models.chain_pieces.iter().zip(&pieces) {
+        for (model, instances) in models.iter().zip(lists) {
+            submit_parts(draw, *model, instances);
+        }
+    }
+    for (size, instances) in &rigs {
+        let model = models.rigging.iter().find(|r| r.0 == *size).and_then(|r| r.1);
+        submit_parts(draw, model, instances);
+    }
+    for (id, instances) in &boxes {
+        submit_parts(draw, models.item_look(id).map(|l| l.model), instances);
+    }
+
+    let mut quads = Vec::new();
+    let opaque = |color: u32| 0xFF00_0000 | color;
+    // `highlightConveyor`
+    for &(pos, color) in &chains.ui.shown {
+        let floor = pos.map(|v| f64::from(v)).map(|v| v + 0.5);
+        for y in [0.125, 0.875] {
+            let corner = |i: usize| {
+                let turned = core::rotate_y([0.0, 0.0, 1.25], 22.5 + i as f64 * 45.0);
+                core::plus([floor[0], f64::from(pos[1]) + y, floor[2]], turned)
+            };
+            for i in 0..8 {
+                push_beam(&mut quads, corner(i), corner(i + 1), 1.0 / 16.0, opaque(color));
+            }
+        }
+    }
+    if let Some((from, to, color)) = chains.ui.line {
+        let (from, to) = (from.map(|v| f64::from(v) + 0.5), to.map(|v| f64::from(v) + 0.5));
+        let diff = core::minus(from, to);
+        let inward = core::scale(diff, 0.5 / core::length(diff));
+        let side = [-diff[2], 0.0, diff[0]];
+        let side = core::scale(side, 0.875 / core::length(side).max(1e-9));
+        for sign in [1.0, -1.0] {
+            let side = core::scale(side, sign);
+            let ends = [core::plus(core::minus(from, inward), side), core::plus(core::plus(to, inward), side)];
+            push_beam(&mut quads, ends[0], ends[1], 1.0 / 16.0, opaque(color));
+        }
+    }
+    if let Some(aim) = &chains.ui.aim {
+        if chains.ui.dot {
+            push_mini_box(&mut quads, aim.point, [1.0 / 12.0; 3], 0xFFFF_FFFF);
+        }
+        // `drawCustomBlockSelection`: the box around the chain.
+        if let (Some(c), Some(conveyor)) = (aim.connection, chains.all.get(&aim.conveyor)) {
+            let stats = core::stats(aim.conveyor, c, conveyor.reversed);
+            let (yaw, pitch) = core::yaw_pitch(&stats);
+            let corner = |x: f64, y: f64, z: f64| {
+                core::plus(stats.start, core::rotate_y(core::rotate_x([x, y, z], pitch), yaw))
+            };
+            let (r, far) = (0.175, f64::from(stats.length));
+            let width = (aim.distance * 0.004).max(0.004);
+            let ring = [(-r, -r), (r, -r), (r, r), (-r, r)];
+            for i in 0..4 {
+                let ((x, y), (u, v)) = (ring[i], ring[(i + 1) % 4]);
+                push_beam(&mut quads, corner(x, y, 0.0), corner(x, y, far), width, 0x6600_0000);
+                for z in [0.0, far] {
+                    push_beam(&mut quads, corner(x, y, z), corner(u, v, z), width, 0x6600_0000);
+                }
+            }
+        }
+    }
+    if !quads.is_empty() {
+        let _ = draw.quads(&quads);
+    }
+}
+
+/// `FrogportVisual`, the address over a port that is looked at, and what a new one would connect to.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_frogports(
+    host: &dyn ClientHost,
+    models: &CreateModels,
+    names: &HashMap<mod_api::ItemKey, String>,
+    storage: &MachineStorage,
+    chains: &crate::conveyor_hooks::Chains,
+    client: &crate::frogport_hooks::Client,
+    view: &WorldRenderView,
+    partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    use crate::chain_conveyor as core;
+    let mut quads = Vec::new();
+    for &(at, color) in &client.points {
+        push_mini_box(&mut quads, at, [0.1; 3], 0xFF00_0000 | color);
+    }
+    if let Some((pos, color)) = client.spot {
+        let corner = |x: f64, z: f64| core::plus(pos.map(f64::from), [0.125 + 0.75 * x, 0.0, 0.125 + 0.75 * z]);
+        let ring = [corner(0.0, 0.0), corner(1.0, 0.0), corner(1.0, 1.0), corner(0.0, 1.0)];
+        for i in 0..4 {
+            push_beam(&mut quads, ring[i], ring[(i + 1) % 4], 1.0 / 16.0, 0xFF00_0000 | color);
+        }
+    }
+    if !quads.is_empty() {
+        let _ = draw.quads(&quads);
+    }
+
+    let level = host.client_session().client_level();
+    let aimed = match host.crosshair_target() {
+        Some(mod_api::CrosshairTarget::Block { pos, .. }) => Some([pos.x, pos.y, pos.z]),
+        _ => None,
+    };
+    let mut parts: [Vec<ModelInstance>; 4] = Default::default();
+    let mix = |[a, b]: [f32; 2]| a + (b - a) * partial;
+    let bump = |v: f32| (1.0 - (v - 1.0).powi(4)).max(0.0);
+    for (&pos, port) in &storage.frogports.0 {
+        let middle = pos.map(|v| f64::from(v) + 0.5);
+        if core::length(core::minus(middle, view.camera)) > 96.0 {
+            continue;
+        }
+        if aimed == Some(pos) && !port.filter.trim().is_empty() {
+            let at = core::plus(pos.map(f64::from), [0.5, 1.15, 0.5]);
+            let text = mod_api::WorldText::new(at, port.filter.clone(), 0xFFFF_FFFF, mod_api::WorldDepth::Tested);
+            let _ = draw.text(&text.background());
+        }
+        let light = sample_light(host, level, pos);
+        let target = port.target.and_then(|t| crate::frogports::location(&chains.all, pos, &t));
+        let deposits = port.moving.as_ref().is_some_and(|m| m.deposit);
+        let mut yaw = port.yaw;
+        let (mut head, mut tongue, mut reach) = (80.0f32, 0.0f32, 0.0f32);
+        let mut diff = [0.0; 3];
+        if let Some(target) = target {
+            diff = core::minus(target, middle);
+            yaw = diff[0].atan2(diff[2]).to_degrees() as f32 + 180.0;
+            if !deposits {
+                diff[1] -= 0.75;
+            }
+            tongue = diff[1].atan2(diff[0].hypot(diff[2]) + 3.0 / 16.0).to_degrees() as f32;
+            reach = (core::length(diff) as f32).max(1.0);
+            head = (tongue * 2.0).clamp(60.0, 100.0);
+        }
+        let lifted;
+        if let Some(moving) = &port.moving {
+            let p = mix(moving.progress);
+            let (scale, away);
+            if moving.deposit {
+                away = (reach * ((p - 0.25) * 3.0).min(1.0)).max(reach * bump((p - 0.25) * 4.0));
+                reach *= bump((p * 1.25 - 0.25) * 4.0);
+                lifted = bump(p * 1.25 * 2.0);
+                scale = 0.25 + p * 0.75;
+            } else {
+                reach *= (1.0 - p * 1.25).max(0.0).powi(5);
+                lifted = 1.0 - (((p * 1.5).powi(2) - 0.5) * 2.0).clamp(0.0, 1.0);
+                scale = (1.0 - p * 1.25).max(0.5);
+                away = reach;
+            }
+            let gone = moving.deposit && moving.progress[1] > 0.7;
+            let id = names.get(&moving.shown.payload.item()).map(String::as_str);
+            if let Some(id) = id.filter(|_| !gone && scale >= 0.45) {
+                let along = core::scale(diff, f64::from(away) / core::length(diff).max(1e-6)).map(|v| v as f32);
+                let pose = Pose::IDENTITY
+                    .translate([0.0, 3.0 / 16.0, 0.0])
+                    .translate([along[0], along[1] - if moving.deposit { 0.75 } else { 0.0 }, along[2]])
+                    .translate([0.5; 3])
+                    .scale(scale)
+                    .translate([-0.5; 3]);
+                let instance = [make_instance(pos, pose.transform(), light)];
+                submit_parts(draw, models.item_look(id).map(|l| l.model), &instance);
+                if moving.deposit {
+                    let rig = models.rigging.iter().find(|(size, _)| id.ends_with(size)).or(models.rigging.last());
+                    submit_parts(draw, rig.and_then(|r| r.1), &instance);
+                }
+            }
+        } else {
+            reach = 0.0;
+            let soon = mix(port.anticipation);
+            lifted = if soon > 0.0 { bump(soon * 1.25 * 2.0) } else { 0.0 };
+        }
+        let mouth = mix(port.mouth);
+        let head = (head * lifted).max(mouth * 60.0);
+        let reach = reach.max(mouth * 0.25);
+
+        let body = Pose::IDENTITY.translate([0.5; 3]).rotate(Axis::Y, yaw).translate([-0.5; 3]);
+        let hinge = [8.0 / 16.0, 10.0 / 16.0, 11.0 / 16.0];
+        let from = hinge.map(|v| -v);
+        parts[0].push(make_instance(pos, body.transform(), light));
+        let skull = body.translate(hinge).rotate(Axis::X, head).translate(from);
+        parts[1 + usize::from(port.goggles)].push(make_instance(pos, skull.transform(), light));
+        let mut long = body.translate(hinge).rotate(Axis::X, tongue);
+        for row in &mut long.m {
+            row[2] *= reach / (7.0 / 16.0);
+        }
+        parts[3].push(make_instance(pos, long.translate(from).transform(), light));
+    }
+    for (model, instances) in models.frogport_parts.into_iter().zip(&parts) {
+        submit_parts(draw, model, instances);
+    }
+}
+
+/// A line of any direction, as a thin square beam.
+fn push_beam(quads: &mut Vec<WorldQuad>, from: [f64; 3], to: [f64; 3], width: f64, color: u32) {
+    use crate::chain_conveyor::{length, minus, plus, scale};
+    let along = minus(to, from);
+    let along = scale(along, 1.0 / length(along).max(1e-9));
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    };
+    let up = if along[1].abs() > 0.99 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let side = cross(along, up);
+    let side = scale(side, width / 2.0 / length(side));
+    let over = cross(side, along);
+    let (from, to) = (minus(from, scale(along, width / 2.0)), plus(to, scale(along, width / 2.0)));
+    let ring = [plus(side, over), minus(over, side), scale(plus(side, over), -1.0), minus(side, over)];
+    for i in 0..4 {
+        let (a, b) = (ring[i], ring[(i + 1) % 4]);
+        push_double_sided_quad(quads, [plus(from, a), plus(to, a), plus(to, b), plus(from, b)], color);
     }
 }
 

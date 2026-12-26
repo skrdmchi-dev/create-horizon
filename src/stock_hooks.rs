@@ -131,7 +131,7 @@ pub enum Ask {
     /// `LogisticalStockRequestPacket`
     Stock { ticker: Pos },
     /// `PackageOrderRequestPacket`
-    Order { ticker: Pos, items: Vec<Stack<ItemStack>>, address: String },
+    Order { ticker: Pos, player: u128, items: Vec<Stack<ItemStack>>, address: String },
     /// The same, for the Redstone Requester in the player's hand.
     Program { ticker: Pos, player: u128, order: Order },
     /// `RedstoneRequesterConfigurationPacket`
@@ -661,7 +661,7 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, wr
                     ui.receive(summary);
                 }
             }
-            Ask::Order { ticker, items, address } => {
+            Ask::Order { ticker, player, items, address } => {
                 let Some(at) = st.stock.tickers.get_mut(&ticker) else { continue };
                 let freq = at.freq;
                 at.address.clone_from(&address);
@@ -669,6 +669,7 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef, st: &mut CreateState, wr
                     continue;
                 }
                 writes.sounds.push((ticker, "create:stock_ticker_request", 1.0, 1.0));
+                st.awards.push((player, "stock_ticker"));
                 flashes.push(ticker);
                 request(host, level, st, freq, &items, &address, BUSY, &mut flashes);
             }

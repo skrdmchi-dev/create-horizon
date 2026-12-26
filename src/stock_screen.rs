@@ -138,6 +138,8 @@ pub struct Ui {
     locked: bool,
     /// `itemToProgram`: the Redstone Requester in hand, and who holds it.
     program: Option<(ItemStack, u128)>,
+    /// Who looks at it.
+    player: u128,
 }
 
 /// Where things are in a window of this size.
@@ -215,6 +217,7 @@ impl Ui {
             admin,
             locked,
             program: None,
+            player: 0,
         }
     }
 
@@ -338,7 +341,7 @@ impl Ui {
             let order = Order { items, address: self.address.text.clone() };
             return Some(Ask::Program { ticker: self.ticker, player, order });
         }
-        Some(Ask::Order { ticker: self.ticker, items, address: self.address.text.clone() })
+        Some(Ask::Order { ticker: self.ticker, player: self.player, items, address: self.address.text.clone() })
     }
 
     /// Changes how much of the item in `slot` is ordered, by `by`. The sounds that makes.
@@ -424,6 +427,7 @@ pub fn open(host: &dyn ClientHost, burner: Pos) -> bool {
     let network = st.stock.networks.get(&freq).copied();
     let admin = network.is_some() && st.stock.may_administrate(freq, player);
     let mut ui = Ui::new(pos, burner, ticker.address.clone(), admin, network.is_some_and(|n| n.locked));
+    ui.player = player;
     ui.program = held.map(|stack| (stack, player));
     st.stock_ui = Some(ui);
     true
@@ -432,7 +436,7 @@ pub fn open(host: &dyn ClientHost, burner: Pos) -> bool {
 /// `removed`: the ticker remembers the address.
 fn finish(st: &mut CreateState) {
     if let Some(ui) = st.stock_ui.take() {
-        st.stock.asks.push(Ask::Order { ticker: ui.ticker, items: Vec::new(), address: ui.address.text });
+        st.stock.asks.push(Ask::Order { ticker: ui.ticker, player: ui.player, items: Vec::new(), address: ui.address.text });
     }
 }
 

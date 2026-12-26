@@ -103,13 +103,14 @@ impl<T: Clone> Packager<T> {
         self.ticks = CYCLE;
     }
 
-    /// A package for an order waits its turn.
-    pub fn enqueue(&mut self, package: Stack<T>) {
+    /// A package for an order waits its turn. Whether it is sent at once.
+    pub fn enqueue(&mut self, package: Stack<T>) -> bool {
         if self.held.is_some() || self.ticks != 0 {
             self.queue.push_back(package);
-        } else {
-            self.send(package);
+            return false;
         }
+        self.send(package);
+        true
     }
 
     pub fn receive(&mut self, package: Stack<T>) {

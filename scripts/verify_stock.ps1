@@ -165,7 +165,7 @@ try {
         Do-Ctl click-at ($x + 40) ($y + $tall - 31); Do-Ctl type "Main Base"; Do-Ctl wait 3
         Do-Ctl click-at ($x + 90) ($y + 26); Do-Ctl type "dia"; Do-Ctl wait 4; Shot "05_search"
         Do-Ctl click-at ($x + 180) ($y + $tall - 30); foreach ($n in 1..3) { Do-Ctl wait 4; Shot "06_sent_$n" }
-        Do-Ctl wait 25; Shot "07_after"; Do-Ctl key esc tap; Do-Ctl wait 5; Stand 3.6 122 0.0; Do-Ctl look-at 2.5 121.5 2.5; Do-Ctl wait 5; Shot "08_packed"
+        Do-Ctl wait 25; Shot "07_after"; Has "the advancement" "entity @s[advancements={create:stock_ticker=true}]"; Do-Ctl key esc tap; Do-Ctl wait 5; Stand 3.6 122 0.0; Do-Ctl look-at 2.5 121.5 2.5; Do-Ctl wait 5; Shot "08_packed"
         Holds "four wheat and a diamond left the barrel" '"count":60,"item":"minecraft:wheat".*"count":4,"item":"minecraft:diamond"' 2 120 2
         Do-Ctl command "clear @s"; Do-Ctl select 1; Click 2.5 121.5 2.05; Do-Ctl wait 4; $held = (Ctl inventory).Trim()
         Note ("{0} the package has the address and the items: {1}" -f $(if ($held -match 'package_address[^,}]*Main Base' -and $held -match 'count:4,id:\\"minecraft:wheat' -and $held -match 'count:1,id:\\"minecraft:diamond') { "PASS" } else { "FAIL" }), $held.Substring(0, [math]::Min(1400, $held.Length)))

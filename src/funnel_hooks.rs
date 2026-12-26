@@ -348,6 +348,7 @@ enum Place {
     /// The blocks of an Item Vault, 20 slots each.
     Vault(Vec<Pos>),
     Packager,
+    Frogport,
 }
 
 /// What a funnel hangs on, as `InvManipulationBehaviour` reaches it.
@@ -394,6 +395,7 @@ impl<'a> Target<'a> {
             crate::crusher::ID => Place::Crusher,
             crate::spout_hooks::DRAIN if facing.axis() != Axis::Y => Place::Drain(facing.opposite()),
             crate::packager::ID => Place::Packager,
+            crate::frogport_hooks::ID => Place::Frogport,
             "create:belt" => {
                 belts.as_ref()?;
                 Place::Belt
@@ -505,6 +507,7 @@ impl Slots<ItemStack> for Target<'_> {
             Place::Container(items) => items.size(self.host),
             Place::Depot | Place::Belt | Place::Chute | Place::Saw | Place::Crusher | Place::Drain(_) | Place::Packager => 1,
             Place::Basin => crate::basin_hooks::SLOTS,
+            Place::Frogport => crate::frogports::SLOTS,
             Place::Deployer => self.storage.deployers.get(&self.pos).map_or(0, |d| d.slots()),
             Place::Millstone => 10,
             Place::Crafters(all) => all.len(),
@@ -526,6 +529,7 @@ impl Slots<ItemStack> for Target<'_> {
             Place::Belt => self.belts.as_ref()?.stack_at(self.pos),
             Place::Chute => self.storage.chutes.get(self.pos)?.item.clone(),
             Place::Packager => self.storage.packagers.get(&self.pos)?.held.clone(),
+            Place::Frogport => self.storage.frogports.0.get(&self.pos)?.slots.get(slot)?.clone(),
             Place::Basin => {
                 let item = self.storage.basins.get(&self.pos)?.core.item(slot)?;
                 let stack = to_stack(self.host, &HeldItem::from_kind(item.key.clone(), 1).stack(self.host)?)?;
@@ -585,6 +589,21 @@ impl Slots<ItemStack> for Target<'_> {
             }
             Place::Basin => self.storage.basin(self.pos).take(slot, amount, simulate),
             Place::Packager => self.storage.packagers.get_mut(&self.pos).map_or(0, |p| p.extract(amount, simulate)),
+            // `PackagePortAutomationInventoryWrapper`: only what was meant for it comes out.
+            Place::Frogport => {
+                let Some(port) = self.storage.frogports.0.get_mut(&self.pos) else { return 0 };
+                let ours = port.accepts
+                    && port.slots.get(slot).and_then(Option::as_ref).is_some_and(|p| {
+                        crate::frogport_hooks::matches(&*self.host, p, &port.filter)
+                    });
+                if !ours || amount == 0 {
+                    return 0;
+                }
+                if !simulate {
+                    port.slots[slot] = None;
+                }
+                1
+            }
             _ => {
                 let n = self.held(slot).map_or(0, |h| h.count).min(amount);
                 if !simulate && n > 0 {
@@ -662,6 +681,19 @@ impl Slots<ItemStack> for Target<'_> {
                 let key = self.to_held(stack, 1).kind();
                 let item = crate::engine::basin::Item { key, count: stack.count, maximum: stack.maximum };
                 stack.count - self.storage.basin(self.pos).put(slot, item, self.packages, simulate).count
+            }
+            // And only what is not goes in.
+            Place::Frogport => {
+                let package = self.names.get(&stack.payload.item()).is_some_and(|id| crate::packages::is_package(id));
+                let Some(port) = self.storage.frogports.0.get_mut(&self.pos) else { return 0 };
+                let ours = port.accepts && crate::frogport_hooks::matches(&*self.host, stack, &port.filter);
+                if !package || ours || stack.count == 0 || port.slots.get(slot).is_none_or(Option::is_some) {
+                    return 0;
+                }
+                if !simulate {
+                    port.slots[slot] = Some(Stack { count: 1, ..stack.clone() });
+                }
+                1
             }
             // `PackagerItemHandler.insertItem`
             Place::Packager => {
