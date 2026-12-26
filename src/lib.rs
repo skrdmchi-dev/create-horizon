@@ -2599,6 +2599,11 @@ impl Hooks for CreateMod {
         Flow::Continue
     }
 
+    fn client_particle_added(&self, _: &dyn mod_api::LoopContext, event: &mut mod_api::ClientParticleAddedEvent<'_>) -> Flow {
+        event.cancelled |= sticker::keeps_dust(event.options, event.position, event.velocity);
+        Flow::Continue
+    }
+
     fn client_tick_post(&self, host: &mut dyn ClientHost, event: &mut ClientTickPostEvent) {
         let _in = dims::at(&*host);
         dims::note_client();
@@ -2622,6 +2627,7 @@ impl Hooks for CreateMod {
             matches!(panel.board, value_settings::Board::Chassis { .. }).then_some((panel.pos, panel.hovered.value))
         });
         chassis::client_tick(host, board);
+        sticker::client_tick(host);
         gearshifts::client_tick(host);
         tracks::client_tick(host);
         threshold_screen::client_tick(host);
@@ -5083,6 +5089,14 @@ impl Hooks for CreateMod {
                 return Flow::Cancel;
             }
             fixtures::attacked(host, level, event.pos, player);
+        }
+        Flow::Continue
+    }
+
+    fn explosion_start(&self, host: &mut dyn ServerHost, event: &mut mod_api::ExplosionStartEvent<'_>) -> Flow {
+        let _in = dims::at(&*host);
+        if let Some(level) = current_level(host).filter(|_| !event.cancelled) {
+            sliding_doors::wind_bursts(host, level, event.explosion);
         }
         Flow::Continue
     }

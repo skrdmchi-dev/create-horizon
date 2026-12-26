@@ -29,6 +29,12 @@ static HEADS: PerLevel<Option<HashMap<Pos, (Head, bool)>>> = PerLevel::new([cons
 /// The states that face up, for a hook that can't read a state.
 static UPRIGHT: Mutex<Vec<BlockState>> = Mutex::new(Vec::new());
 
+/// The ones facing up that the client has around it, for a hook that can't look at the world.
+static TOPS: Mutex<Option<HashSet<Pos>>> = Mutex::new(None);
+/// Dust kept back, to come again as slime: where, and how fast.
+static DUST: Mutex<Vec<([f64; 3], [f64; 3])>> = Mutex::new(Vec::new());
+static BLOCK: Mutex<Option<ParticleKey>> = Mutex::new(None);
+
 fn learn(host: &dyn Host) {
     let Ok(mut all) = UPRIGHT.lock() else { return };
     if all.is_empty() {
@@ -49,6 +55,43 @@ pub fn forget_world() {
     *HEADS.lock() = None;
     if let Ok(mut all) = UPRIGHT.lock() {
         all.clear();
+    }
+    if let Ok(mut tops) = TOPS.lock() {
+        *tops = None;
+    }
+    if let Ok(mut dust) = DUST.lock() {
+        dust.clear();
+    }
+}
+
+/// The block whoever makes this dust stands on: `addLandingEffects` starts it at their feet and
+/// `addRunningEffects` a little above, thrown up. Hitting or breaking a block does neither.
+fn trodden(at: [f64; 3], velocity: [f64; 3]) -> Option<Pos> {
+    let feet = if velocity[1] == 1.5 { at[1] - 0.1 } else { at[1] };
+    let landing = (feet - feet.round()).abs() < 1.0e-6;
+    (velocity[1] == 1.5 || landing)
+        .then(|| [at[0].floor() as i32, (feet - f64::from(0.2_f32)).floor() as i32, at[2].floor() as i32])
+}
+
+/// Whether this is dust off the top of a sticker, which is slime's instead.
+pub fn keeps_dust(options: &ParticleOptions, at: [f64; 3], velocity: [f64; 3]) -> bool {
+    // Any other block's is let through at once; every particle there is comes by here.
+    if !options.block.as_ref().is_some_and(|(sprite, _)| sprite.ends_with("block/piston_bottom")) {
+        return false;
+    }
+    let Some(pos) = trodden(at, velocity) else { return false };
+    if !TOPS.lock().is_ok_and(|tops| tops.as_ref().is_some_and(|t| t.contains(&pos))) {
+        return false;
+    }
+    DUST.lock().map(|mut dust| dust.push((at, velocity))).is_ok()
+}
+
+pub fn client_tick(host: &mut dyn ClientHost) {
+    let dust = DUST.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
+    let Some(key) = BLOCK.lock().ok().and_then(|k| *k).filter(|_| !dust.is_empty()) else { return };
+    let slime = ParticleOptions::block(key, "block/slime_block".into(), 0xFFFF_FFFF);
+    for (at, velocity) in dust {
+        host.add_particle(&slime, at, velocity);
     }
 }
 
@@ -103,6 +146,9 @@ pub fn draw_held(text: &str, context: &mut dyn BlockEntityDrawContext) {
 }
 
 pub fn register(registrar: &mut dyn Registrar) {
+    if let Ok(mut key) = BLOCK.lock() {
+        *key = Some(registrar.particle_key("minecraft:block"));
+    }
     let kind = registrar.block_entity_type(ID).blocks(&[ID]).build();
     let _ = registrar.block_entity_part(&kind, StickerPart);
     let key = registrar.block_key(ID);
@@ -192,6 +238,10 @@ impl BlockEntityPart for StickerPart {
         let Some(facing) = facing_of(&text) else { return };
         let _in = dims::at(&*host);
         learn(&*host);
+        if let Ok(mut tops) = TOPS.lock() {
+            let tops = tops.get_or_insert_default();
+            if facing == Dir::Up { tops.insert(event.pos) } else { tops.remove(&event.pos) };
+        }
         let out = flag(&text, "extended");
         let (reached, left) = {
             let mut all = HEADS.lock();
@@ -235,6 +285,15 @@ impl BlockEntityPart for StickerPart {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_dust_from_underfoot_is_slime() {
+        assert_eq!(trodden([4.3, 121.0, -2.5], [0.1, 0.05, 0.0]), Some([4, 120, -3]));
+        assert_eq!(trodden([4.3, 121.1, -2.5], [0.4, 1.5, 0.0]), Some([4, 120, -3]));
+        // Hitting its top, and breaking it.
+        assert_eq!(trodden([4.3, 121.1, -2.5], [0.0; 3]), None);
+        assert_eq!(trodden([4.375, 120.875, -2.5], [0.0, 0.4, 0.0]), None);
+    }
 
     #[test]
     fn a_pulse_moves_the_head_once() {
