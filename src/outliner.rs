@@ -15,6 +15,9 @@ pub enum Slot {
     Link,
     /// What a chassis takes along.
     Chassis,
+    /// Where the track in hand can go on to, and where not.
+    TrackGood,
+    TrackBad,
 }
 
 #[derive(Clone, Debug, PartialEq)]

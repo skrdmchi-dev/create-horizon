@@ -11,6 +11,7 @@ mod belts;
 mod brackets;
 mod chute_hooks;
 mod chutes;
+mod tracks;
 mod chassis;
 mod copycats;
 mod sliding_doors;
@@ -285,6 +286,7 @@ impl CreateState {
         copycats::forget_world();
         chassis::forget_world();
         sticker::forget_world();
+        tracks::forget_world();
         sliding_doors::forget_world();
         self.placing_vaults.clear();
         self.landings.clear();
@@ -2022,6 +2024,7 @@ impl Hooks for CreateMod {
         copycats::register(registrar);
         chassis::register(registrar);
         sticker::register(registrar);
+        tracks::register(registrar);
         sliding_doors::register(registrar);
         seats::register(registrar);
         nixie::register(registrar);
@@ -2115,6 +2118,7 @@ impl Hooks for CreateMod {
         event.models.extend(render::conveyor_model_ids());
         event.models.extend(contraptions::model_ids());
         event.models.extend(copycats::model_ids());
+        event.models.extend(tracks::model_ids());
         event.models.extend(item_models::ITEMS.iter().map(|item| item.1.to_owned()));
     }
 
@@ -2188,6 +2192,7 @@ impl Hooks for CreateMod {
             render::draw_pole_ghost(&st.models, at, &like, event.draw);
         }
         copycats::draw_ghost(host, &st.item_names, event.draw);
+        tracks::draw(host, view, event.view.partial_tick, event.draw);
 
         st.active_helper_arrow = None;
         let mut aimed_motor_now = false;
@@ -2554,6 +2559,7 @@ impl Hooks for CreateMod {
         event.types.extend(filters::COMPONENTS.map(str::to_owned));
         event.types.push(clipboard::CONTENT.to_owned());
         event.types.push(sequenced::PROGRESS.to_owned());
+        event.types.push(tracks::FROM.to_owned());
     }
 
     fn item_tooltip(&self, host: &dyn ClientHost, event: &mut mod_api::ItemTooltipEvent<'_>) {
@@ -2610,6 +2616,7 @@ impl Hooks for CreateMod {
         });
         chassis::client_tick(host, board);
         gearshifts::client_tick(host);
+        tracks::client_tick(host);
         threshold_screen::client_tick(host);
         link_screen::client_tick(host);
         links::client_tick(host);
@@ -3759,6 +3766,10 @@ impl Hooks for CreateMod {
                 .stack
                 .and_then(|s| resolve_item_id(client, s.item()));
 
+            if dims::runs() && tracks::click_client(client, level, event.click.stack, event.click.pos, click_face, sneaking) {
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
             if dims::runs() && clipboard::click_client(client, event.click.pos, click_face, &state_str, event.click.stack, sneaking) {
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
@@ -4178,6 +4189,11 @@ impl Hooks for CreateMod {
         let parsed = parse_state_str(&state_str);
         let block_id = parsed.id.to_owned();
         let axis_owned = parsed.axis.map(str::to_owned);
+        let secondary = server.player(event.click.player).and_then(|p| p.is_secondary_use_active(&*server)) == Some(true);
+        if dims::runs() && tracks::click_server(server, level, pos, click_face, event.click.player, secondary) {
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
+        }
         let facing_owned = parsed.facing.map(str::to_owned);
         let powered_owned = parsed.powered.map(str::to_owned);
         let top_shaft_owned = parsed.top_shaft.map(str::to_owned);
@@ -4879,6 +4895,24 @@ impl Hooks for CreateMod {
             *event.cancellation_result = InteractionResult::Success;
             return Flow::Cancel;
         }
+        let clears_track = event.click.hand == Hand::Main
+            && match &host {
+                HostSide::Client(client) => {
+                    client.is_key_down("key.keyboard.left.shift") && tracks::clears(&**client, event.click.stack)
+                }
+                HostSide::Server(server) => {
+                    let who = server.player(event.click.player);
+                    who.is_some_and(|p| p.is_secondary_use_active(&**server) == Some(true))
+                        && tracks::clears(&**server, event.click.stack)
+                }
+            };
+        if clears_track {
+            if let HostSide::Server(server) = host {
+                tracks::clear_server(server, event.click.player);
+            }
+            *event.cancellation_result = InteractionResult::Success;
+            return Flow::Cancel;
+        }
         let clears = match &host {
             HostSide::Client(client) => stock_hooks::clears(&**client, event.click.stack),
             HostSide::Server(server) => stock_hooks::clears(&**server, event.click.stack),
@@ -5017,6 +5051,7 @@ impl Hooks for CreateMod {
             copycats::tick(host, event.level);
             chassis::tick(host, event.level);
             sticker::tick(host, event.level);
+            tracks::tick(host, event.level);
             valves::tick(host, event.level);
             turntables::tick(host, event.level);
             seats::tick(host, event.level);

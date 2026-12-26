@@ -62,6 +62,7 @@ pub struct CreateModels {
     wooden_top: Option<ModelRef>,
     bearing_top: Option<ModelRef>,
     glue_face: Option<ModelRef>,
+    track_tile: Option<ModelRef>,
     /// The frame and the white sail, for the next one to place.
     sails: [Option<ModelRef>; 2],
     diode_indicator: Option<ModelRef>,
@@ -412,7 +413,7 @@ impl CreateModels {
 
     pub fn resolve(&mut self, host: &dyn ClientHost) {
         let assets = host.render_assets();
-        let get = |id: &str| -> Option<ModelRef> {
+        let mut get = |id: &str| -> Option<ModelRef> {
             let ident = Identifier::parse(id).ok()?;
             assets.model(&ident).ok()
         };
@@ -458,6 +459,7 @@ impl CreateModels {
             .collect();
         self.bearing_top = get(WINDMILL_MODELS[8]);
         self.glue_face = get(WINDMILL_MODELS[9]);
+        self.track_tile = get(crate::tracks::TILE);
         self.diode_indicator = get(DIODE_INDICATOR);
         self.steam_parts = STEAM_PARTS.map(get);
         self.whistle_mouths = WHISTLE_MOUTHS.map(get);
@@ -527,6 +529,7 @@ impl CreateModels {
             get(look.1)
         };
         crate::package_entity::set_models(&mut find);
+        crate::tracks::set_models(&mut get);
         self.conveyor_parts =
             ["wheel", "shaft", "guard", "chain_far"].map(|n| get(&format!("create:block/chain_conveyor/{n}")));
         self.frogport_parts = FROGPORT_PARTS.map(|n| get(&format!("create:block/package_frogport/{n}")));
@@ -3554,8 +3557,10 @@ pub fn draw_outlines(
 ) {
     use crate::outliner::Shape;
     let mut quads = Vec::new();
-    let mut tiles = Vec::new();
+    let (mut tiles, mut checkered) = (Vec::new(), Vec::new());
     for (outline, alpha) in outliner.shown(partial) {
+        // Those without edges are the hints of `TrackPlacement`.
+        let tiles = if outline.width > 0.0 { &mut tiles } else { &mut checkered };
         let (solid, width) = (0xFF00_0000 | outline.color, outline.width * f64::from(alpha));
         // Its faces lie just outside of the blocks' own, or just inside for who stands in the box.
         let mut face = |pos: [i32; 3], side: Dir, share: f32, inside: bool| {
@@ -3591,13 +3596,15 @@ pub fn draw_outlines(
                 if outline.faces {
                     crate::glue::cluster_faces(cluster).for_each(|(pos, side)| face(pos, side, 1.0, false));
                 }
-                for (low, high) in crate::glue::cluster_edges(cluster) {
+                let edges = if outline.width > 0.0 { crate::glue::cluster_edges(cluster) } else { Vec::new() };
+                for (low, high) in edges {
                     push_line(&mut quads, low.map(f64::from), high.map(f64::from), width, solid);
                 }
             }
         }
     }
     submit_parts(draw, models.glue_face, &tiles);
+    submit_parts(draw, models.track_tile, &checkered);
     if !quads.is_empty() {
         let _ = draw.quads(&quads);
     }
