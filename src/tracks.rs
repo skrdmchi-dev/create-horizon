@@ -565,6 +565,9 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
     let kept = std::mem::take(&mut *KEPT.lock());
     for pos in gone {
         let curves = SERVER.lock().remove(&pos).unwrap_or_default();
+        // `cancelDrops`: nothing falls where a track stays.
+        let stays = block_string(&*host, level, pos).is_some_and(|t| shape_of(&t).is_some());
+        let drops = !stays && !kept.contains(&pos);
         for curve in curves {
             let other = curve.ends[1];
             let mut there = curves_at(&*host, level, other);
@@ -578,7 +581,7 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
             } else {
                 store(host, level, other, there);
             }
-            fall_apart(host, level, &curve, !kept.contains(&pos));
+            fall_apart(host, level, &curve, drops);
         }
     }
 }
