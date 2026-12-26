@@ -68,7 +68,10 @@ mod boards;
 mod links;
 mod link_screen;
 mod nixie;
+mod fixtures;
+mod nozzles;
 mod observers;
+mod seats;
 mod threshold_screen;
 mod windmills;
 mod carried_tools;
@@ -205,6 +208,7 @@ struct CreateState {
     threshold_ui: Option<threshold_screen::Ui>,
     link_ui: Option<link_screen::Ui>,
     links: links::Links,
+    fixtures: fixtures::Client,
     boards: HashMap<engine::kinetics::Pos, boards::Shown>,
     /// Instructions chosen on the client: by whom, and where.
     sequencer_edits: Vec<(u128, [i32; 3], Vec<sequenced_gearshift::Instruction>)>,
@@ -249,6 +253,8 @@ impl CreateState {
         redstone::forget_world();
         packager_hooks::forget_world();
         package_entity::forget_world();
+        seats::forget_world();
+        nozzles::forget_world();
         self.placing_vaults.clear();
         self.landings.clear();
         self.ghosts.clear();
@@ -267,6 +273,7 @@ impl CreateState {
         self.threshold_ui = None;
         self.link_ui = None;
         self.links = links::Links::default();
+        self.fixtures = fixtures::Client::default();
         self.boards.clear();
         self.sequencer_edits.clear();
         gearshifts::forget_world();
@@ -880,6 +887,8 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     arm_hooks::ID,
     vaults::ID,
     windmills::ID,
+    fixtures::CLOCK,
+    fixtures::SURPRISE_CLOCK,
     windmills::MECHANICAL,
     steam_hooks::ID,
     whistles::ID,
@@ -1086,6 +1095,16 @@ impl BlockPart for CreatePlacementPart {
                 } else {
                     look
                 };
+                if let Ok(ns) = s.with(&meta, "facing", facing.name()) {
+                    s = ns;
+                }
+            }
+            fixtures::CLOCK | fixtures::SURPRISE_CLOCK => {
+                // `getPreferredHorizontalFacing`
+                let mut sides = ports;
+                sides[Dir::Up as usize] = false;
+                sides[Dir::Down as usize] = false;
+                let facing = engine::placement::preferred(sides).map_or(horiz.opposite(), Dir::opposite);
                 if let Ok(ns) = s.with(&meta, "facing", facing.name()) {
                     s = ns;
                 }
@@ -1930,6 +1949,9 @@ impl Hooks for CreateMod {
         whistles::register(registrar);
         redstone::register(registrar);
         observers::register(registrar);
+        fixtures::register(registrar);
+        nozzles::register(registrar);
+        seats::register(registrar);
         nixie::register(registrar);
         boards::register(registrar);
         links::register(registrar);
@@ -2394,6 +2416,13 @@ impl Hooks for CreateMod {
         Flow::Continue
     }
 
+    fn entities_load(&self, _host: &mut dyn ServerHost, event: &mut mod_api::EntitiesLoadEvent<'_>) {
+        let _in = dims::enter(dims::named(event.dimension));
+        if event.count > 0 {
+            seats::loaded(event.chunk);
+        }
+    }
+
     fn entity_leave_level(&self, _host: &mut dyn ServerHost, event: &mut mod_api::EntityLeaveLevelEvent<'_>) {
         let _in = dims::enter(dims::named(event.dimension));
         if event.kind == package_entity::KIND {
@@ -2434,6 +2463,7 @@ impl Hooks for CreateMod {
         threshold_screen::client_tick(host);
         link_screen::client_tick(host);
         links::client_tick(host);
+        fixtures::client_tick();
         stock_screen::client_tick(host);
         conveyor_hooks::client_tick(host);
         frogport_hooks::client_tick(host);
@@ -3246,6 +3276,22 @@ impl Hooks for CreateMod {
             }
         }
 
+        // `AnalogLeverBlockEntity.addToGoggleTooltip`
+        if parsed.id == fixtures::LEVER {
+            let power = host
+                .client_session()
+                .client_level()
+                .and_then(|level| host.block_entity(level, bpos)?.data(host))
+                .and_then(|data| persistence::int(&data, "State"))
+                .unwrap_or(0);
+            if let Ok(mut st) = state().lock() {
+                let lines = vec![vec![(format!("Analog Strength: {power}/15"), 0xFFFF_FFFF)]];
+                let wear = st.wearing_goggles;
+                goggles_hud::draw_chute_goggles_overlay(&mut st.goggles_hud, event.draw, goggles_key, &lines, wear);
+            }
+            return;
+        }
+
         // 2. Basin Contents Goggles Tooltip (`vid_actual` 02:29-02:51!)
         if parsed.id == "create:basin" {
             if let Ok(mut st) = state().lock() {
@@ -3687,6 +3733,16 @@ impl Hooks for CreateMod {
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
+                if let Some(click) = fixtures::classify(&state_str, held_id.as_deref(), sneaking) {
+                    fixtures::click_client(client, event.click.pos, &state_str, click);
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
+                let taken = || seats::taken(&*client, level, event.click.pos);
+                if seats::classify(&state_str, held_id.as_deref(), sneaking, taken).is_some() {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
                 if let Some(click) = redstone::classify(
                     &state_str, event.click.pos, held_id.as_deref(), sneaking, click_face, click_point,
                 ) {
@@ -4120,6 +4176,17 @@ impl Hooks for CreateMod {
                     let player = event.click.player;
                     st.pending_filters.push((pos, funnel_hooks::FilterChange::Item { player }));
                 }
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if let Some(click) = fixtures::classify(&state_str, held_id.as_deref(), sneaking) {
+                fixtures::click_server(server, level, pos, &state_str, event.click.player, click);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            let taken = || seats::taken(&*server, level, pos);
+            if let Some(click) = seats::classify(&state_str, held_id.as_deref(), sneaking, taken) {
+                seats::click_server(server, level, pos, event.click.player, click);
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
@@ -4627,6 +4694,8 @@ impl Hooks for CreateMod {
         }
         if state().lock().is_ok_and(|st| st.world_running) {
             redstone::tick(host, event.level);
+            fixtures::tick(host, event.level);
+            seats::tick(host, event.level);
         }
         if let Ok(mut st) = state().lock() {
             persistence::store(host, event.level, &mut st);
@@ -4640,6 +4709,9 @@ impl Hooks for CreateMod {
         {
             event.cancelled = true;
             return Flow::Cancel;
+        }
+        if let (Some(level), Some(player)) = (current_level(host), host.acting_player()) {
+            fixtures::attacked(host, level, event.pos, player);
         }
         Flow::Continue
     }

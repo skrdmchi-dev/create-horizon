@@ -225,7 +225,7 @@ const STOCK_PARTS: [&str; 3] =
 
 pub fn belt_model_ids() -> Vec<String> {
     let mut ids = vec!["create:block/belt_pulley".to_owned()];
-    ids.extend(ARM_PARTS.iter().chain(&ARM_MODES).chain(&PACKAGER_PARTS).chain(&WINDMILL_MODELS).chain(&STEAM_PARTS).chain(&ROPE_MODELS).chain(&WHISTLE_MOUTHS).chain(&STOCK_PARTS).chain(&[DIODE_INDICATOR]).map(|id| (*id).to_owned()));
+    ids.extend(ARM_PARTS.iter().chain(&ARM_MODES).chain(&PACKAGER_PARTS).chain(&WINDMILL_MODELS).chain(&STEAM_PARTS).chain(&ROPE_MODELS).chain(&WHISTLE_MOUTHS).chain(&STOCK_PARTS).chain(&crate::fixtures::MODELS).chain(&[DIODE_INDICATOR]).map(|id| (*id).to_owned()));
     ids.push(GANTRY_COGS.to_owned());
     ids.extend(crate::gantries::shaft_models());
     ids.extend(crate::actuators::MODES.map(|(name, _)| format!("create:block/movement_mode/{name}")));
@@ -375,6 +375,11 @@ impl ItemLook {
 
 impl CreateModels {
     /// What an item is drawn with; None for one that neither the game nor Create has.
+    /// `isGui3d` of an item.
+    pub fn solid_item(&self, id: &str) -> bool {
+        self.item_look(id).is_some_and(|l| !l.flat())
+    }
+
     fn item_look(&self, id: &str) -> Option<ItemLook> {
         self.item_looks.get(id).copied()
     }
@@ -451,6 +456,7 @@ impl CreateModels {
         self.steam_parts = STEAM_PARTS.map(get);
         self.whistle_mouths = WHISTLE_MOUTHS.map(get);
         self.stock_parts = STOCK_PARTS.map(get);
+        crate::fixtures::resolve(get);
         self.wifi = (0..crate::stock_hooks::WIFI_FRAMES).map(|n| get(&format!("create:block/wifi/{n}"))).collect();
         self.cloth_parts = cloth_model_ids().filter_map(|id| Some((id.clone(), get(&id)?))).collect();
         self.gauge_parts = gauge_model_ids().map(|id| get(&id)).collect();
@@ -1034,7 +1040,10 @@ pub fn draw_kinetics(
             crate::actuators::PISTON | crate::actuators::STICKY | crate::actuators::PULLEY => {
                 shafts.push(make_instance(pos, world_spin_y(axis_dir, shaft_deg, [0.0; 3]), light));
             }
-            crate::windmills::ID | crate::windmills::MECHANICAL => {
+            crate::windmills::ID
+            | crate::windmills::MECHANICAL
+            | crate::fixtures::CLOCK
+            | crate::fixtures::SURPRISE_CLOCK => {
                 let back = rec.facing.opposite();
                 half_shafts.push(make_instance(
                     pos,

@@ -275,6 +275,8 @@ pub struct Redstone {
     pub watchers: BTreeMap<Pos, Watcher>,
     /// What went through a funnel this tick.
     pub passed: Vec<(Pos, ItemKey)>,
+    /// Levers, bells and placards.
+    pub fixtures: crate::fixtures::Fixtures,
     /// What the Threshold Switch's window sent.
     pub edits: Vec<crate::observers::Edit>,
 }
@@ -288,6 +290,7 @@ static REDSTONE: PerLevel<Redstone> = PerLevel::new(
             clicked: Vec::new(),
             watchers: BTreeMap::new(),
             passed: Vec::new(),
+            fixtures: crate::fixtures::Fixtures::new(),
             edits: Vec::new(),
         })
     }; crate::dims::SLOTS],
@@ -389,13 +392,14 @@ impl Redstone {
                 }
             }
         }
-        match id.filter(|i| matches!(*i, SMART | THRESHOLD)) {
+        match id.filter(|i| matches!(*i, SMART | THRESHOLD | crate::fixtures::HATCH)) {
             // Another one of the same kind is only turned, or shows another level.
             Some(id) => {
-                let smart = |w: &Watcher| matches!(w.kind, crate::observers::Kind::Smart(_));
-                let same = self.watchers.get(&pos).is_some_and(|w| smart(w) == (id == SMART));
-                if !same && let Some(new) = Watcher::of(id) {
-                    self.watchers.insert(pos, new);
+                if let Some(new) = Watcher::of(id) {
+                    let kind = |w: &Watcher| std::mem::discriminant(&w.kind);
+                    if self.watchers.get(&pos).is_none_or(|w| kind(w) != kind(&new)) {
+                        self.watchers.insert(pos, new);
+                    }
                 }
             }
             None => {
@@ -423,7 +427,7 @@ pub fn set_state(pos: Pos, text: Option<&str>) {
 
 /// Whether a change to or from this block is one to follow.
 pub fn follows(id: &str) -> bool {
-    matches!(id, LINK | THRESHOLD | SMART) || DIODES.contains(&id)
+    matches!(id, LINK | THRESHOLD | SMART | crate::fixtures::HATCH) || DIODES.contains(&id)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -533,7 +537,7 @@ pub fn classify(
     hit: [f64; 3],
 ) -> Option<Click> {
     let id = id_of(text);
-    if !follows(id) || crate::observers::is(text) {
+    if !follows(id) || crate::observers::is(text) || id == crate::fixtures::HATCH {
         return None;
     }
     if held == Some(WRENCH) {

@@ -10,6 +10,7 @@ use crate::engine::kinetics::{Axis, Pos};
 use crate::engine::placement::Direction as Dir;
 use crate::funnel_hooks::Target;
 use crate::funnels::{Slot, Slots, horizontal_angle};
+use crate::fixtures::HATCH;
 use crate::gearshifts::prop;
 use crate::redstone::redstone;
 use crate::tunnels::add;
@@ -100,6 +101,8 @@ pub enum Kind {
     Threshold(Threshold),
     /// `turnOffTicks`
     Smart(u8),
+    /// An Item Hatch, which only has the filter.
+    Hatch,
 }
 
 #[derive(Clone, Debug)]
@@ -116,6 +119,7 @@ impl Watcher {
         let kind = match id {
             THRESHOLD => Kind::Threshold(Threshold::default()),
             SMART => Kind::Smart(0),
+            HATCH => Kind::Hatch,
             _ => return None,
         };
         Some(Self { filter: None, kind, scheduled: None, lazy: 0 })
@@ -168,6 +172,13 @@ pub fn looks(state: &str) -> Dir {
 
 /// `FilteredDetectorFilterSlot`: its place on `side`, if it has one there.
 pub fn slot_on(state: &str, side: Dir) -> Option<Slot> {
+    if id_of(state) == HATCH {
+        // `HatchFilterSlot`, the same from every side; it is drawn once.
+        let facing = prop(state, "facing").and_then(dir)?;
+        let v = facing.vector();
+        let centre = [0.5 + v[0] as f32 * 1.5 / 16.0, 5.15 / 16.0, 0.5 + v[2] as f32 * 1.5 / 16.0];
+        return (side == facing.opposite()).then_some(Slot { centre, y_rot: horizontal_angle(facing), x_rot: -45.0 });
+    }
     if !is(state) {
         return None;
     }
@@ -199,13 +210,20 @@ pub fn slot_on(state: &str, side: Dir) -> Option<Slot> {
 
 /// Whether a click at `hit` on `face` is one on the filter slot.
 pub fn hits_slot(state: &str, pos: Pos, face: Dir, hit: [f64; 3]) -> bool {
-    let local = std::array::from_fn(|i| hit[i] - f64::from(pos[i]));
+    let local: [f64; 3] = std::array::from_fn(|i| hit[i] - f64::from(pos[i]));
+    if id_of(state) == HATCH {
+        let slot = prop(state, "facing").and_then(dir).and_then(|f| slot_on(state, f.opposite()));
+        return slot.is_some_and(|slot| {
+            let low = [slot.centre[0], slot.centre[1] - 0.125, slot.centre[2]];
+            (0..3).map(|i| (local[i] - f64::from(low[i])).powi(2)).sum::<f64>().sqrt() < 0.5 * 0.965 / 2.0
+        });
+    }
     slot_on(state, face).is_some_and(|slot| crate::tunnels::hits(slot, local))
 }
 
 /// True for a click that is about the filter.
 pub fn classify(state: &str, pos: Pos, held: Option<&str>, sneaking: bool, face: Dir, hit: [f64; 3]) -> bool {
-    is(state) && !sneaking && held != Some("create:wrench") && hits_slot(state, pos, face, hit)
+    (is(state) || id_of(state) == HATCH) && !sneaking && held != Some("create:wrench") && hits_slot(state, pos, face, hit)
 }
 
 /// The filter slot a player looks at.
@@ -214,6 +232,7 @@ pub fn aimed_slot(host: &dyn ClientHost) -> Option<(Pos, Slot)> {
     let (pos, face) = ([pos.x, pos.y, pos.z], Dir::from_vector(hit.face)?);
     let state = host.block_state_string(state)?;
     let aimed = hits_slot(&state, pos, face, hit.point) && !host.is_key_down("key.keyboard.left.shift");
+    let face = if id_of(&state) == HATCH { prop(&state, "facing").and_then(dir)?.opposite() } else { face };
     aimed.then(|| slot_on(&state, face)).flatten().map(|slot| (pos, slot))
 }
 

@@ -86,6 +86,12 @@ fn air() -> MutexGuard<'static, Air> {
     AIR.get_or_init(PerLevel::default).lock()
 }
 
+/// How far the fan at `pos` reaches, and whether it pushes. `None` while it stands still.
+pub fn source(pos: Pos) -> Option<(f32, bool)> {
+    let flow = air().flows.get(&pos).filter(|f| f.rpm != 0.0).cloned()?;
+    Some((Config::DEFAULT.max_distance(flow.rpm), flow.pushing))
+}
+
 pub fn forget_world() {
     *air() = Air::default();
 }
@@ -120,6 +126,14 @@ pub struct Particles {
 }
 
 impl Particles {
+    pub fn poof(&self) -> ParticleOptions {
+        self.options(Puff::Poof)
+    }
+
+    pub fn large_smoke(&self) -> ParticleOptions {
+        self.options(Puff::LargeSmoke)
+    }
+
     pub fn register(registrar: &mut dyn Registrar) -> Self {
         Self {
             flow: registrar.particle_key("create:air_flow"),

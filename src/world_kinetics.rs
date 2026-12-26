@@ -82,6 +82,8 @@ pub fn is_kinetic_block(id: &str) -> bool {
             | "create:powered_shaft"
             | "create:windmill_bearing"
             | crate::boards::ID
+            | crate::fixtures::CLOCK
+            | crate::fixtures::SURPRISE_CLOCK
             | crate::conveyor_hooks::ID
     )
 }
@@ -338,6 +340,10 @@ impl KineticRecord {
             "create:mechanical_drill" | "create:mechanical_saw" | "create:mechanical_bearing" => Kind::Consumer {
                 facing: self.facing.opposite().vector(),
                 impact: 4.0,
+            },
+            crate::fixtures::CLOCK | crate::fixtures::SURPRISE_CLOCK => Kind::Consumer {
+                facing: self.facing.opposite().vector(),
+                impact: 1.0,
             },
             crate::hoses::ID => Kind::Consumer {
                 facing: self.facing.vector(),

@@ -57,6 +57,9 @@ pub enum Source {
     CountFluids,
     ListFluids,
     PackageAddress,
+    TimeOfDay,
+    StopWatch,
+    EntityName,
     GaugeStatus,
 }
 
@@ -90,6 +93,9 @@ impl Source {
             Self::CountFluids => ("count_fluids", "fluid_amount"),
             Self::ListFluids => ("list_fluids", "list_fluids"),
             Self::PackageAddress => ("read_package_address", "read_package_address"),
+            Self::TimeOfDay => ("time_of_day", "time_of_day"),
+            Self::StopWatch => ("stop_watch", "stop_watch"),
+            Self::EntityName => ("entity_name", "entity_name"),
             Self::GaugeStatus => ("gauge_status", "gauge_status"),
         }
     }
@@ -113,11 +119,13 @@ impl Source {
             "create:speedometer" => &[Self::KineticSpeed],
             "create:stressometer" => &[Self::KineticStress],
             "create:andesite_tunnel" | "create:brass_tunnel" => &[Self::AccumulateItems, Self::ItemThroughput],
+            crate::fixtures::CLOCK => &[Self::TimeOfDay, Self::StopWatch],
             observers::THRESHOLD => &[Self::FillLevel],
             crate::gauge_hooks::ID => &[Self::GaugeStatus],
             observers::SMART => {
                 &[Self::CountItems, Self::ListItems, Self::CountFluids, Self::ListFluids, Self::PackageAddress]
             }
+            _ if crate::seats::is(state) => &[Self::EntityName],
             _ if crate::nixie::is(state) => &[Self::NixieTube],
             _ => &[],
         }
@@ -150,7 +158,11 @@ impl Source {
 
     /// `getPassiveRefreshTicks`
     fn every(self) -> u32 {
-        if matches!(self, Self::AccumulateItems | Self::ItemThroughput) { 200 } else { 100 }
+        match self {
+            Self::AccumulateItems | Self::ItemThroughput => 200,
+            Self::StopWatch => 20,
+            _ => 100,
+        }
     }
 
     /// The choice in the first or the second row of the window.
@@ -184,6 +196,13 @@ impl Source {
                 "display_source.kinetic_stress.display",
                 "display_source.kinetic_stress",
                 &["progress_bar", "percent", "current", "max", "remaining"],
+            ),
+            (Self::TimeOfDay, false) => choice(
+                "Cycle",
+                60.0,
+                "display_source.time.format",
+                "display_source.time",
+                &["12_hour", "24_hour"],
             ),
             (Self::KineticSpeed, false) => choice(
                 "Directional",
@@ -435,8 +454,9 @@ impl Page<'_> {
                 let numeric = line.as_ref().is_some_and(|l| l.parse::<i32>().is_ok());
                 let (key, cycle) = match self.source {
                     _ if bar => ("Progress", "pixel"),
-                    Source::PackageAddress | Source::CountFluids => ("Default", "alphabet"),
+                    Source::PackageAddress | Source::CountFluids | Source::EntityName => ("Default", "alphabet"),
                     Source::NixieTube if !numeric => ("Default", "alphabet"),
+                    Source::TimeOfDay | Source::StopWatch => ("Instant", "instant"),
                     Source::ItemNames => ("Number", "alphabet"),
                     _ => ("Number", "numeric"),
                 };
@@ -560,6 +580,23 @@ fn gather(
             };
             return Found::Line(Some(enchanting(&*host, level, pos, random).to_string()));
         }
+        Source::TimeOfDay => {
+            let runs = state().lock().is_ok_and(|st| st.kinetics.nodes.get(&pos).is_some_and(|n| n.rpm != 0.0));
+            let half = int(config, "Cycle").unwrap_or(0) == 0;
+            let natural = crate::fixtures::natural(&*host, level);
+            let line = runs.then(|| {
+                crate::fixtures::clock_text(level.day_time(&*host).unwrap_or(0), half, natural, crate::package_entity::unit)
+            });
+            return Found::Line(Some(line.unwrap_or_else(|| "--:--".into())));
+        }
+        Source::EntityName => {
+            let name = crate::seats::rider(&*host, level, pos).and_then(|e| e.name(&*host));
+            return Found::Line(name);
+        }
+        Source::StopWatch => {
+            let now = level.game_time(&*host).unwrap_or(0);
+            return Found::Line(Some(crate::fixtures::stop_watch(now - long(config, "StartTime").unwrap_or(now))));
+        }
         Source::NixieTube => {
             let data = host.block_entity(level, pos).and_then(|e| e.data(&*host));
             return Found::Line(data.map(|data| crate::nixie::full_text(&data)));
@@ -624,7 +661,7 @@ fn gather(
         Source::FillLevel => {
             let threshold = redstone().watchers.get(&pos).and_then(|w| match &w.kind {
                 Kind::Threshold(t) => Some((t.level, t.min, t.max)),
-                Kind::Smart(_) => None,
+                Kind::Smart(_) | Kind::Hatch => None,
             });
             Found::Line(threshold.and_then(|(now, min, max)| {
                 page.progress(0f32.max((now - min) as f32 / (max - min) as f32))
@@ -1224,7 +1261,14 @@ impl BlockEntityPart for LinkPart {
                 if matches!(source, Source::AccumulateItems | Source::ItemThroughput) {
                     config.remove(&"Collected".into());
                 }
+                if source == Source::StopWatch {
+                    put(&mut config, "StartTime", Tag::Long(now));
+                }
                 send = true;
+            }
+            if source == Source::StopWatch && long(&config, "StartTime").is_none() {
+                put(&mut config, "StartTime", Tag::Long(now));
+                dirty = true;
             }
             timer.refresh += 1;
             let passed = state().lock().ok().and_then(|st| st.tunnels.get(source_pos).map(|t| t.passed));
@@ -1303,7 +1347,7 @@ fn tells(host: &dyn ServerHost, level: LevelRef, source: Source, link: Pos, pos:
         }
         Source::FillLevel => match &redstone().watchers.get(&pos)?.kind {
             Kind::Threshold(t) => Some(t.level.to_string()),
-            Kind::Smart(_) => None,
+            Kind::Smart(_) | Kind::Hatch => None,
         },
         _ => None,
     }

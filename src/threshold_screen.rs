@@ -186,7 +186,7 @@ fn corner([w, h]: [f32; 2]) -> [f32; 2] {
 fn threshold(pos: Pos) -> Option<Threshold> {
     match &redstone().watchers.get(&pos)?.kind {
         Kind::Threshold(t) => Some(t.clone()),
-        Kind::Smart(_) => None,
+        Kind::Smart(_) | Kind::Hatch => None,
     }
 }
 
