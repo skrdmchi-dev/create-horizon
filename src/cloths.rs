@@ -637,7 +637,7 @@ fn buy(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, player: u128) {
             return refuse(host, "no_price_set", "Shop owner must set a price first", "white");
         }
         let ticker = add(pos, cloth.target);
-        let network = st.stock.tickers.get(&ticker).map(|t| t.freq).filter(|_| stock_hooks::has_keeper(&st, ticker));
+        let network = st.stock.tickers.get(&ticker).map(|t| t.freq).filter(|_| stock_hooks::has_keeper(&*host, level, &st, ticker));
         let Some(network) = network else {
             drop(st);
             return refuse(host, "keeper_missing", "Stock keeper missing", "red");
@@ -886,81 +886,148 @@ pub fn register_lines(host: &dyn ClientHost, ticker: Pos) -> Option<Vec<Vec<(Str
 
 const WIDGETS: &str = "create:gui/widgets";
 
-/// `BlueprintOverlayRenderer` for the shop looked at. True when it draws something.
+/// `BlueprintOverlayRenderer` with a shop in it.
+struct Overlay {
+    /// What it costs, and whether the slot is lit.
+    ingredients: Vec<(Stack<ItemStack>, bool)>,
+    results: Vec<Stack<ItemStack>>,
+    /// Nothing is for sale: `invalidShop`.
+    broken: bool,
+    lit: bool,
+    bought: u32,
+    checkout: bool,
+}
+
+/// `TableClothOverlayRenderer`. True when it draws something.
 pub fn draw_overlay(host: &dyn ClientHost, draw: &mut dyn DrawContext) -> bool {
     let held = host.local_held_stack(Hand::Main);
     if held.as_ref().is_some_and(|s| resolve_item_id(host, s.item()).as_deref() == Some("create:clipboard")) {
         return false;
     }
     let shopping = held.as_ref().and_then(|s| read_list(host, s));
-    let (cloth, stock, ticks) = {
-        let Ok(st) = state().lock() else { return false };
-        let Some((pos, false)) = looked_at(host, &st) else { return false };
-        let cloth = st.cloths.all[&pos].clone();
-        let stock = st.stock.tickers.get(&add(pos, cloth.target)).and_then(|t| st.stock.known(t.freq));
-        let taken = shopping.as_ref().map(|l| l.bake(&st.cloths, Some(pos))[0].clone()).unwrap_or_default();
-        let level = stock.map_or(0, |s| stock_level(&cloth.order.items, s, &taken));
-        let bought = shopping.as_ref().map_or(0, |l| l.count(pos)) as i32;
-        (cloth, (level, bought), st.tick_counter)
+    let Some(overlay) = shop_overlay(host, shopping.as_ref()).or_else(|| check_out_overlay(host, shopping?)) else {
+        return false;
     };
-    let (level, bought) = stock;
-    let sold = &cloth.order.items;
-    let broken = cloth.price.is_none() || level == 0;
-    let left = level > bought;
-    let [wide, high] = draw.size();
-    let w = 21.0 + 21.0 * sold.len() as f32 + 30.0;
-    let (mut x, y) = (((wide - w) / 2.0).trunc(), high - 100.0);
-    let image = |draw: &mut dyn DrawContext, src: [f32; 4], x: f32, y: f32| {
-        draw.sprite(WIDGETS, src, [x, y, src[2], src[3]], None);
-    };
-
-    // `TooltipRenderUtil.renderTooltipBackground`
-    let (bx, by, bw, bh) = (x - 5.0, y - 2.0, w + 10.0, 25.0);
-    for part in [
-        [bx, by - 1.0, bw, 1.0],
-        [bx, by + bh, bw, 1.0],
-        [bx, by, bw, bh],
-        [bx - 1.0, by, 1.0, bh],
-        [bx + bw, by, 1.0, bh],
-    ] {
-        draw.fill(part, 0x5500_0000);
-    }
-    let centre = (wide / 2.0).trunc();
-    image(draw, [128.0, 98.0, 96.0, 46.0], centre - 48.0, y - 19.0);
-    if bought > 0 {
-        if let Some(list) = crate::make_stack(host, LIST, 1) {
-            draw.item_stack(&list, [centre + 20.0, y - 20.0], 16.0);
-        }
-        draw.text(&format!("x{bought}"), [centre + 36.0, y - 16.0], 0xFFEE_EEEE, true);
-    }
-    let (plain, active) = ([0.0, 68.0, 22.0, 22.0], [0.0, 46.0, 22.0, 22.0]);
-    let item = |draw: &mut dyn DrawContext, stack: &ItemStack, count: u32, x: f32| {
-        let at = [x + 3.0, y + 3.0];
-        draw.item_stack(stack, at, 16.0);
-        let label = (count != 1).then(|| count.to_string());
-        draw.gui_draw_item_decorations_with(stack, at, label.as_deref());
-    };
-    image(draw, if cloth.price.is_some() && left { active } else { plain }, x, y);
-    if let Some(price) = &cloth.price {
-        item(draw, price, cloth.amount, x);
-    }
-    x += 26.0;
-    image(draw, if broken { [52.0, 51.0, 20.0, 15.0] } else { [24.0, 51.0, 20.0, 12.0] }, x, y + 4.0);
-    x += 25.0;
-    for stack in sold {
-        image(draw, if !broken && left { active } else { plain }, x, y);
-        item(draw, &stack.payload, stack.count, x);
-        x += 21.0;
-    }
-    // The tooltips of what is sold take turns.
-    let tips: Vec<_> = sold.iter().map(|s| crate::stock_screen::tooltip(host, &s.payload)).collect();
-    let many = tips.iter().filter(|t| t.len() > 1).count() as u64;
-    if many > 0
-        && let Some(tip) = tips.get((ticks / 40 % many) as usize).filter(|t| t.len() > 1)
-    {
-        let _ = draw.gui_tooltip(tip, [wide, high]);
-    }
+    let ticks = state().lock().map_or(0, |st| st.tick_counter);
+    overlay.draw(host, draw, ticks);
     true
+}
+
+/// `displayClothShop`
+fn shop_overlay(host: &dyn ClientHost, shopping: Option<&Shopping>) -> Option<Overlay> {
+    let st = state().lock().ok()?;
+    let (pos, false) = looked_at(host, &st)? else { return None };
+    let cloth = &st.cloths.all[&pos];
+    let stock = st.stock.tickers.get(&add(pos, cloth.target)).and_then(|t| st.stock.known(t.freq));
+    let taken = shopping.map(|l| l.bake(&st.cloths, Some(pos))[0].clone()).unwrap_or_default();
+    let level = stock.map_or(0, |s| stock_level(&cloth.order.items, s, &taken));
+    let bought = shopping.map_or(0, |l| l.count(pos));
+    let left = level > bought as i32;
+    let price = cloth.payment();
+    Some(Overlay {
+        broken: price.is_none() || level == 0,
+        // An empty slot stands for a missing price.
+        ingredients: price.into_iter().map(|p| (p, left)).collect(),
+        results: cloth.order.items.clone(),
+        lit: left,
+        bought,
+        checkout: false,
+    })
+}
+
+/// `displayShoppingList`, for the keeper looked at.
+fn check_out_overlay(host: &dyn ClientHost, shopping: Shopping) -> Option<Overlay> {
+    let CrosshairTarget::Entity { entity, .. } = crate::contraptions::crosshair(host)? else { return None };
+    let level = host.client_session().client_level()?;
+    let ticker = crate::keepers::ticker_of(host, level, entity)?;
+    let [order, cost] = {
+        let st = state().lock().ok()?;
+        st.stock.tickers.get(&ticker).filter(|t| t.freq == shopping.network)?;
+        shopping.bake(&st.cloths, None)
+    };
+    let mut has = Summary::default();
+    let inventory = host.local_inventory().unwrap_or_default();
+    inventory.iter().take(36).flatten().filter_map(|s| to_stack(host, s)).for_each(|s| has.add(&s));
+    let affords = |s: &Stack<ItemStack>| has.count_of(&s.payload) >= s.count;
+    Some(Overlay {
+        broken: cost.entries.is_empty(),
+        ingredients: cost.entries.into_iter().map(|s| (s.clone(), affords(&s))).collect(),
+        results: order.entries,
+        lit: true,
+        bought: 0,
+        checkout: true,
+    })
+}
+
+impl Overlay {
+    fn draw(&self, host: &dyn ClientHost, draw: &mut dyn DrawContext, ticks: u64) {
+        let [wide, high] = draw.size();
+        // The shop keeps the slot of its price when there is none.
+        let costs = if self.checkout { self.ingredients.len() } else { 1 };
+        let w = 21.0 * (costs + self.results.len()) as f32 + 30.0;
+        let (mut x, y) = (((wide - w) / 2.0).trunc(), high - 100.0);
+        let image = |draw: &mut dyn DrawContext, src: [f32; 4], x: f32, y: f32| {
+            draw.sprite(WIDGETS, src, [x, y, src[2], src[3]], None);
+        };
+
+        // `TooltipRenderUtil.renderTooltipBackground`
+        let (bx, by, bw, bh) = (x - 5.0, y - 2.0, w + 10.0, 25.0);
+        for part in [
+            [bx, by - 1.0, bw, 1.0],
+            [bx, by + bh, bw, 1.0],
+            [bx, by, bw, bh],
+            [bx - 1.0, by, 1.0, bh],
+            [bx + bw, by, 1.0, bh],
+        ] {
+            draw.fill(part, 0x5500_0000);
+        }
+        let centre = (wide / 2.0).trunc();
+        image(draw, [128.0, 98.0, 96.0, 46.0], centre - 48.0, y - 19.0);
+        if self.bought > 0 {
+            if let Some(list) = crate::make_stack(host, LIST, 1) {
+                draw.item_stack(&list, [centre + 20.0, y - 20.0], 16.0);
+            }
+            draw.text(&format!("x{}", self.bought), [centre + 36.0, y - 16.0], 0xFFEE_EEEE, true);
+        }
+        let slot = |lit: bool| if lit { [0.0, 46.0, 22.0, 22.0] } else { [0.0, 68.0, 22.0, 22.0] };
+        let item = |draw: &mut dyn DrawContext, stack: &Stack<ItemStack>, short: bool, x: f32| {
+            let at = [x + 3.0, y + 3.0];
+            draw.item_stack(&stack.payload, at, 16.0);
+            let label = match short {
+                true => Some(format!("\u{a7}6{}", stack.count)),
+                false => (stack.count != 1).then(|| stack.count.to_string()),
+            };
+            draw.gui_draw_item_decorations_with(&stack.payload, at, label.as_deref());
+        };
+        if self.ingredients.is_empty() && !self.checkout {
+            image(draw, slot(false), x, y);
+            x += 21.0;
+        }
+        for (stack, lit) in &self.ingredients {
+            image(draw, slot(*lit), x, y);
+            item(draw, stack, self.checkout && !lit, x);
+            x += 21.0;
+        }
+        x += 5.0;
+        image(draw, if self.broken { [52.0, 51.0, 20.0, 15.0] } else { [24.0, 51.0, 20.0, 12.0] }, x, y + 4.0);
+        x += 25.0;
+        for stack in &self.results {
+            image(draw, slot(!self.broken && self.lit), x, y);
+            item(draw, stack, false, x);
+            x += 21.0;
+        }
+        if self.checkout {
+            return;
+        }
+        // The tooltips of what is sold take turns.
+        let tips: Vec<_> = self.results.iter().map(|s| crate::stock_screen::tooltip(host, &s.payload)).collect();
+        let many = tips.iter().filter(|t| t.len() > 1).count() as u64;
+        if many > 0
+            && let Some(tip) = tips.get((ticks / 40 % many) as usize).filter(|t| t.len() > 1)
+        {
+            let _ = draw.gui_tooltip(tip, [wide, high]);
+        }
+    }
 }
 
 /// `appendHoverText` of a cloth that sells something, and of the Shopping List.

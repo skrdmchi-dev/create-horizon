@@ -1,5 +1,6 @@
 //! `StockKeeperRequestScreen` from Create 6.0.10: orders items from a network of Stock Links.
 use mod_api::{
+    GuiEntity, GuiEntityLook, GuiEntityView,
     ClientHost, DrawContext, ItemResource, ItemStack, ScreenRenderPostEvent, ScreenView, SoundPlay, Text,
     TooltipElement, text::TextStyle,
 };
@@ -9,7 +10,7 @@ use crate::engine::transport::Stack;
 use crate::state;
 use crate::stock::{INF, Summary};
 use crate::requester::{self, Order};
-use crate::stock_hooks::{Ask, ticker_beside};
+use crate::stock_hooks::{Ask, burner_beside};
 use crate::{CreateState, resolve_item_id};
 
 const SHEET: &str = "create:gui/stock_keeper";
@@ -112,7 +113,9 @@ enum Slot {
 
 pub struct Ui {
     pub ticker: Pos,
-    burner: Pos,
+    burner: Option<Pos>,
+    /// Whoever sits there.
+    keeper: Option<mod_api::EntityRef>,
     stage: Stage,
     ticks: u32,
     ticked: std::time::Instant,
@@ -192,10 +195,11 @@ fn count_text(count: u32) -> String {
 }
 
 impl Ui {
-    fn new(ticker: Pos, burner: Pos, address: String, admin: bool, locked: bool) -> Self {
+    fn new(ticker: Pos, burner: Option<Pos>, address: String, admin: bool, locked: bool) -> Self {
         Self {
             ticker,
             burner,
+            keeper: None,
             stage: Stage::Opening,
             ticks: 0,
             ticked: std::time::Instant::now(),
@@ -411,8 +415,8 @@ fn is_open(host: &dyn ClientHost, st: &CreateState) -> bool {
     host.mod_screen() == Some("create") && st.stock_ui.is_some()
 }
 
-/// `interactWithLogisticsManagerAt`, on a Blaze Burner beside a ticker. True when it opens.
-pub fn open(host: &dyn ClientHost, burner: Pos) -> bool {
+/// `interactWithLogisticsManagerAt`: true when it opens.
+pub fn open(host: &dyn ClientHost, pos: Pos) -> bool {
     let Some(player) = host.local_player().map(|p| p.uuid()) else { return false };
     let slot = host.local_selected_slot().map_or(0, usize::from);
     let held = host.local_inventory().and_then(|mut all| all.get_mut(slot)?.take());
@@ -422,8 +426,10 @@ pub fn open(host: &dyn ClientHost, burner: Pos) -> bool {
         return false;
     }
     let held = held.filter(|_| id.is_some_and(|id| id == crate::requester::ID || crate::cloths::is_cloth(&id)));
+    let level = host.client_session().client_level();
+    let keeper = level.and_then(|level| crate::keepers::seated(host, level, pos));
     let Ok(mut st) = state().lock() else { return false };
-    let Some(pos) = ticker_beside(&st.stock, burner) else { return false };
+    let burner = burner_beside(&st, pos);
     let Some(ticker) = st.stock.tickers.get(&pos) else { return false };
     let freq = ticker.freq;
     if !st.stock.may_interact(freq, player) {
@@ -433,6 +439,7 @@ pub fn open(host: &dyn ClientHost, burner: Pos) -> bool {
     let admin = network.is_some() && st.stock.may_administrate(freq, player);
     let mut ui = Ui::new(pos, burner, ticker.address.clone(), admin, network.is_some_and(|n| n.locked));
     ui.player = player;
+    ui.keeper = keeper;
     ui.program = held.map(|stack| (stack, player));
     st.stock_ui = Some(ui);
     true
@@ -468,7 +475,8 @@ pub fn client_tick(host: &mut dyn ClientHost) {
             ui.since_update = 0;
             st.stock.asks.push(Ask::Stock { ticker: ui.ticker });
         }
-        let kept = st.burners.contains_key(&ui.burner) && st.stock.tickers.contains_key(&ui.ticker);
+        let sits = ui.keeper.is_some_and(|e| e.is_alive(&*host) == Some(true));
+        let kept = (sits || ui.burner.is_some_and(|b| st.burners.contains_key(&b))) && st.stock.tickers.contains_key(&ui.ticker);
         let done = stage == Stage::Closing || stage == Stage::Open && !shown && ui.ticks > 3;
         st.stock_ui = Some(ui);
         if done || !kept {
@@ -596,6 +604,16 @@ pub fn screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPostEve
         draw.text(&words(host, "package_address", "Package Address"), address, 0xFFCD_BCA8, false);
     }
     ui.address.draw(draw, address, 92.0, 0xFF71_4A40, ui.focus == Focus::Address, blink);
+
+    if let Some(keeper) = ui.keeper
+        && let Some([low, high]) = keeper.bounding_box(host)
+    {
+        let over = |i: usize, by: f64| ((high[i] - low[i] - 1.0).max(0.0) * by).trunc() as f32;
+        let [cx, cy] = [x - 35.0 - over(0, 50.0), y + height - 47.0 - over(1, 25.0)];
+        let look = GuiEntityLook::At([mouse[0], mouse[1].clamp(cy - 50.0, cy + 10.0)]);
+        let view = GuiEntityView::new([cx - 100.0, cy - 100.0, cx + 100.0, cy + 100.0], 50.0, 0.0, look);
+        let _ = draw.entity(&GuiEntity::existing(keeper), view);
+    }
 
     for (i, entry) in ui.order.iter().enumerate() {
         let at = [items_x + i as f32 * CELL, order_y];

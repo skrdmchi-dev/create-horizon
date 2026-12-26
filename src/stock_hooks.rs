@@ -433,7 +433,7 @@ pub fn click_server(
             let (freq, allowed, kept) = {
                 let Ok(st) = state().lock() else { return };
                 let Some(freq) = st.stock.freq_at(pos) else { return };
-                (freq, st.stock.may_interact(freq, player), has_keeper(&st, pos))
+                (freq, st.stock.may_interact(freq, player), has_keeper(&*host, level, &st, pos))
             };
             if !allowed {
                 tell(host, player, "logistically_linked.protected", "Logistics Network is Protected", "red");
@@ -493,19 +493,17 @@ pub fn item_tooltip(host: &dyn mod_api::ClientHost, event: &mut mod_api::ItemToo
 }
 
 /// `stockKeeper` of the Blaze Burner at `pos`.
-pub fn is_keeper(pos: Pos) -> bool {
-    state().lock().is_ok_and(|st| ticker_beside(&st.stock, pos).is_some())
+pub fn kept_by(pos: Pos) -> Option<Pos> {
+    state().lock().ok().and_then(|st| ticker_beside(&st.stock, pos))
 }
 
 /// `interactWithLogisticsManagerAt` on the server: only says why nothing opens.
-pub fn keeper_clicked(host: &mut dyn ServerHost, level: LevelRef, burner: Pos, player: u128) {
-    let ticker = state().lock().ok().and_then(|st| ticker_beside(&st.stock, burner));
-    if ticker.is_some_and(|t| crate::cloths::check_out(host, level, t, player)) {
+pub fn keeper_clicked(host: &mut dyn ServerHost, level: LevelRef, ticker: Pos, player: u128) {
+    if crate::cloths::check_out(host, level, ticker, player) {
         return;
     }
     let allowed = state().lock().is_ok_and(|st| {
-        let freq = ticker_beside(&st.stock, burner).and_then(|p| st.stock.freq_at(p));
-        freq.is_none_or(|f| st.stock.may_interact(f, player))
+        st.stock.freq_at(ticker).is_none_or(|f| st.stock.may_interact(f, player))
     });
     if !allowed {
         let plain = "Interact using a Shopping list, direct access has been locked";
@@ -515,9 +513,13 @@ pub fn keeper_clicked(host: &mut dyn ServerHost, level: LevelRef, burner: Pos, p
 
 const SIDES: [Dir; 4] = [Dir::North, Dir::South, Dir::West, Dir::East];
 
-/// `isKeeperPresent`, for the keepers there are: Blaze Burners.
-pub fn has_keeper(st: &CreateState, ticker: Pos) -> bool {
-    SIDES.iter().any(|d| st.burners.contains_key(&add(ticker, d.vector())))
+/// `isKeeperPresent`: a Blaze Burner, or anyone on a seat.
+pub fn has_keeper(host: &dyn Host, level: LevelRef, st: &CreateState, ticker: Pos) -> bool {
+    burner_beside(st, ticker).is_some() || crate::keepers::seated(host, level, ticker).is_some()
+}
+
+pub fn burner_beside(st: &CreateState, ticker: Pos) -> Option<Pos> {
+    SIDES.iter().map(|d| add(ticker, d.vector())).find(|p| st.burners.contains_key(p))
 }
 
 /// `BlazeBurnerBlockEntity.getStockTicker`

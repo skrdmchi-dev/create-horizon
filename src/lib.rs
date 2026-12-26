@@ -78,6 +78,8 @@ mod carried_tools;
 mod contraptions;
 mod turning;
 mod cloths;
+mod hat_heads;
+mod keepers;
 mod gauge_hooks;
 mod gauge_screen;
 mod gauges;
@@ -254,6 +256,7 @@ impl CreateState {
         packager_hooks::forget_world();
         package_entity::forget_world();
         seats::forget_world();
+        keepers::forget_world();
         nozzles::forget_world();
         self.placing_vaults.clear();
         self.landings.clear();
@@ -3036,6 +3039,8 @@ impl Hooks for CreateMod {
             if let Ok(mut st) = state().lock() {
                 st.goggles_hud.hover_frames = 0;
             }
+            // What a Shopping List costs, over its keeper.
+            cloths::draw_overlay(host, event.draw);
             return;
         };
         let Some(s) = host.block_state_string(bs) else {
@@ -3781,9 +3786,9 @@ impl Hooks for CreateMod {
                 }
                 if state_str.starts_with("create:blaze_burner[")
                     && !(sneaking && held_id.is_some())
-                    && stock_hooks::is_keeper(event.click.pos)
+                    && let Some(ticker) = stock_hooks::kept_by(event.click.pos)
                 {
-                    stock_screen::open(client, event.click.pos);
+                    stock_screen::open(client, ticker);
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 }
@@ -4014,9 +4019,9 @@ impl Hooks for CreateMod {
             }
             if state_str.starts_with("create:blaze_burner[")
                 && !(sneaking && held_id.is_some())
-                && stock_hooks::is_keeper(pos)
+                && let Some(ticker) = stock_hooks::kept_by(pos)
             {
-                stock_hooks::keeper_clicked(server, level, pos, event.click.player);
+                stock_hooks::keeper_clicked(server, level, ticker, event.click.player);
                 *event.cancellation_result = InteractionResult::Success;
                 return Flow::Cancel;
             }
@@ -4730,6 +4735,27 @@ impl Hooks for CreateMod {
         Flow::Continue
     }
 
+    fn entity_interact(
+        &self,
+        host: HostSide<'_>,
+        event: &mut mod_api::EntityInteractEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let _in = dims::at_side(&host);
+        keepers::interact(host, event)
+    }
+
+    fn living_model_posed(&self, _: &dyn mod_api::LoopContext, event: &mut mod_api::LivingModelPosedEvent<'_>) {
+        keepers::posed(event);
+    }
+
+    fn register_entity_layers(
+        &self,
+        _: &mod_api::RegistrationContext,
+        event: &mut mod_api::RegisterEntityLayersEvent<'_>,
+    ) {
+        keepers::register_layers(event.layers);
+    }
+
     fn block_drops(&self, _: &dyn mod_api::LevelHost, event: &mut mod_api::BlockDropsEvent<'_>) -> Flow {
         let _in = dims::enter(event.dimension);
         cloths::block_drops(event);
@@ -5168,6 +5194,7 @@ impl CreateMod {
             frogport_hooks::tick(host, overworld, &mut st, &mut frogport_writes);
             gauge_hooks::tick(host, overworld, &mut st, &mut gauge_writes);
             cloths::tick(&*host, overworld, &mut st);
+            keepers::tick(&*host, overworld, &st);
             conveyor_hooks::tick(host, overworld, &mut st);
             vault_hooks::tick(&mut st, &mut vault_writes);
             pipe_hooks::tick(host, overworld, &mut st, &mut pipe_writes);

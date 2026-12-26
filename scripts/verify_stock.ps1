@@ -5,13 +5,13 @@
 param(
     [Parameter(Mandatory)][string]$Build,
     [string]$Tag = "after",
-    [ValidateSet("", "order", "links", "request", "restock", "recipe", "merge", "shop")][string]$Part = "",
+    [ValidateSet("", "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper")][string]$Part = "",
     [string]$Version = "nightly-2026-12-20-c666da0"
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "stock-verify\$Tag"
-$parts = "order", "links", "request", "restock", "recipe", "merge", "shop"
+$parts = "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper"
 if (-not $Part) {
     $children = foreach ($p in $parts) {
         Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $Build -Tag $Tag -Part $p"
@@ -322,7 +322,7 @@ try {
         foreach ($n in 1..4) { Do-Ctl click-at ($x + 33) ($y + 46) }; Do-Ctl click-at ($x + 53) ($y + 46)
         Do-Ctl click-at ($x + 40) ($y + $tall - 31); Do-Ctl type "Counter"; Do-Ctl wait 3; Shot "02_ordered"; Do-Ctl click-at ($x + 180) ($y + $tall - 30); Do-Ctl wait 10
         Has "the cloth knows what it sells" "items entity @s hotbar.0 *[minecraft:custom_data]"
-        Do-Ctl open-inventory; Do-Ctl wait 10; Do-Ctl mouse-move ([int]($w * 0.373)) ([int]($h * 0.644)); Do-Ctl wait 4; Shot "03_item"; Do-Ctl key esc tap; Do-Ctl wait 5
+        Do-Ctl open-inventory; Do-Ctl wait 10; Do-Ctl scroll-at ([int]($w * 0.373)) ([int]($h * 0.644)) 1; Do-Ctl wait 4; Shot "03_item"; Do-Ctl key esc tap; Do-Ctl wait 5
         Do-Ctl setblock 5 120 8 minecraft:spruce_planks; Stand 5.5 120 11.5; Aim 5 120 8 up; State "the shop stands" "white_table_cloth" 5 121 8; Says "it knows its keeper" "[Cc]onnected to Stock"
         Do-Ctl wait 15; Quiet; Do-Ctl look-at 5.5 121.0 8.5; Do-Ctl wait 20; Shot "04_shop"
         # Nothing is sold without a price. The tag hangs on the skirt, before the table.
@@ -332,7 +332,7 @@ try {
         Hold "minecraft:stick" 1; Click 5.5 121.06 8.5; Says "a full hand buys nothing" "[Ee]mpty hand"
         # Two purchases on a list, a third one is more than there are diamonds.
         Do-Ctl command "clear @s"; Do-Ctl select 1; Click 5.5 121.06 8.5; Do-Ctl wait 4; Has "a list is in the hand" "items entity @s hotbar.0 create:shopping_list"; Click 5.5 121.06 8.5; Do-Ctl wait 20; Shot "09_two"
-        Do-Ctl open-inventory; Do-Ctl wait 10; Do-Ctl mouse-move ([int]($w * 0.373)) ([int]($h * 0.644)); Do-Ctl wait 4; Shot "10_list"; Do-Ctl key esc tap; Do-Ctl wait 5
+        Do-Ctl open-inventory; Do-Ctl wait 10; Do-Ctl scroll-at ([int]($w * 0.373)) ([int]($h * 0.644)) 1; Do-Ctl wait 4; Shot "10_list"; Do-Ctl key esc tap; Do-Ctl wait 5
         Click 5.5 121.06 8.5; Click 5.5 121.06 8.5; Says "no more than there are" "[Ss]tock limit"
         # Handed to the keeper, first without the money.
         Stand 8.5 120 6.5; Click 9.5 120.5 3.9; Says "too poor" "cannot afford"
@@ -346,6 +346,27 @@ try {
         Do-Ctl command "clear @s"; Stand 5.5 120 11.5; Do-Ctl command "setblock 5 121 8 air destroy"; Do-Ctl wait 4; Has "it drops as a shop" "items entity @e[type=item] contents *[minecraft:custom_data]"
         Stand 15.0 120 6.0; Hold "create:shopping_list" 1; Sneak $true; Click 14.4 121.0625 2.6; Sneak $false; Says "the list is thrown away" "discarded"; Hasnt "and is gone" "items entity @s hotbar.0 *"
         Has "the advancement" "entity @s[advancements={create:table_cloth_shop=true}]"
+    }
+    if ($Part -eq "keeper") {
+        # A mob on a seat keeps the shop, with a hat on.
+        Store 2 2 @("minecraft:wheat 64", "minecraft:diamond 3")
+        Hold "create:stock_link" 1; Stand 4.0 121 5.0; Shot "00_size"; Screen-Size; Aim 2 121 2 south
+        Hold "create:stock_ticker" 1; Aim 2 121 3 south; Stand 7.0 120 5.5; Aim 8 119 3 up
+        Do-Ctl setblock 9 120 3 create:red_seat; Do-Ctl command "summon minecraft:villager 9.5 121 3.5 {Rotation:[0f,0f]}"
+        $n = 12; foreach ($mob in "cow", "wolf", "skeleton", "iron_golem", "chicken") { Do-Ctl setblock $n 120 0 create:stock_ticker; Do-Ctl setblock $n 120 1 create:blue_seat; Do-Ctl command "summon minecraft:$mob $n.5 121 1.5 {Rotation:[0f,0f],PersistenceRequired:1b}"; $n += 3 }
+        Do-Ctl time 18000; Do-Ctl command "effect give @s minecraft:night_vision infinite 0 true"; Do-Ctl wait 40
+        Do-Ctl select 9; Quiet; Stand 8.5 120 6.5; Do-Ctl look-at 9.0 121.0 3.5; Do-Ctl wait 5; Shot "01_villager"; Stand 18.5 121 7.5; Do-Ctl look-at 18.5 121.0 1.5; Do-Ctl wait 8; Shot "02_hats"
+        Hold "create:white_table_cloth" 1; Stand 8.5 120 6.5; Click 9.5 121.4 3.5; Do-Ctl wait 45; Shot "03_screen"
+        $rest = ($h - 10 - 116) % 20; $tall = [math]::Min($h - 10 - $rest, 456); $x = [math]::Floor(($w - 226) / 2); $y = [math]::Floor(($h - $tall) / 2)
+        Do-Ctl click-at ($x + 33) ($y + 46); Do-Ctl click-at ($x + 40) ($y + $tall - 31); Do-Ctl type "Counter"; Do-Ctl wait 3; Do-Ctl click-at ($x + 180) ($y + $tall - 30); Do-Ctl wait 10
+        Has "the villager programs a cloth" "items entity @s hotbar.0 *[minecraft:custom_data]"
+        Do-Ctl setblock 5 120 8 minecraft:spruce_planks; Stand 5.5 120 11.5; Aim 5 120 8 up; Do-Ctl wait 15; Hold "minecraft:iron_ingot" 1; Click 5.75 120.83 9.06; Do-Ctl wait 4
+        Do-Ctl command "clear @s"; Do-Ctl select 1; Click 5.5 121.06 8.5; Do-Ctl wait 4; Has "the shop has a keeper" "items entity @s hotbar.0 create:shopping_list"
+        Stand 8.5 120 6.5; Quiet; Do-Ctl look-at 9.5 121.4 3.5; Do-Ctl wait 5; Shot "04_too_poor"; Click 9.5 121.4 3.5; Says "too poor" "cannot afford"
+        Do-Ctl command "item replace entity @s hotbar.3 with minecraft:iron_ingot 20"; Do-Ctl look-at 9.5 121.4 3.5; Do-Ctl wait 5; Shot "05_check_out"; Click 9.5 121.4 3.5; Do-Ctl wait 40
+        Has "the villager was paid" "items entity @s hotbar.3 minecraft:iron_ingot[count=19]"; Holds "and the wheat was sent" '"count":63,"item":"minecraft:wheat"' 2 120 2
+        Restart; Do-Ctl select 1; Stand 8.5 120 6.5; Do-Ctl wait 30; Do-Ctl look-at 9.0 121.0 3.5; Do-Ctl wait 5; Shot "06_after_restart"
+        Do-Ctl command "kill @e[type=villager]"; Do-Ctl wait 40; Click 8.5 120.5 3.6; Do-Ctl wait 4; Click 8.5 120.5 3.6; Says "nobody keeps it" "[Ss]eat a mob"
     }
 }
 catch { Note "FAILED: $_" }

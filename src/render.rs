@@ -456,6 +456,7 @@ impl CreateModels {
         self.steam_parts = STEAM_PARTS.map(get);
         self.whistle_mouths = WHISTLE_MOUTHS.map(get);
         self.stock_parts = STOCK_PARTS.map(get);
+        crate::keepers::set_model(self.stock_parts[2]);
         crate::fixtures::resolve(get);
         self.wifi = (0..crate::stock_hooks::WIFI_FRAMES).map(|n| get(&format!("create:block/wifi/{n}"))).collect();
         self.cloth_parts = cloth_model_ids().filter_map(|id| Some((id.clone(), get(&id)?))).collect();
