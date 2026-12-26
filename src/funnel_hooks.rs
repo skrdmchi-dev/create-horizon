@@ -349,6 +349,8 @@ enum Place {
     Vault(Vec<Pos>),
     Packager,
     Frogport,
+    /// The payments in a Stock Ticker.
+    Register,
 }
 
 /// What a funnel hangs on, as `InvManipulationBehaviour` reaches it.
@@ -396,6 +398,7 @@ impl<'a> Target<'a> {
             crate::spout_hooks::DRAIN if facing.axis() != Axis::Y => Place::Drain(facing.opposite()),
             crate::packager::ID | crate::repackager::ID => Place::Packager,
             crate::frogport_hooks::ID => Place::Frogport,
+            crate::stock_hooks::TICKER => Place::Register,
             "create:belt" => {
                 belts.as_ref()?;
                 Place::Belt
@@ -533,6 +536,7 @@ impl Slots<ItemStack> for Target<'_> {
             Place::Depot | Place::Belt | Place::Chute | Place::Saw | Place::Crusher | Place::Drain(_) | Place::Packager => 1,
             Place::Basin => crate::basin_hooks::SLOTS,
             Place::Frogport => crate::frogports::SLOTS,
+            Place::Register => crate::cloths::REGISTER_SLOTS,
             Place::Deployer => self.storage.deployers.get(&self.pos).map_or(0, |d| d.slots()),
             Place::Millstone => 10,
             Place::Crafters(all) => all.len(),
@@ -555,6 +559,7 @@ impl Slots<ItemStack> for Target<'_> {
             Place::Chute => self.storage.chutes.get(self.pos)?.item.clone(),
             Place::Packager => self.storage.packagers.get(&self.pos)?.held.clone(),
             Place::Frogport => self.storage.frogports.0.get(&self.pos)?.slots.get(slot)?.clone(),
+            Place::Register => self.storage.registers.get(&self.pos)?.0.get(slot)?.clone(),
             Place::Basin => {
                 let item = self.storage.basins.get(&self.pos)?.core.item(slot)?;
                 let stack = to_stack(self.host, &HeldItem::from_kind(item.key.clone(), 1).stack(self.host)?)?;
@@ -614,6 +619,7 @@ impl Slots<ItemStack> for Target<'_> {
             }
             Place::Basin => self.storage.basin(self.pos).take(slot, amount, simulate),
             Place::Packager => self.storage.packagers.get_mut(&self.pos).map_or(0, |p| p.extract(amount, simulate)),
+            Place::Register => self.storage.registers.get_mut(&self.pos).map_or(0, |r| r.take(slot, amount, simulate)),
             // `PackagePortAutomationInventoryWrapper`: only what was meant for it comes out.
             Place::Frogport => {
                 let Some(port) = self.storage.frogports.0.get_mut(&self.pos) else { return 0 };
@@ -707,6 +713,7 @@ impl Slots<ItemStack> for Target<'_> {
                 let item = crate::engine::basin::Item { key, count: stack.count, maximum: stack.maximum };
                 stack.count - self.storage.basin(self.pos).put(slot, item, self.packages, simulate).count
             }
+            Place::Register => self.storage.registers.get_mut(&self.pos).map_or(0, |r| r.put(slot, stack, simulate)),
             // And only what is not goes in.
             Place::Frogport => {
                 let package = self.names.get(&stack.payload.item()).is_some_and(|id| crate::packages::is_package(id));
@@ -1373,6 +1380,7 @@ pub fn dismantle(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, player: u
         .and_then(|p| p.is_creative(host))
         .unwrap_or(false);
     let drops = level.destroy_block(host, pos, true, None, true);
+    let drops = drops.map(|d| d.map(|all| all.into_iter().map(|s| crate::cloths::picked_up(pos, s)).collect::<Vec<_>>()));
     if let (Ok(Some(drops)), false, Some(p)) = (drops, creative, host.player(player)) {
         for stack in drops {
             let _ = p.give_stack(host, stack);
@@ -1465,6 +1473,8 @@ pub enum FilterChange {
     Interval(i32, i32),
     /// The same for a Valve Handle.
     Valve(i32, i32),
+    /// How much one purchase at a Table Cloth costs.
+    Price(u32),
 }
 
 fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut FunnelWrites) {
@@ -1524,6 +1534,13 @@ fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut Funne
                     writes.filter_sounds.push(pos);
                     continue;
                 }
+                if let Some(cloth) = st.cloths.all.get_mut(&pos).filter(|c| c.is_shop()) {
+                    if id.as_deref() != Some(crate::cloths::LIST) {
+                        cloth.price = held.and_then(|s| to_stack(host, &s)).map(|s| s.payload);
+                        writes.filter_sounds.push(pos);
+                    }
+                    continue;
+                }
                 if let Some(deployer) = st.storage.deployers.get_mut(&pos) {
                     deployer.filter = held;
                     writes.filter_sounds.push(pos);
@@ -1560,6 +1577,12 @@ fn apply_filter_clicks(host: &dyn Host, st: &mut CreateState, writes: &mut Funne
             FilterChange::ArmMode(mode) => {
                 if let Some(arm) = st.storage.arms.get_mut(&pos).filter(|a| a.mode != mode) {
                     arm.mode = mode;
+                    writes.amount_sounds.push(pos);
+                }
+            }
+            FilterChange::Price(amount) => {
+                if let Some(cloth) = st.cloths.all.get_mut(&pos).filter(|c| c.amount != amount) {
+                    cloth.amount = amount;
                     writes.amount_sounds.push(pos);
                 }
             }

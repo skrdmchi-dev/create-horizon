@@ -76,6 +76,9 @@ impl Setting {
                 (value, _) => format!("{value}\u{25A4}"),
             };
         }
+        if board == Board::Price {
+            return self.value.max(1).to_string();
+        }
         if let Board::Filter { max } = board {
             // `FilteringBehaviour.formatValue`
             return match self.row {
@@ -112,6 +115,8 @@ pub enum Board {
     Valve,
     /// `FactoryPanelBehaviour.createBoard`
     Gauge,
+    /// `TableClothFilteringBehaviour.createBoard`
+    Price,
 }
 
 impl Board {
@@ -126,6 +131,7 @@ impl Board {
             Self::Interval => "Redstone Interval",
             Self::Valve => "Rotation when used",
             Self::Gauge => "Target Amount in Storage",
+            Self::Price => "Price per Order",
         }
     }
 
@@ -136,6 +142,7 @@ impl Board {
             Self::Interval => &["Ticks", "Seconds", "Minutes"],
             Self::Valve => &["\u{27F3}", "\u{27F2}"],
             Self::Gauge => &["Items", "Stacks"],
+            Self::Price => &["Amount"],
             _ => &["↺", "↻"],
         }
     }
@@ -154,7 +161,7 @@ impl Board {
             Self::Bearing | Self::Actuator => 2,
             Self::Interval => 60,
             Self::Valve => 180,
-            Self::Gauge => 100,
+            Self::Gauge | Self::Price => 100,
             _ => 256,
         }
     }
@@ -163,8 +170,8 @@ impl Board {
         match self {
             Self::Filter { .. } => 16,
             Self::Tunnel | Self::Arm | Self::Windmill | Self::Bearing | Self::Actuator => 1,
-            Self::Interval | Self::Gauge => 10,
             Self::Valve => 45,
+            Self::Interval | Self::Gauge | Self::Price => 10,
             _ => 32,
         }
     }

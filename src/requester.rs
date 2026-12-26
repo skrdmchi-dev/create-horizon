@@ -206,13 +206,16 @@ pub fn read_order(host: &dyn Host, c: &Compound) -> Order {
 }
 
 /// `programRequester`: the item in hand remembers the order, and the ticker it came from.
-pub fn program(host: &dyn Host, stack: &ItemStack, freq: u128, order: &Order, ticker: Pos) -> Option<ItemStack> {
+/// A Table Cloth has no network of its own.
+pub fn program(host: &dyn Host, stack: &ItemStack, freq: Option<u128>, order: &Order, ticker: Pos) -> Option<ItemStack> {
     let mut saved = stack.to_saved_nbt(host)?;
     let mut components = child(&saved, "components").cloned().unwrap_or_default();
     let mut request = write_order(host, order);
     put(&mut request, "Target", Tag::IntArray(ticker.to_vec()));
     let mut data = Compound::new();
-    put(&mut data, "Freq", id_tag(freq));
+    if let Some(freq) = freq {
+        put(&mut data, "Freq", id_tag(freq));
+    }
     put(&mut data, REQUEST, Tag::Compound(request));
     put(&mut components, DATA, Tag::Compound(data));
     put(&mut saved, "components", Tag::Compound(components));
@@ -243,13 +246,16 @@ pub fn item_lines(host: &dyn ClientHost, stack: &ItemStack) -> Option<Vec<Text>>
     if resolve_item_id(host, stack.item()).as_deref() != Some(ID) || network_of(host, stack).is_none() {
         return None;
     }
-    let (order, _) = programmed(host, stack)?;
+    programmed(host, stack).map(|(order, _)| order_lines(host, &order))
+}
+
+pub fn order_lines(host: &dyn ClientHost, order: &Order) -> Vec<Text> {
     let clear = "create.logistically_linked.tooltip_clear";
     let items = order.items.iter().map(|s| format!("{} x{}", host.hover_name(&s.payload), s.count));
     let mut lines: Vec<_> = items.map(|text| colored(Text::literal(text), "gray")).collect();
     let clear = Text::translate_with_fallback(clear, "Place in crafting grid to reset", Vec::new());
     lines.push(colored(clear, "dark_gray"));
-    Some(lines)
+    lines
 }
 
 // ---------------------------------------------------------------------------------------------

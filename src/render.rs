@@ -76,6 +76,8 @@ pub struct CreateModels {
     turntable: Option<ModelRef>,
     /// The parts of Factory Gauges, as in `gauge_model_ids`.
     gauge_parts: Vec<Option<ModelRef>>,
+    /// The corners and price tags of Table Cloths, by the name of their model.
+    cloth_parts: HashMap<String, ModelRef>,
     pub crafter_lid: Option<ModelRef>,
     pub crafter_arrow: Option<ModelRef>,
     pub crafter_belt_frame: Option<ModelRef>,
@@ -241,6 +243,7 @@ pub fn belt_model_ids() -> Vec<String> {
         ids.extend((0..BELT_SCROLL_FRAMES).map(|f| format!("create:block/belt_scroll/{part}/{f}")));
     }
     ids.extend(gauge_model_ids());
+    ids.extend(cloth_model_ids());
     ids.extend(crate::pipe_hooks::model_ids());
     ids.extend(crate::hose_hooks::model_ids());
     ids.extend(crate::brackets::model_ids());
@@ -459,11 +462,13 @@ impl CreateModels {
         self.steam_parts = STEAM_PARTS.map(get);
         self.whistle_mouths = WHISTLE_MOUTHS.map(get);
         self.stock_parts = STOCK_PARTS.map(get);
+        crate::keepers::set_model(self.stock_parts[2]);
         crate::fixtures::resolve(get);
         crate::bells::resolve(get);
         self.valves = crate::valves::model_ids().iter().map(|id| get(id)).collect();
         self.turntable = get(crate::turntables::MODEL);
         self.wifi = (0..crate::stock_hooks::WIFI_FRAMES).map(|n| get(&format!("create:block/wifi/{n}"))).collect();
+        self.cloth_parts = cloth_model_ids().filter_map(|id| Some((id.clone(), get(&id)?))).collect();
         self.gauge_parts = gauge_model_ids().map(|id| get(&id)).collect();
         self.steam_jets =
             (0..crate::steam_hooks::JET_FRAMES).map(|n| get(&format!("create:block/steam_jet/{n}"))).collect();
@@ -2455,6 +2460,123 @@ pub fn draw_gauges(
     }
     for (i, copies) in shine.iter().enumerate() {
         submit_parts(draw, models.gauge_parts.get(4 + i).copied().flatten(), copies);
+    }
+    if !quads.is_empty() {
+        let _ = draw.quads(&quads);
+    }
+}
+
+const CLOTH_LOOKS: [&str; 19] = [
+    "andesite", "black", "blue", "brass", "brown", "copper", "cyan", "gray", "green", "light_blue", "light_gray",
+    "lime", "magenta", "orange", "pink", "purple", "red", "white", "yellow",
+];
+/// As in `cloths::corners`.
+const CLOTH_CORNERS: [&str; 4] = ["south_west", "north_west", "north_east", "south_east"];
+
+fn cloth_model_ids() -> impl Iterator<Item = String> {
+    let corners = CLOTH_LOOKS.iter().flat_map(|look| CLOTH_CORNERS.map(|corner| format!("{look}_{corner}")));
+    let tags = ["price_tag_side", "price_tag_top"].map(str::to_owned);
+    corners.chain(tags).map(|n| format!("create:block/table_cloth/{n}"))
+}
+
+/// `TableClothRenderer`, the corners of `TableClothModel`, and the price of a shop.
+pub fn draw_cloths(
+    host: &dyn ClientHost,
+    models: &mut CreateModels,
+    names: &HashMap<mod_api::ItemKey, String>,
+    cloths: &crate::cloths::Cloths,
+    view: &WorldRenderView,
+    _partial: f32,
+    draw: &mut dyn WorldDrawContext,
+) {
+    use crate::cloths as core;
+    let level = host.client_session().client_level();
+    let mut parts: HashMap<ModelRef, Vec<ModelInstance>> = HashMap::new();
+    let mut quads = Vec::new();
+    let priced = core::priced(host, cloths);
+    for (&pos, cloth) in &cloths.all {
+        let centre = pos.map(|v| f64::from(v) + 0.5);
+        let away = (0..3).map(|i| (centre[i] - view.camera[i]).powi(2)).sum::<f64>();
+        if away > 96.0 * 96.0 {
+            continue;
+        }
+        let light = sample_light(host, level, pos);
+        let hidden = |side: Dir| {
+            let at = crate::tunnels::add(pos, side.vector());
+            cloths.all.contains_key(&at) || core::is_face_full(&host.block_collision(at), side.opposite())
+        };
+        let look = cloth.id.trim_start_matches("create:").trim_end_matches("_table_cloth");
+        for (corner, shown) in CLOTH_CORNERS.iter().zip(core::corners(hidden)) {
+            let model = models.cloth_parts.get(&format!("create:block/table_cloth/{look}_{corner}"));
+            if let Some(&model) = model.filter(|_| shown) {
+                parts.entry(model).or_default().push(make_instance(pos, Pose::IDENTITY.transform(), light));
+            }
+        }
+        if away > 64.0 * 64.0 || !cloth.has_contents() {
+            continue;
+        }
+        let turn = 180.0 - core::y_rot(cloth.facing);
+        let base = Pose::IDENTITY.translate([0.5; 3]).rotate(Axis::Y, turn).translate([-0.5; 3]);
+        if cloth.is_shop() {
+            let tag = if cloth.covered { "price_tag_top" } else { "price_tag_side" };
+            if let Some(&model) = models.cloth_parts.get(&format!("create:block/table_cloth/{tag}")) {
+                parts.entry(model).or_default().push(make_instance(pos, base.transform(), light));
+            }
+        }
+        let shown: Vec<_> = cloth.shown().collect();
+        for (i, stack) in shown.iter().enumerate() {
+            let mut pose = base.translate([0.5, 3.0 / 16.0, 0.5]);
+            if shown.len() > 1 {
+                let around = i as f32 * 360.0 / shown.len() as f32 + 45.0;
+                pose = pose
+                    .rotate(Axis::Y, around)
+                    .translate([0.0, if i % 2 == 0 { -0.005 } else { 0.0 }, 5.0 / 16.0])
+                    .rotate(Axis::Y, -around);
+            }
+            let Some(id) = names.get(&stack.item()) else { continue };
+            let Some(look) = models.item_look(id) else {
+                let at = std::array::from_fn(|i| f64::from(pos[i]) + f64::from(pose.t[i]));
+                push_mini_box(&mut quads, at, [0.14, 0.035, 0.10], item_color(id));
+                continue;
+            };
+            // `DepotRenderer.renderItem`, always upright
+            let pose = if look.flat() {
+                pose.rotate(Axis::Y, 180.0 - turn)
+                    .rotate(Axis::Y, facing_camera(centre, view))
+                    .translate([0.0, 3.0 / 32.0, -1.0 / 16.0])
+                    .scale(0.5)
+            } else {
+                pose.translate([0.0, 1.0 / 16.0, 0.0]).scale(0.755)
+            };
+            if !models.real(host, id, Some(stack), pos, pose, Display::Fixed, light) {
+                parts.entry(look.model).or_default().push(look.at(pos, pose, Display::Fixed, light));
+            }
+        }
+        if !cloth.is_shop() {
+            continue;
+        }
+        // `FilteringRenderer`
+        let slot_at = slot_pose(core::slot(cloth.facing, cloth.covered));
+        if let Some((stack, id)) = cloth.price.as_ref().and_then(|p| Some((p, names.get(&p.item())?))) {
+            match models.item_look(id) {
+                Some(look) => {
+                    if let Some(copy) = filter_copy(host, models, &look, (id, Some(stack)), pos, slot_at, light) {
+                        parts.entry(look.model).or_default().push(copy);
+                    }
+                }
+                None => push_filter_box(&mut quads, pos, slot_at, id),
+            }
+        }
+        if let Some((_, hit)) = priced.filter(|p| p.0 == pos) {
+            if hit {
+                push_slot_corners(&mut quads, pos, slot_at, cloth.price.is_some());
+            }
+            let label = cloth.price.as_ref().map_or(String::new(), |_| cloth.amount.to_string());
+            push_slot_label(host, pos, slot_at, cloth.price.as_ref(), &[(label, 0xEDEDED)], &mut quads);
+        }
+    }
+    for (model, instances) in parts {
+        let _ = draw.draw_model_instances(model, &instances);
     }
     if !quads.is_empty() {
         let _ = draw.quads(&quads);

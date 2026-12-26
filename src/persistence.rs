@@ -538,13 +538,53 @@ fn write_vault<T>(items: &impl Items<T>, pos: Pos, part: &Part<T>) -> Compound {
             put_int(&mut c, "Length", part.length);
         }
     }
-    let slots = part.slots.iter().enumerate().filter_map(|(slot, stack)| {
+    put(&mut c, "Inventory", write_slots(items, &part.slots));
+    c
+}
+
+fn write_slots<T>(items: &impl Items<T>, slots: &[Option<Stack<T>>]) -> Tag {
+    list(slots.iter().enumerate().filter_map(|(slot, stack)| {
         let mut c = write_stack(items, stack.as_ref()?)?;
         put_int(&mut c, "Slot", slot as i32);
         Some(c)
-    });
-    put(&mut c, "Inventory", list(slots));
+    }))
+}
+
+fn read_slots<T>(items: &impl Items<T>, c: &Compound, key: &str, slots: &mut [Option<Stack<T>>]) {
+    for saved in children(c, key) {
+        if let Some(slot) = count(saved, "Slot").and_then(|s| slots.get_mut(s as usize)) {
+            *slot = read_stack(items, saved);
+        }
+    }
+}
+
+/// `TableClothBlockEntity.write`
+fn write_cloth(host: &&dyn Host, cloth: &crate::cloths::Cloth) -> Compound {
+    let mut c = Compound::new();
+    put(&mut c, "Items", list(cloth.items.iter().filter_map(|s| s.to_saved_nbt(*host))));
+    put_text(&mut c, "Facing", cloth.facing.name());
+    put(&mut c, "RequestData", Tag::Compound(crate::requester::write_order(*host, &cloth.order)));
+    put(&mut c, "Target", Tag::IntArray(cloth.target.to_vec()));
+    if let Some(owner) = cloth.owner {
+        put(&mut c, "OwnerUUID", id_tag(owner));
+    }
+    if let Some(price) = cloth.price.as_ref().and_then(|s| s.to_saved_nbt(*host)) {
+        put(&mut c, "Filter", Tag::Compound(price));
+    }
+    put_int(&mut c, "FilterAmount", cloth.amount as i32);
     c
+}
+
+fn read_cloth(host: &dyn Host, c: &Compound, cloth: &mut crate::cloths::Cloth) {
+    cloth.items = children(c, "Items").filter_map(|c| ItemStack::from_saved_nbt(host, c)).collect();
+    cloth.facing = text(c, "Facing").map_or(Dir::South, |f| crate::dir_from_str(&f));
+    cloth.order = child(c, "RequestData").map(|c| crate::requester::read_order(host, c)).unwrap_or_default();
+    if let Some(Tag::IntArray(at)) = get(c, "Target") {
+        cloth.target = Pos::try_from(at.as_slice()).unwrap_or_default();
+    }
+    cloth.owner = read_id(c, "OwnerUUID");
+    cloth.price = child(c, "Filter").and_then(|c| ItemStack::from_saved_nbt(host, c));
+    cloth.amount = count(c, "FilterAmount").unwrap_or(1).max(1);
 }
 
 fn read_vault<T>(items: &impl Items<T>, c: &Compound, axis: crate::kinetics::Axis) -> Part<T> {
@@ -556,12 +596,7 @@ fn read_vault<T>(items: &impl Items<T>, c: &Compound, axis: crate::kinetics::Axi
         part.radius = int(c, "Size").unwrap_or(1).clamp(1, 3);
         part.length = int(c, "Length").unwrap_or(1).clamp(1, 9);
     }
-    for saved in children(c, "Inventory") {
-        let slot = count(saved, "Slot").and_then(|s| part.slots.get_mut(s as usize));
-        if let Some(slot) = slot {
-            *slot = read_stack(items, saved);
-        }
-    }
+    read_slots(items, c, "Inventory", &mut part.slots);
     part
 }
 
@@ -1914,11 +1949,20 @@ fn machines(host: &dyn Host, st: &CreateState) -> (BTreeMap<Pos, Compound>, Hash
         put_bool(&mut c, "AllowPartial", requester.partial);
         add(pos, "RedstoneRequester", c);
     }
+    for (&pos, cloth) in &st.cloths.all {
+        blocks.insert(pos);
+        if cloth.has_contents() {
+            add(pos, "TableCloth", write_cloth(&host, cloth));
+        }
+    }
     for (&pos, ticker) in &st.stock.tickers {
         blocks.insert(pos);
         let mut c = Compound::new();
         put(&mut c, "Freq", id_tag(ticker.freq));
         put_text(&mut c, "PreviousAddress", &ticker.address);
+        if let Some(register) = storage.registers.get(&pos) {
+            put(&mut c, "ReceivedPayments", write_slots(&host, &register.0));
+        }
         add(pos, "StockTicker", c);
     }
 
@@ -2318,6 +2362,11 @@ pub fn restore_ghost(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, 
                 }
             }
         }
+        id if crate::cloths::is_cloth(id) => {
+            if let (Some(c), Some(cloth)) = (child(c, "TableCloth"), st.cloths.all.get_mut(&pos)) {
+                read_cloth(host, c, cloth);
+            }
+        }
         crate::requester::ID => {
             if let (Some(c), Some(it)) = (child(c, "RedstoneRequester"), st.stock.requesters.get_mut(&pos)) {
                 *it = crate::requester::Requester {
@@ -2333,6 +2382,7 @@ pub fn restore_ghost(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, 
             if let (Some(saved), Some(ticker)) = (child(c, "StockTicker"), st.stock.tickers.get_mut(&pos)) {
                 ticker.freq = read_id(saved, "Freq").unwrap_or(ticker.freq);
                 ticker.address = text(saved, "PreviousAddress").unwrap_or_default();
+                read_slots(&host, saved, "ReceivedPayments", &mut st.storage.registers.entry(pos).or_default().0);
             }
         }
         crate::frogport_hooks::ID => {
