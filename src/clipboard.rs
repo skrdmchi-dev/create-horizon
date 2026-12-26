@@ -648,7 +648,12 @@ fn value_at(host: &dyn Host, st: &CreateState, pos: Pos) -> Option<(&'static str
         return option("SelectionMode", arm.mode as i32);
     }
     if let Some(mill) = st.storage.windmills.get(&pos) {
-        return option(if mill.mech.is_some() { "MovementMode" } else { "RotationDirection" }, mill.setting());
+        let key = match mill.kind() {
+            crate::windmills::Kind::Windmill => "RotationDirection",
+            crate::windmills::Kind::Mechanical => "MovementMode",
+            crate::windmills::Kind::Clockwork => "ClockHands",
+        };
+        return option(key, mill.setting());
     }
     if let Some(actuator) = st.storage.actuators.get(&pos) {
         return option("MovementMode", actuator.setting());
@@ -688,7 +693,7 @@ fn set_value(st: &mut CreateState, pos: Pos, key: &str, Setting { row, value }: 
             FilterChange::ArmMode(crate::engine::mechanical_arm::SelectionMode::from_index(value))
         }
         "SelectionMode" => FilterChange::TunnelMode(crate::tunnels::Mode::from_index(value)),
-        "MovementMode" | "RotationDirection" => FilterChange::BearingSetting(value),
+        "MovementMode" | "RotationDirection" | "ClockHands" => FilterChange::BearingSetting(value),
         "Timings" => FilterChange::Interval(row, value),
         "Chassis" => return crate::chassis::paste(pos, value),
         "Settings" => FilterChange::Valve(row, value),
@@ -739,9 +744,9 @@ fn copy(host: &dyn Host, st: &CreateState, pos: Pos, side: Dir, text: &str) -> O
     valid.then_some(all)
 }
 
-const KEYS: [&str; 10] = [
+const KEYS: [&str; 11] = [
     "SelectionMode", "MovementMode", "RotationDirection", "Timings", "Settings", "Speed", "Filtering", "Frequencies",
-    "Block", "Chassis",
+    "Block", "Chassis", "ClockHands",
 ];
 
 /// `readFromClipboard` of each part, simulated: whether any of what was copied fits here.

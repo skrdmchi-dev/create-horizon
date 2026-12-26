@@ -5,7 +5,7 @@ $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "$Suite-verify"
 if ($Build) { $out = Join-Path $out $Build }
 if ($Part) { $out = Join-Path $out $Part }
-$instance = "$env:APPDATA\horizon\instances\create"
+$instance = $(if ($env:CREATE_TEST_HOME) { $env:CREATE_TEST_HOME } else { "$env:APPDATA\horizon\instances\create" })
 # The launcher finds instances through HORIZON_HOME, the game finds its saves through it: it must
 # be unset while building and only point at the instance once the game runs.
 Remove-Item Env:HORIZON_HOME -ErrorAction SilentlyContinue

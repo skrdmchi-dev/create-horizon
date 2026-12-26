@@ -77,6 +77,7 @@ pub fn is_kinetic_block(id: &str) -> bool {
             | "create:sticky_mechanical_piston"
             | "create:rope_pulley"
             | "create:mechanical_bearing"
+            | "create:clockwork_bearing"
             | "create:gantry_shaft"
             | "create:gantry_carriage"
             | "create:powered_shaft"
@@ -340,7 +341,7 @@ impl KineticRecord {
             "create:mechanical_saw" if self.facing.axis() == Axis::Y => Kind::VerticalSaw,
             // The same shaft through the block and the same impact.
             "create:deployer" => Kind::VerticalSaw,
-            "create:mechanical_drill" | "create:mechanical_saw" | "create:mechanical_bearing" => Kind::Consumer {
+            "create:mechanical_drill" | "create:mechanical_saw" | "create:mechanical_bearing" | "create:clockwork_bearing" => Kind::Consumer {
                 facing: self.facing.opposite().vector(),
                 impact: 4.0,
             },

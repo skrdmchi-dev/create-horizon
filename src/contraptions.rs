@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 use mod_api::*;
 
 use crate::carried_tools::{self, Tools};
+use crate::connected;
 use crate::engine::contraption::actors::Tool;
 use crate::engine::contraption::collider::{self, Bounds, Place, Touched};
 use crate::engine::contraption::glue::Volume;
@@ -42,6 +43,8 @@ pub struct Held {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Owner {
     Bearing(Pos),
+    /// The second structure of a Clockwork Bearing.
+    MinuteHand(Pos),
     Piston(Pos),
     Pulley(Pos),
     /// Gantry carriages move with what they carry, so they are only numbered.
@@ -90,6 +93,8 @@ pub struct Body {
     /// Where this client last had it.
     seen: Option<Place>,
     pub tools: Tools,
+    /// The joined faces of its blocks, once it was drawn.
+    joined: OnceLock<Vec<Option<Vec<connected::Drawn>>>>,
 }
 
 pub type Bodies = BTreeMap<Owner, Body>;
@@ -483,11 +488,13 @@ pub struct View<'a> {
     used: RefCell<BTreeSet<usize>>,
     /// Windmills in the structure that have to stop before it can move.
     turning: RefCell<Vec<Pos>>,
+    /// Blocks that belong to another structure already.
+    taken: HashSet<Pos>,
 }
 
 impl<'a> View<'a> {
     pub fn new(host: &'a dyn Host, level: LevelRef, glue: &'a [Volume]) -> Self {
-        Self { host, level, glue, st: None, used: RefCell::default(), turning: RefCell::default() }
+        Self { host, level, glue, st: None, used: RefCell::default(), turning: RefCell::default(), taken: HashSet::new() }
     }
 
     pub fn of(host: &'a dyn Host, level: LevelRef, st: &'a CreateState) -> Self {
@@ -697,6 +704,9 @@ impl CaptureView for View<'_> {
         {
             return Cell::OutsideWorld;
         }
+        if self.taken.contains(&pos) {
+            return Cell::Empty;
+        }
         match self.at(pos) {
             None => Cell::Unloaded,
             Some((state, text)) => self.rules(pos, state, &text).map_or(Cell::Empty, Cell::Block),
@@ -748,6 +758,14 @@ pub struct Found {
     used: BTreeSet<usize>,
 }
 
+impl Found {
+    /// Leaves `first` the glue that it takes, and counts what is left once that is gone.
+    pub fn follow(&mut self, first: &Self) {
+        let before = |i: usize| first.used.range(..i).count();
+        self.used = self.used.difference(&first.used).map(|i| i - before(*i)).collect();
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Refusal {
     /// `AssemblyException`, as the goggles show it.
@@ -766,7 +784,28 @@ pub fn capture(
     fixed: impl Fn(Pos) -> bool,
     forced: Option<Dir>,
 ) -> Result<Found, Refusal> {
-    let view = View::of(host, level, st);
+    capture_with(View::of(host, level, st), anchor, seeds, fixed, forced)
+}
+
+/// The same from `anchor`, as if the blocks at `taken` were gone.
+pub fn capture_beside(
+    host: &dyn Host,
+    level: LevelRef,
+    st: &CreateState,
+    anchor: Pos,
+    fixed: impl Fn(Pos) -> bool,
+    taken: HashSet<Pos>,
+) -> Result<Found, Refusal> {
+    capture_with(View { taken, ..View::of(host, level, st) }, anchor, &[anchor], fixed, None)
+}
+
+fn capture_with(
+    view: View,
+    anchor: Pos,
+    seeds: &[Pos],
+    fixed: impl Fn(Pos) -> bool,
+    forced: Option<Dir>,
+) -> Result<Found, Refusal> {
     let found = Assembly::capture_from(&view, anchor, seeds.iter().copied(), fixed, forced, DEFAULT_MAX_BLOCKS)
         .map_err(|e| Refusal::Error(refusal(&view, e)))?;
     let turning = view.turning.take();
@@ -813,7 +852,7 @@ pub fn launch(
     }
     if found.blocks.iter().any(|b| advancements::breaks_blocks(id_of(&b.state))) {
         let at = match owner {
-            Owner::Bearing(pos) | Owner::Piston(pos) | Owner::Pulley(pos) => pos,
+            Owner::Bearing(pos) | Owner::MinuteHand(pos) | Owner::Piston(pos) | Owner::Pulley(pos) => pos,
             Owner::Gantry(_) => place.at.map(|v| v.round() as i32),
         };
         advancements::award(st, at, "contraption_actors");
@@ -1001,7 +1040,7 @@ fn lift(host: &mut dyn ServerHost, level: LevelRef, owner: Owner) {
         }
     }
     let at = match owner {
-        Owner::Bearing(pos) | Owner::Piston(pos) => pos,
+        Owner::Bearing(pos) | Owner::MinuteHand(pos) | Owner::Piston(pos) => pos,
         Owner::Gantry(_) => anchor,
         Owner::Pulley(_) => return,
     };
@@ -1629,8 +1668,13 @@ impl Shell {
         let at: HashMap<Pos, &str> = body.blocks.iter().map(|b| (b.at, b.state.as_str())).collect();
         let opaque = |text: &str| host.block_state_id(text).and_then(|s| blocks.is_solid_render(s)).unwrap_or(false);
         let mut models: HashMap<String, Pieces> = HashMap::new();
-        for held in &body.blocks {
+        let joined = body.joined.get_or_init(|| connected::faces_of(&body.blocks));
+        for (i, held) in body.blocks.iter().enumerate() {
             let id = id_of(&held.state);
+            // Glass that joins is drawn with the other blocks that do.
+            if joined.get(i).is_some_and(Option::is_some) {
+                continue;
+            }
             let Some(name) = see_through(id) else { continue };
             let hidden = Dir::ALL.into_iter().filter(|d| {
                 at.get(&add(held.at, d.vector())).is_some_and(|next| id_of(next) == id || opaque(next))
@@ -1689,7 +1733,12 @@ pub fn draw_body(host: &dyn ClientHost, pos: Pos, body: &Body, partial: f32, dra
     draw.push();
     draw.translate(std::array::from_fn(|i| (place.at[i] - f64::from(pos[i])) as f32));
     draw.rotate_about(axis, place.angle, [0.5; 3]);
-    for held in body.blocks.iter().filter(|b| drawn_whole(id_of(&b.state))) {
+    let joined = body.joined.get_or_init(|| connected::faces_of(&body.blocks));
+    for (i, held) in body.blocks.iter().enumerate() {
+        let faces = joined.get(i).and_then(Option::as_ref);
+        if faces.is_none() && !drawn_whole(id_of(&held.state)) {
+            continue;
+        }
         let Some(key) = host.block_key(id_of(&held.state)) else { continue };
         // The light where the block is now.
         let cell = place.to_world(corner(held.at).map(|v| v + 0.5)).map(|v| v.floor() as i32);
@@ -1701,6 +1750,8 @@ pub fn draw_body(host: &dyn ClientHost, pos: Pos, body: &Body, partial: f32, dra
         draw.set_light(light);
         if crate::copycats::is(id_of(&held.state)) {
             crate::copycats::draw_held(host, cell, &held.state, held.data.as_ref(), draw);
+        } else if let Some(faces) = faces {
+            connected::draw(faces, draw);
         } else {
             draw.block(key, &properties);
             if id_of(&held.state) == crate::sticker::ID {
@@ -1716,6 +1767,10 @@ pub fn draw_body(host: &dyn ClientHost, pos: Pos, body: &Body, partial: f32, dra
 fn drawn_from(st: &CreateState, block: &str, pos: Pos) -> Vec<Owner> {
     let owner = match block {
         "create:windmill_bearing" | "create:mechanical_bearing" => Owner::Bearing(pos),
+        "create:clockwork_bearing" => {
+            let hands = [Owner::Bearing(pos), Owner::MinuteHand(pos)];
+            return hands.into_iter().filter(|o| st.storage.bodies.contains_key(o)).collect();
+        }
         "create:mechanical_piston" | "create:sticky_mechanical_piston" => Owner::Piston(pos),
         "create:rope_pulley" => Owner::Pulley(pos),
         // The shaft that a carriage is on stays in the world, so that draws it.
@@ -1771,8 +1826,9 @@ impl BlockEntityPart for CarriedBlocks {
 }
 
 /// The blocks that draw what they move, by block entity type.
-const OWNERS: [(&str, &[&str]); 4] = [
+const OWNERS: [(&str, &[&str]); 5] = [
     ("windmill_bearing", &["create:windmill_bearing", "create:mechanical_bearing"]),
+    ("clockwork_bearing", &["create:clockwork_bearing"]),
     ("mechanical_piston", &["create:mechanical_piston", "create:sticky_mechanical_piston"]),
     ("rope_pulley", &["create:rope_pulley"]),
     ("gantry_shaft", &[crate::gantries::SHAFT]),
@@ -1816,6 +1872,14 @@ mod tests {
         assert_eq!(open("create:sticker[extended=true,facing=up]"), []);
         assert_eq!(open("minecraft:white_carpet"), [Dir::Up]);
         assert_eq!(open("create:deployer[axis_along_first=true,facing=north]"), []);
+    }
+
+    #[test]
+    fn a_second_structure_counts_the_glue_the_first_leaves() {
+        let found = |used: &[usize]| Found { used: used.iter().copied().collect(), ..Found::default() };
+        let mut second = found(&[0, 2, 3, 5]);
+        second.follow(&found(&[1, 3, 4]));
+        assert_eq!(second.used, BTreeSet::from([0, 1, 2]));
     }
 
     #[test]

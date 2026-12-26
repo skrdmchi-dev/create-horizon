@@ -209,12 +209,18 @@ fn cells(pattern: Option<&[String]>, count: usize) -> Vec<usize> {
     };
     match pattern {
         Some(rows) => {
-            let (h, w) = (rows.len(), rows.iter().map(|r| r.chars().count()).max().unwrap_or(0));
-            let row = |(y, row): (usize, &String)| {
-                let full: Vec<_> = row.chars().enumerate().filter(|(_, c)| *c != ' ').map(|(x, _)| x).collect();
-                full.into_iter().map(move |x| place(w, h, x, y))
+            let full: Vec<(usize, usize)> = rows
+                .iter()
+                .enumerate()
+                .flat_map(|(y, row)| row.chars().enumerate().filter(|(_, c)| *c != ' ').map(move |(x, _)| (x, y)))
+                .collect();
+            // `ShapedRecipePattern.shrink`: empty rows and columns at the edges don't count.
+            let span = |of: fn(&(usize, usize)) -> usize| {
+                let (low, high) = (full.iter().map(of).min().unwrap_or(0), full.iter().map(of).max().unwrap_or(0));
+                (low, high - low + 1)
             };
-            rows.iter().enumerate().flat_map(row).collect()
+            let ((left, w), (top, h)) = (span(|c| c.0), span(|c| c.1));
+            full.iter().map(|(x, y)| place(w, h, x - left, y - top)).collect()
         }
         None => {
             let (w, h) = (count.min(3), (count / 3 + 1).min(3));
@@ -857,6 +863,9 @@ mod tests {
         assert_eq!(cells(Some(&rows(&["#", "#"])), 2), [1, 4]);
         assert_eq!(cells(Some(&rows(&["##", "##"])), 4), [0, 1, 3, 4]);
         assert_eq!(cells(Some(&rows(&["# #", " # "])), 3), [0, 2, 4]);
+        // Its empty edges are left out.
+        assert_eq!(cells(Some(&rows(&["   ", "## ", "## "])), 4), [0, 1, 3, 4]);
+        assert_eq!(cells(Some(&rows(&["  #", "  #"])), 2), [1, 4]);
         assert_eq!(cells(None, 1), [4]);
         assert_eq!(cells(None, 2), [3, 4]);
         assert_eq!(cells(None, 4), [0, 1, 2, 3]);

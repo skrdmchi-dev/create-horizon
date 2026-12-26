@@ -1,7 +1,39 @@
 {
-  "template": "minecraft:quartz_pillar",
+  "template": "minecraft:cobbled_deepslate",
   "item": true,
   "properties": {
-    "requires_tool": true
+    "requires_tool": true,
+    "hardness": 3.0,
+    "explosion_resistance": 6.0,
+    "sounds": "minecraft:deepslate"
+  },
+  "state_properties": {
+    "axis": {
+      "type": "enum",
+      "values": [
+        "x",
+        "y",
+        "z"
+      ]
+    },
+    "east": {
+      "type": "boolean"
+    },
+    "north": {
+      "type": "boolean"
+    },
+    "south": {
+      "type": "boolean"
+    },
+    "west": {
+      "type": "boolean"
+    }
+  },
+  "default_state": {
+    "axis": "y",
+    "east": "false",
+    "north": "false",
+    "south": "false",
+    "west": "false"
   }
 }

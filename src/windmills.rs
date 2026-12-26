@@ -8,6 +8,7 @@ use mod_api::*;
 
 use crate::contraptions::{self, Found, Owner, Refusal, corner, facing_of, id_of, sail_of, sound};
 use crate::engine::contraption::bearing::{self, Mode, TickAction};
+use crate::engine::contraption::clockwork::{self, ClockTime, Clockwork};
 use crate::engine::contraption::collider::Place;
 use crate::engine::contraption::windmill::{Config, RotationDirection, Windmill};
 use crate::engine::contraption::{QuarterTurn, Rotation};
@@ -20,6 +21,13 @@ use crate::{CreateState, belt_hooks::block_string, state};
 
 pub const ID: &str = "create:windmill_bearing";
 pub const MECHANICAL: &str = "create:mechanical_bearing";
+pub const CLOCKWORK: &str = "create:clockwork_bearing";
+/// `ClockworkBearingBlockEntity.ClockHands`: the icons and names.
+pub const HANDS: [(&str, &str); 3] = [
+    ("hour_first", "Hour hand first"),
+    ("minute_first", "Minute hand first"),
+    ("hour_first_24", "24-Hour hand first"),
+];
 /// `IControlContraption.RotationMode`: the icons and names.
 pub const MODES: [(&str, &str); 3] = [
     ("rotate_place", "Always Place when Stopped"),
@@ -42,13 +50,54 @@ pub struct Mechanical {
     seen: (f32, f32),
 }
 
+/// What a Clockwork Bearing has. The hour hand is the bearing's own structure.
+#[derive(Default)]
+pub struct Clock {
+    core: Clockwork,
+    mode: clockwork::Mode,
+    /// The speed of the last tick, without and with overstress.
+    seen: (f32, f32),
+    /// How far the minute hand stands before the hour hand, when there is one.
+    pub minute: Option<i32>,
+    /// The minute hand's angle before the last tick, and what that tick added.
+    turned: (f32, f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Windmill,
+    Mechanical,
+    Clockwork,
+}
+
+impl Kind {
+    pub fn of(id: &str) -> Option<Self> {
+        match id {
+            ID => Some(Self::Windmill),
+            MECHANICAL => Some(Self::Mechanical),
+            CLOCKWORK => Some(Self::Clockwork),
+            _ => None,
+        }
+    }
+
+    /// The label of the value box.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Windmill => "Rotation Direction",
+            Self::Mechanical => "Movement Mode",
+            Self::Clockwork => "Clock Hand Arrangement",
+        }
+    }
+}
+
 pub fn is_bearing(id: &str) -> bool {
-    id == ID || id == MECHANICAL
+    Kind::of(id).is_some()
 }
 
 pub struct Bearing {
     pub facing: Dir,
     pub mech: Option<Mechanical>,
+    pub clock: Option<Clock>,
     pub mill: Windmill,
     pub direction: RotationDirection,
     pub sails: usize,
@@ -64,6 +113,7 @@ impl Bearing {
         Self {
             facing,
             mech: None,
+            clock: None,
             mill: Windmill::default(),
             direction: RotationDirection::default(),
             sails: 0,
@@ -77,16 +127,42 @@ impl Bearing {
         Self { mech: Some(Mechanical::default()), ..Self::new(facing) }
     }
 
+    pub fn of(kind: Kind, facing: Dir) -> Self {
+        match kind {
+            Kind::Windmill => Self::new(facing),
+            Kind::Mechanical => Self::mechanical(facing),
+            Kind::Clockwork => Self { clock: Some(Clock::default()), ..Self::new(facing) },
+        }
+    }
+
+    pub fn kind(&self) -> Kind {
+        match (&self.mech, &self.clock) {
+            (Some(_), _) => Kind::Mechanical,
+            (_, Some(_)) => Kind::Clockwork,
+            _ => Kind::Windmill,
+        }
+    }
+
     pub fn running(&self) -> bool {
+        if let Some(clock) = &self.clock {
+            return clock.core.running();
+        }
         self.mech.as_ref().map_or(self.mill.running(), |m| m.core.running())
     }
 
     /// What the value box is set to: the movement mode, or the direction of a windmill.
     pub fn setting(&self) -> i32 {
+        if let Some(clock) = &self.clock {
+            return clock.mode as i32;
+        }
         self.mech.as_ref().map_or(self.direction as i32, |m| m.mode as i32)
     }
 
     pub fn set_setting(&mut self, index: i32) -> bool {
+        if let Some(clock) = &mut self.clock {
+            let Some(mode) = clockwork::Mode::from_scroll_value(index) else { return false };
+            return std::mem::replace(&mut clock.mode, mode) != mode;
+        }
         let Some(mech) = &mut self.mech else { return self.set_direction(index) };
         let mode = match index {
             0 => Mode::Place,
@@ -98,12 +174,16 @@ impl Bearing {
     }
 
     pub fn seen_speed(&self) -> (f32, f32) {
-        self.mech.as_ref().map_or((0.0, 0.0), |m| m.seen)
+        let clock = self.clock.as_ref().map(|c| c.seen);
+        self.mech.as_ref().map(|m| m.seen).or(clock).unwrap_or_default()
     }
 
     pub fn saw_speed(&mut self, theoretical: f32, effective: f32) {
         if let Some(mech) = &mut self.mech {
             mech.seen = (theoretical, effective);
+        }
+        if let Some(clock) = &mut self.clock {
+            clock.seen = (theoretical, effective);
         }
     }
 
@@ -119,6 +199,9 @@ impl Bearing {
 
     /// True to put the structure back at once.
     fn toggle(&mut self) -> bool {
+        if let Some(clock) = &mut self.clock {
+            return clock.core.toggle();
+        }
         self.mech.as_mut().map_or_else(|| self.mill.toggle(), |m| m.core.toggle())
     }
 
@@ -135,6 +218,20 @@ impl Bearing {
             self.mill.publish_generation(Some(self.sails), Config::default(), direction);
         }
         changed
+    }
+
+    /// The angle of the minute hand.
+    pub fn minute_angle(&self) -> f32 {
+        self.clock.as_ref().map_or(0.0, |c| c.turned.0 + c.turned.1)
+    }
+
+    pub fn restore_clock(&mut self, hour: f32, minute: f32, offset: Option<i32>) {
+        self.turned = (hour, 0.0);
+        if let Some(clock) = &mut self.clock {
+            clock.core = Clockwork::restored(true, clockwork::Angles { hour, minute });
+            clock.minute = offset;
+            clock.turned = (minute, 0.0);
+        }
     }
 
     pub fn restore(&mut self, running: bool, angle: f32) {
@@ -159,7 +256,18 @@ impl Bearing {
         Place { at: corner(self.anchor(pos)), axis: self.facing.axis(), angle: self.angle(1.0) }
     }
 
-    /// Stops the bearing, and says how its blocks land. A windmill goes back to where it was
+    /// Where the minute hand is anchored: past the hour hand.
+    fn minute_anchor(&self, pos: Pos) -> Option<Pos> {
+        let offset = self.clock.as_ref()?.minute?;
+        Some(add(self.anchor(pos), self.facing.vector().map(|v| v * offset)))
+    }
+
+    pub fn minute_place(&self, pos: Pos) -> Option<Place> {
+        let at = corner(self.minute_anchor(pos)?);
+        Some(Place { at, axis: self.facing.axis(), angle: self.minute_angle() })
+    }
+
+    /// Stops the bearing, and says how its blocks land. A windmill and a clock go back to where it was
     /// built, a Mechanical Bearing's structure stays turned to the nearest quarter.
     fn stop(&mut self, pos: Pos, for_movement: bool) -> QuarterTurn {
         let mut turn = QuarterTurn::IDENTITY;
@@ -168,6 +276,10 @@ impl Bearing {
             let turned = Rotation::new(anchor, self.facing.axis(), mech.core.angle());
             turn = turned.map_or(turn, Rotation::snapped);
             mech.core.disassembled();
+        } else if let Some(clock) = &mut self.clock {
+            clock.core.disassembled();
+            clock.turned = (0.0, 0.0);
+            clock.minute = None;
         } else {
             self.mill.disassembled(for_movement);
         }
@@ -229,12 +341,41 @@ fn assemble(
     Ok((!found.blocks.is_empty()).then_some((found, sails)))
 }
 
+/// `ClockworkContraption.assembleClockworkAt`: the hour hand, and what stands before it with how far.
+#[allow(clippy::type_complexity)]
+fn assemble_clock(
+    host: &dyn Host,
+    level: LevelRef,
+    st: &CreateState,
+    pos: Pos,
+    facing: Dir,
+) -> Result<Option<(Found, Option<(i32, Found)>)>, Refusal> {
+    let front = facing.vector();
+    let anchor = add(pos, front);
+    let hour = contraptions::capture(host, level, st, anchor, &[anchor], |p| p == pos, None)?;
+    if hour.blocks.is_empty() {
+        return Ok(None);
+    }
+    let along = |i: i32| front.map(|v| v * i);
+    let end = (0..16).find(|i| !hour.blocks.iter().any(|b| b.at == along(*i))).filter(|i| *i > 0);
+    let Some(offset) = end else { return Ok(Some((hour, None))) };
+    let at = add(anchor, along(offset));
+    let taken = hour.blocks.iter().map(|b| add(anchor, b.at)).collect();
+    let mut minute = contraptions::capture_beside(host, level, st, at, |p| p == pos, taken)?;
+    minute.follow(&hour);
+    Ok(Some((hour, (!minute.blocks.is_empty()).then_some((offset, minute)))))
+}
+
 /// Stops the bearing at `pos` and puts its structure back.
 fn stop(st: &mut CreateState, pos: Pos, for_movement: bool) {
     let Some(bearing) = st.storage.windmills.get_mut(&pos) else { return };
+    let minute = bearing.minute_anchor(pos);
     let turn = bearing.stop(pos, for_movement);
     let anchor = bearing.anchor(pos);
     contraptions::stop(st, Owner::Bearing(pos), anchor, turn);
+    if let Some(anchor) = minute {
+        contraptions::stop(st, Owner::MinuteHand(pos), anchor, turn);
+    }
 }
 
 /// `disassembleForMovement`
@@ -249,17 +390,16 @@ pub fn stop_for_movement(st: &mut CreateState, mills: Vec<Pos>) {
 // ---------------------------------------------------------------------------------------------
 
 /// Follows the block at `pos`.
-pub fn set_state(st: &mut CreateState, pos: Pos, block: Option<(Dir, bool)>) {
-    let old = st.storage.windmills.get(&pos).map(|b| (b.facing, b.mech.is_some()));
+pub fn set_state(st: &mut CreateState, pos: Pos, block: Option<(Dir, Kind)>) {
+    let old = st.storage.windmills.get(&pos).map(|b| (b.facing, b.kind()));
     if old == block {
         return;
     }
     stop(st, pos, false);
     let mills = &mut st.storage.windmills;
     match (mills.get_mut(&pos), block) {
-        (Some(old), Some((facing, mechanical))) if mechanical == old.mech.is_some() => old.facing = facing,
-        (_, Some((facing, true))) => drop(mills.insert(pos, Bearing::mechanical(facing))),
-        (_, Some((facing, false))) => drop(mills.insert(pos, Bearing::new(facing))),
+        (Some(old), Some((facing, kind))) if kind == old.kind() => old.facing = facing,
+        (_, Some((facing, kind))) => drop(mills.insert(pos, Bearing::of(kind, facing))),
         (_, None) => drop(mills.remove(&pos)),
     }
 }
@@ -269,16 +409,86 @@ pub fn tick(host: &dyn Host, level: LevelRef, st: &mut CreateState, writes: &mut
     for pos in all {
         // Out of the map while it moves, so the rest of the level can be asked about.
         let Some(mut bearing) = st.storage.windmills.remove(&pos) else { continue };
+        let minute = bearing.minute_anchor(pos);
         let left = tick_one(host, level, st, pos, &mut bearing, writes);
         let anchor = bearing.anchor(pos);
+        if let Some(place) = bearing.minute_place(pos)
+            && let Some(body) = st.storage.bodies.get_mut(&Owner::MinuteHand(pos)).filter(|b| b.alive())
+        {
+            body.now = place;
+        }
         if let Some(body) = st.storage.bodies.get_mut(&Owner::Bearing(pos)).filter(|b| b.alive()) {
             body.now = bearing.place(pos);
         }
         st.storage.windmills.insert(pos, bearing);
         if let Some(turn) = left {
             contraptions::stop(st, Owner::Bearing(pos), anchor, turn);
+            if let Some(anchor) = minute {
+                contraptions::stop(st, Owner::MinuteHand(pos), anchor, turn);
+            }
         }
     }
+}
+
+/// `ClockworkBearingBlockEntity.tick`
+fn tick_clock(
+    host: &dyn Host,
+    level: LevelRef,
+    st: &mut CreateState,
+    pos: Pos,
+    bearing: &mut Bearing,
+    writes: &mut contraptions::Writes,
+) -> Option<QuarterTurn> {
+    let (hour, minute) = (Owner::Bearing(pos), Owner::MinuteHand(pos));
+    let facing = bearing.facing;
+    let (theoretical, rpm) = st.kinetics.nodes.get(&pos).map_or((0.0, 0.0), |n| (n.theoretical, n.rpm));
+    if theoretical != 0.0 {
+        st.saves.woke(pos);
+    } else if st.saves.is_waking(pos, st.tick_counter) {
+        return None;
+    }
+    let stalled = [hour, minute].map(|o| contraptions::is_stalled(st, o));
+    let clock = bearing.clock.as_mut()?;
+    if clock.seen != (theoretical, rpm) {
+        clock.seen = (theoretical, rpm);
+        clock.core.speed_changed();
+    }
+    let time = ClockTime {
+        day_time: level.day_time(host).unwrap_or(0),
+        natural_dimension: crate::fixtures::natural(host, level),
+        facing,
+    };
+    let before = clock.core.angles();
+    let mut found = Ok(None);
+    let action = clock.core.tick(time, clock.mode, theoretical, rpm, stalled, || {
+        found = assemble_clock(host, level, st, pos, facing);
+        matches!(found, Ok(Some(_)))
+    });
+    // Drawn a tick behind, from the angles before to the ones now.
+    let now = clock.core.angles();
+    let step = |from: f32, to: f32| (from, (to - from + 540.0).rem_euclid(360.0) - 180.0);
+    bearing.turned = step(before.hour, now.hour);
+    clock.turned = step(before.minute, now.minute);
+    match found {
+        Ok(Some((hour_hand, minute_hand))) => {
+            bearing.error = None;
+            bearing.turned = (0.0, 0.0);
+            clock.turned = (0.0, 0.0);
+            clock.minute = minute_hand.as_ref().map(|(offset, _)| *offset);
+            crate::advancements::award(st, pos, "clockwork_bearing");
+            contraptions::launch(st, hour, hour_hand, bearing.place(pos), None, writes);
+            if let (Some((_, hand)), Some(place)) = (minute_hand, bearing.minute_place(pos)) {
+                contraptions::launch(st, minute, hand, place, None, writes);
+            }
+        }
+        Ok(None) => {}
+        Err(Refusal::Error(error)) => bearing.error = Some(error),
+        Err(Refusal::Later(mills)) => {
+            stop_for_movement(st, mills);
+            clock.core.toggle();
+        }
+    }
+    (action == clockwork::TickAction::Disassemble).then(|| bearing.stop(pos, false))
 }
 
 /// How its structure lands, when it stopped.
@@ -290,6 +500,9 @@ fn tick_one(
     bearing: &mut Bearing,
     writes: &mut contraptions::Writes,
 ) -> Option<QuarterTurn> {
+    if bearing.clock.is_some() {
+        return tick_clock(host, level, st, pos, bearing, writes);
+    }
     let owner = Owner::Bearing(pos);
     let start = Place { angle: 0.0, ..bearing.place(pos) };
     let stalled = contraptions::is_stalled(st, owner);
@@ -569,6 +782,21 @@ mod tests {
         assert_eq!(b.stop([5, 5, 5], false).parts(), (Axis::Z, 1));
         assert!(!b.running());
         assert!(b.set_setting(2) && !b.set_setting(2) && !b.set_setting(3));
+        assert_eq!(b.setting(), 2);
+    }
+
+    #[test]
+    fn a_clock_stands_its_minute_hand_before_the_other() {
+        let mut b = Bearing::of(Kind::Clockwork, Dir::South);
+        assert_eq!((b.kind(), b.minute_place([5; 3])), (Kind::Clockwork, None));
+        b.restore_clock(-30.0, -90.0, Some(2));
+        assert!(b.running() && b.toggle());
+        assert_eq!(b.place([5; 3]), Place { at: [5.0, 5.0, 6.0], axis: Axis::Z, angle: -30.0 });
+        assert_eq!(b.minute_place([5; 3]), Some(Place { at: [5.0, 5.0, 8.0], axis: Axis::Z, angle: -90.0 }));
+        assert!(b.set_setting(2) && !b.set_setting(3));
+        // It goes back to where it was built.
+        assert_eq!(b.stop([5; 3], false), QuarterTurn::IDENTITY);
+        assert!(!b.running() && b.minute_place([5; 3]).is_none());
         assert_eq!(b.setting(), 2);
     }
 

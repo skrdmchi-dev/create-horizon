@@ -1,7 +1,36 @@
 {
-  "template": "minecraft:quartz_pillar",
+  "template": "minecraft:diorite",
   "item": true,
   "properties": {
     "requires_tool": true
+  },
+  "state_properties": {
+    "axis": {
+      "type": "enum",
+      "values": [
+        "x",
+        "y",
+        "z"
+      ]
+    },
+    "east": {
+      "type": "boolean"
+    },
+    "north": {
+      "type": "boolean"
+    },
+    "south": {
+      "type": "boolean"
+    },
+    "west": {
+      "type": "boolean"
+    }
+  },
+  "default_state": {
+    "axis": "y",
+    "east": "false",
+    "north": "false",
+    "south": "false",
+    "west": "false"
   }
 }

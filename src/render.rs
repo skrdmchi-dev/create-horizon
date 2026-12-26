@@ -54,6 +54,7 @@ pub struct CreateModels {
     pub arm_modes: [Option<ModelRef>; 3],
     rotation_modes: [Option<ModelRef>; 2],
     movement_modes: [Option<ModelRef>; 3],
+    clock_hands: [Option<ModelRef>; 3],
     actuator_modes: [Option<ModelRef>; 3],
     /// Half the magnet, the magnet, half a rope, a rope.
     rope_parts: [Option<ModelRef>; 4],
@@ -235,6 +236,7 @@ pub fn belt_model_ids() -> Vec<String> {
     ids.push(crate::turntables::MODEL.to_owned());
     ids.push(GANTRY_COGS.to_owned());
     ids.extend(crate::gantries::shaft_models());
+    ids.extend(crate::windmills::HANDS.map(|(name, _)| format!("create:block/clock_hands/{name}")));
     ids.extend(crate::actuators::MODES.map(|(name, _)| format!("create:block/movement_mode/{name}")));
     ids.extend((0..COIL_FRAMES).map(|n| format!("create:block/rope_pulley/coil_scroll/{n}")));
     ids.extend((0..crate::steam_hooks::JET_FRAMES).map(|n| format!("create:block/steam_jet/{n}")));
@@ -452,6 +454,7 @@ impl CreateModels {
         self.rotation_modes = [get(WINDMILL_MODELS[0]), get(WINDMILL_MODELS[1])];
         self.wooden_top = get(WINDMILL_MODELS[2]);
         self.movement_modes = [get(WINDMILL_MODELS[5]), get(WINDMILL_MODELS[6]), get(WINDMILL_MODELS[7])];
+        self.clock_hands = crate::windmills::HANDS.map(|(name, _)| get(&format!("create:block/clock_hands/{name}")));
         self.actuator_modes = crate::actuators::MODES.map(|(name, _)| get(&format!("create:block/movement_mode/{name}")));
         self.rope_parts = std::array::from_fn(|i| get(ROPE_MODELS[i]));
         self.rope_coils = std::iter::once(get(ROPE_MODELS[4]))
@@ -1071,6 +1074,7 @@ pub fn draw_kinetics(
             }
             crate::windmills::ID
             | crate::windmills::MECHANICAL
+            | crate::windmills::CLOCKWORK
             | crate::fixtures::CLOCK
             | crate::fixtures::SURPRISE_CLOCK => {
                 let back = rec.facing.opposite();
@@ -3412,7 +3416,7 @@ pub fn draw_windmills(
             _ => -90.0,
         };
         pose = pose.rotate(Axis::X, tilt).translate([-0.5; 3]);
-        tops[usize::from(bearing.mech.is_some())].push(make_instance(pos, pose.transform(), light));
+        tops[usize::from(bearing.kind() != crate::windmills::Kind::Windmill)].push(make_instance(pos, pose.transform(), light));
     }
     submit_parts(draw, models.wooden_top, &tops[0]);
     submit_parts(draw, models.bearing_top, &tops[1]);
@@ -3427,9 +3431,10 @@ pub fn draw_windmills(
         let icon = slot.translate([-0.25, -0.25, -5.0 / 64.0]).scale(0.5);
         let icon = make_instance(pos, icon.transform(), LightCoords::FULL_BRIGHT);
         let setting = bearing.setting() as usize;
-        let model = match bearing.mech {
-            Some(_) => models.movement_modes[setting],
-            None => models.rotation_modes[setting],
+        let model = match bearing.kind() {
+            crate::windmills::Kind::Mechanical => models.movement_modes[setting],
+            crate::windmills::Kind::Clockwork => models.clock_hands[setting],
+            crate::windmills::Kind::Windmill => models.rotation_modes[setting],
         };
         submit_parts(draw, model, &[icon]);
         let mut quads = Vec::new();

@@ -53,6 +53,9 @@ impl Setting {
         if board == Board::Bearing {
             return crate::windmills::MODES[self.value.clamp(0, 2) as usize].1.to_owned();
         }
+        if board == Board::Clock {
+            return crate::windmills::HANDS[self.value.clamp(0, 2) as usize].1.to_owned();
+        }
         if board == Board::Actuator {
             return crate::actuators::MODES[self.value.clamp(0, 2) as usize].1.to_owned();
         }
@@ -110,6 +113,8 @@ pub enum Board {
     Windmill,
     /// The movement mode of a Mechanical Bearing.
     Bearing,
+    /// Which hand of a Clockwork Bearing shows what.
+    Clock,
     /// The movement mode of a piston or a pulley.
     Actuator,
     /// `BrassDiodeScrollValueBehaviour.createBoard`
@@ -133,6 +138,7 @@ impl Board {
             Self::Tunnel | Self::Arm => "Distribution Method",
             Self::Windmill => "Rotation Direction",
             Self::Bearing | Self::Actuator => "Movement Mode",
+            Self::Clock => crate::windmills::Kind::Clockwork.label(),
             Self::Interval => "Redstone Interval",
             Self::Valve => "Rotation when used",
             Self::Chassis { radial } => crate::chassis::label(radial),
@@ -144,7 +150,7 @@ impl Board {
     fn rows(self) -> &'static [&'static str] {
         match self {
             Self::Filter { .. } => &["Up to", "Exactly"],
-            Self::Tunnel | Self::Arm | Self::Windmill | Self::Bearing | Self::Actuator => &["Select"],
+            Self::Tunnel | Self::Arm | Self::Windmill | Self::Bearing | Self::Clock | Self::Actuator => &["Select"],
             Self::Interval => &["Ticks", "Seconds", "Minutes"],
             Self::Valve => &["\u{27F3}", "\u{27F2}"],
             Self::Chassis { .. } => &["Distance"],
@@ -156,7 +162,7 @@ impl Board {
 
     /// `ValueSettingsScreen.iconMode`
     fn icons(self) -> bool {
-        matches!(self, Self::Tunnel | Self::Arm | Self::Windmill | Self::Bearing | Self::Actuator)
+        matches!(self, Self::Tunnel | Self::Arm | Self::Windmill | Self::Bearing | Self::Clock | Self::Actuator)
     }
 
     pub fn max(self) -> i32 {
@@ -165,7 +171,7 @@ impl Board {
             Self::Tunnel => Mode::ALL.len() as i32 - 1,
             Self::Arm => SelectionMode::ALL.len() as i32 - 1,
             Self::Windmill => 1,
-            Self::Bearing | Self::Actuator => 2,
+            Self::Bearing | Self::Clock | Self::Actuator => 2,
             Self::Interval => 60,
             Self::Valve => 180,
             Self::Chassis { .. } => 15,
@@ -177,7 +183,7 @@ impl Board {
     pub fn milestone(self) -> i32 {
         match self {
             Self::Filter { .. } => 16,
-            Self::Tunnel | Self::Arm | Self::Windmill | Self::Bearing | Self::Actuator | Self::Chassis { .. } => 1,
+            Self::Tunnel | Self::Arm | Self::Windmill | Self::Bearing | Self::Clock | Self::Actuator | Self::Chassis { .. } => 1,
             Self::Valve => 45,
             Self::Interval | Self::Gauge | Self::Price => 10,
             _ => 32,
@@ -598,6 +604,9 @@ pub fn draw_screen(
             }
             Board::Bearing => {
                 format!("create:movement_mode/{}", crate::windmills::MODES[hovered.value.clamp(0, 2) as usize].0)
+            }
+            Board::Clock => {
+                format!("create:clock_hands/{}", crate::windmills::HANDS[hovered.value.clamp(0, 2) as usize].0)
             }
             Board::Actuator => {
                 format!("create:movement_mode/{}", crate::actuators::MODES[hovered.value.clamp(0, 2) as usize].0)
