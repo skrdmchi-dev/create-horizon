@@ -35,8 +35,8 @@
     }
   },
   "default_state": {
-    "double_face": "ceiling",
-    "facing": "east",
+    "double_face": "floor",
+    "facing": "north",
     "waterlogged": "false"
   },
   "shapes": {
@@ -629,6 +629,15 @@
           0.6875
         ]
       ]
+    }
+  },
+  "state_light": {
+    "property": "double_face",
+    "values": {
+      "ceiling": 5,
+      "floor": 5,
+      "wall": 5,
+      "wall_reversed": 5
     }
   }
 }

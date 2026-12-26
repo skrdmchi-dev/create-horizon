@@ -881,7 +881,7 @@ pub fn draw_kinetics(
                     head_light,
                 ));
             }
-            crate::crafter_hooks::ID => {
+            crate::crafter_hooks::ID | crate::boards::ID => {
                 cogs_shaftless.push(make_instance(pos, world_spin_y(axis_dir, deg, [0.0; 3]), light));
             }
             "create:mechanical_mixer" => {
@@ -2108,18 +2108,31 @@ pub fn draw_stock(
     host: &dyn ClientHost,
     models: &CreateModels,
     stock: &crate::stock_hooks::Stock,
+    links: &HashMap<[i32; 3], crate::links::Bulb>,
     view: &WorldRenderView,
     partial: f32,
     draw: &mut dyn WorldDrawContext,
 ) {
     use crate::steam_hooks as steam;
     use crate::stock_hooks::Face;
-    for (&pos, link) in &stock.links {
-        let glow = link.glow[0] + (link.glow[1] - link.glow[0]) * partial;
+    let shine = |draw: &mut dyn WorldDrawContext, pos: [i32; 3], [was, now]: [f32; 2], out: Dir, at: [f32; 3]| {
+        let glow = was + (now - was) * partial;
         if glow < 0.125 {
-            continue;
+            return;
         }
         let glow = (1.0 - 2.0 * (glow - 0.75).powi(2)).clamp(0.0, 1.0);
+        let pose = Pose::IDENTITY
+            .translate([0.5; 3])
+            .rotate(Axis::Y, crate::funnels::horizontal_angle(out) + 180.0)
+            .rotate(Axis::X, -steam::vertical_angle(out) - 90.0)
+            .translate([-0.5; 3])
+            .translate(at);
+        let tube = make_instance(pos, pose.transform(), LightCoords::FULL_BRIGHT);
+        submit_parts(draw, models.stock_parts[0], &[tube]);
+        let color = ((200.0 * glow) as u32) << 24 | 0xFF_FFFF;
+        submit_parts(draw, models.stock_parts[1], &[tube.with_color(color)]);
+    };
+    for (&pos, link) in &stock.links {
         let out = link.layout.connected();
         // `getBulbOffset`
         let angle = crate::funnels::horizontal_angle(link.layout.facing);
@@ -2131,17 +2144,12 @@ pub fn draw_stock(
         let (sin, cos) = angle.to_radians().sin_cos();
         let (dx, dz) = (x / 16.0 - 0.5, z / 16.0 - 0.5);
         let bulb = [0.5 + dx * cos + dz * sin, y / 16.0, 0.5 - dx * sin + dz * cos];
-        let pose = Pose::IDENTITY
-            .translate([0.5; 3])
-            .rotate(Axis::Y, crate::funnels::horizontal_angle(out) + 180.0)
-            .rotate(Axis::X, -steam::vertical_angle(out) - 90.0)
-            .translate([-0.5; 3])
-            .translate(bulb);
-        let tube = make_instance(pos, pose.transform(), LightCoords::FULL_BRIGHT);
-        submit_parts(draw, models.stock_parts[0], &[tube]);
-        let color = ((200.0 * glow) as u32) << 24 | 0xFF_FFFF;
-        let shine = make_instance(pos, pose.transform(), LightCoords::FULL_BRIGHT).with_color(color);
-        submit_parts(draw, models.stock_parts[1], &[shine]);
+        shine(draw, pos, link.glow, out, bulb);
+    }
+    for (&pos, bulb) in links {
+        // `getBulbOffset`
+        let at = if matches!(bulb.facing, Dir::Up | Dir::Down) { [5.0, 7.0, 11.0] } else { [11.0, 7.0, 5.0] };
+        shine(draw, pos, bulb.glow, bulb.facing, at.map(|v| v / 16.0));
     }
     let level = host.client_session().client_level();
     for wifi in &stock.wifi {
@@ -2201,6 +2209,7 @@ pub fn draw_gauges(
     models: &mut CreateModels,
     names: &HashMap<mod_api::ItemKey, String>,
     gauges: &crate::gauge_hooks::Gauging,
+    display_links: &HashMap<[i32; 3], crate::links::Bulb>,
     view: &WorldRenderView,
     partial: f32,
     draw: &mut dyn WorldDrawContext,
@@ -2291,7 +2300,7 @@ pub fn draw_gauges(
                     let up = (height + (index(d) % 2) as f32 * 0.125) / 512.0;
                     let pose = pose.translate([0.25 + cx, up, 0.25 + cz]);
                     let copy = make_instance(pos, pose.transform(), light).with_color(0xFF00_0000 | color);
-                    parts[6 + 4 * (kind + usize::from(!arrow)) + shown].push(copy);
+                    parts[6 + 4 * (kind + usize::from(!arrow && kind != 4)) + shown].push(copy);
                     if reversed {
                         (cx, cz) = (cx + step[0], cz + step[2]);
                     }
@@ -2304,6 +2313,10 @@ pub fn draw_gauges(
                 way(*from, connection.bend, false, if moving { 2 } else { 0 }, look);
             }
             for (link, (side, connection)) in &gauge.links {
+                if display_links.contains_key(link) {
+                    way(At { pos: *link, slot: *side }, connection.bend, true, 4, (0x3C9852, 0.0));
+                    continue;
+                }
                 let Some(listens) = links.get(link) else { continue };
                 let color = match (*listens, gauge.powered, gauge.count, gauge.satisfied) {
                     (true, true, ..) | (false, _, 1.., true) => 0xEF0000,
@@ -3342,6 +3355,11 @@ pub fn draw_outlines(
                 let grow = if inside { -1.0 / 128.0 } else { 1.0 / 128.0 };
                 push_box_lines(&mut quads, low.map(|c| c - grow), high.map(|c| c + grow), width, solid);
             }
+            Shape::Part(low, high) => {
+                let inside = (0..3).all(|i| (low[i]..high[i]).contains(&view.camera[i]));
+                let grow = if inside { -1.0 / 128.0 } else { 1.0 / 128.0 };
+                push_box_lines(&mut quads, low.map(|c| c - grow), high.map(|c| c + grow), width, solid);
+            }
             Shape::Cluster(cluster) => {
                 if outline.faces {
                     crate::glue::cluster_faces(cluster).for_each(|(pos, side)| face(pos, side, 1.0, false));
@@ -3412,6 +3430,31 @@ pub fn draw_redstone(
 
     let link_pose = |facing, first| slot_pose(link_slot(facing, first)).scale(LINK_SCALE / 0.5);
     let mut quads = Vec::new();
+    let watched: Vec<_> = {
+        let r = all.lock().unwrap_or_else(|e| e.into_inner());
+        let near = r.watchers.iter().filter(|(p, _)| away(p) <= 100.0);
+        near.filter_map(|(p, w)| Some((*p, w.filter.clone()?))).collect()
+    };
+    for (pos, item) in &watched {
+        let state = level.and_then(|l| crate::belt_hooks::block_string(host, l, *pos));
+        let (Some(state), Some(id)) = (state, names.get(&item.item())) else { continue };
+        for side in Dir::ALL {
+            let Some(slot) = crate::observers::slot_on(&state, side) else { continue };
+            let light = sample_light(host, level, crate::tunnels::add(*pos, side.vector()));
+            match models.item_look(id) {
+                Some(look) => {
+                    let named = (id.as_str(), Some(item));
+                    if let Some(copy) = filter_copy(host, models, &look, named, *pos, slot_pose(slot), light) {
+                        submit_parts(draw, Some(look.model), &[copy]);
+                    }
+                }
+                None => push_filter_box(&mut quads, *pos, slot_pose(slot), id),
+            }
+        }
+    }
+    if let Some((pos, slot)) = crate::observers::aimed_slot(host).filter(|_| host.current_screen().is_none()) {
+        push_slot_corners(&mut quads, pos, slot_pose(slot), watched.iter().any(|(p, _)| *p == pos));
+    }
     for (pos, link) in &links {
         let light = sample_light(host, level, *pos);
         for (i, item) in link.items.iter().enumerate() {

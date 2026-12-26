@@ -272,6 +272,10 @@ try {
         State "the link is off" "powered=false" 14 123 3
         Do-Ctl command "item replace block 2 120 2 container.5 with minecraft:bread 9"; Do-Ctl wait 40; State "enough bread powers the link" "powered=true" 14 123 3
         Do-Ctl select 9; Stand 11.5 121 6.5; Do-Ctl look-at 11.5 122.2 3.0; Do-Ctl wait 4; Shot "11_enough"
+        # A Display Link on the wheat's gauge tells a sign how the bread is doing.
+        Do-Ctl setblock 11 120 4 "minecraft:oak_sign[rotation=0]"
+        Do-Ctl setblock 9 121 4 'create:display_link[facing=south,powered=false]{TargetOffset:[I;2,-1,0],TargetLine:0,Source:{Id:"create:gauge_status"}}'; Do-Ctl wait 3
+        Click 12.25 122.75 3.1; Do-Ctl wait 6; Press 160 40 56; Do-Ctl wait 4; Click 9.5 121.5 4.2; Says "the Display Link too" "Gauge connected to"; Do-Ctl wait 10; Do-Ctl look-at 11.0 121.4 3.0; Do-Ctl wait 4; Shot "11_shown"
         Restart; Do-Ctl select 9; Stand 11.5 121 6.5; Do-Ctl look-at 12.25 122.75 3.1; Do-Ctl wait 40; Shot "12_after_restart"; State "the link stays on" "powered=true" 14 123 3
         # Moved to another place on the wall.
         Click 12.25 122.75 3.1; Do-Ctl wait 6; Press 160 40 76; Do-Ctl wait 3; Do-Ctl look-at 11.25 123.75 3.0; Do-Ctl wait 4; Shot "13_moving"; Do-Ctl mouse right click; Do-Ctl wait 6; State "it moved" "factory_gauge" 11 123 3; Shot "14_moved"

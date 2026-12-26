@@ -516,6 +516,20 @@ def write_mode_icon(write, icons, folder, name, column, row):
     write(f"models/block/{folder}/{name}.json", model)
 
 
+def import_nixies(source: str, create_assets: str) -> int:
+    """`--nixies <Create source>`: the Nixie Tubes of every colour."""
+    made = os.path.join(source, "src", "generated", "resources", "assets", "create")
+    main = os.path.join(source, "src", "main", "resources", "assets", "create")
+    files = [os.path.join(made, f) for d in ("blockstates", os.path.join("models", "block"))
+             for f in (os.path.join(d, n) for n in os.listdir(os.path.join(made, d))) if f.endswith("nixie_tube.json")]
+    files += [os.path.join(main, "models", "block", "nixie_tube", f"{n}.json") for n in ("block", "item")]
+    for path in files:
+        target = os.path.join(create_assets, os.path.relpath(path, made if path.startswith(made) else main))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copy(path, target)
+    return len(files)
+
+
 def import_hose(source: str, create_assets: str) -> int:
     """`--hose <Create source>`: the Hose Pulley's moving parts, and its coil at every step of
     `HOSE_PULLEY_COIL`, which goes round once per block of hose (`AbstractPulleyVisual`)."""
@@ -1026,6 +1040,8 @@ def import_jei_pages(repo_root, source=None):
         ("gui/jei/widgets.png", "gui/sprites/gui/jei_widgets.png"),
         ("gui/icons.png", "gui/sprites/gui/icons.png"),
         ("gui/sequencer.png", "gui/sprites/gui/sequencer.png"),
+        ("gui/threshold_switch.png", "gui/sprites/gui/threshold_switch.png"),
+        ("gui/display_link.png", "gui/sprites/gui/display_link.png"),
         ("gui/widgets.png", "gui/sprites/gui/widgets.png"),
         ("gui/advancements.png", "gui/advancements.png"),
         ("fluid/potion_still.png", "fluid/potion_still.png"),
@@ -1068,6 +1084,10 @@ def main():
         rest = sys.argv[sys.argv.index("--tanks") + 1 :]
         source = os.path.join(rest[0], "src/main/resources/assets/create") if rest else None
         print(f"Generated {generate_tank_models(os.path.join(repo_root, 'assets', 'create'), source)} Fluid Tank models")
+        return
+    if "--nixies" in sys.argv[1:]:
+        n = import_nixies(sys.argv[sys.argv.index("--nixies") + 1], os.path.join(repo_root, "assets", "create"))
+        print(f"Copied {n} Nixie Tube files")
         return
     if "--pipes" in sys.argv[1:]:
         n = import_pipes(sys.argv[sys.argv.index("--pipes") + 1], os.path.join(repo_root, "assets", "create"))

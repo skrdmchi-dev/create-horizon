@@ -718,6 +718,26 @@ impl<T: Clone + PartialEq> Gauges<T> {
     }
 }
 
+impl<T> Gauges<T> {
+    /// `FactoryPanelSupportBehaviour.getLinkedPanels` of the link at `pos`.
+    pub fn linked_to(&self, pos: Pos) -> impl Iterator<Item = (At, &Gauge<T>)> {
+        let all = self.0.iter().flat_map(|(p, b)| b.active().map(|(slot, g)| (At { pos: *p, slot }, g)));
+        all.filter(move |(_, g)| g.links.contains_key(&pos))
+    }
+}
+
+impl<T> Gauge<T> {
+    /// How a Display Link shows whether there is enough.
+    pub fn mark(&self) -> &'static str {
+        match () {
+            () if self.count == 0 => " ",
+            () if self.satisfied => "\u{2714}",
+            () if self.promised != 0 => "\u{2191}",
+            () => "\u{25AA}",
+        }
+    }
+}
+
 /// `FactoryPanelSupportBehaviour.shouldBePoweredTristate` of the link at `pos`: whether a gauge
 /// that has enough powers it, or None when no gauge is connected.
 pub fn powers_link<T>(gauges: &Gauges<T>, pos: Pos) -> Option<bool> {

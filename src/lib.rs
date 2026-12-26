@@ -63,6 +63,12 @@ mod stock;
 mod stock_hooks;
 mod stock_screen;
 mod whistles;
+mod boards;
+mod links;
+mod link_screen;
+mod nixie;
+mod observers;
+mod threshold_screen;
 mod windmills;
 mod contraptions;
 mod turning;
@@ -192,6 +198,10 @@ struct CreateState {
     stock_ui: Option<stock_screen::Ui>,
     requester_ui: Option<requester::Ui>,
     sequencer_ui: Option<gearshifts::Ui>,
+    threshold_ui: Option<threshold_screen::Ui>,
+    link_ui: Option<link_screen::Ui>,
+    links: links::Links,
+    boards: HashMap<engine::kinetics::Pos, boards::Shown>,
     /// Instructions chosen on the client: by whom, and where.
     sequencer_edits: Vec<(u128, [i32; 3], Vec<sequenced_gearshift::Instruction>)>,
     dropped_stacks: Vec<([i32; 3], engine::transport::Stack<ItemStack>)>,
@@ -249,6 +259,10 @@ impl CreateState {
         self.requester_ui = None;
         requester::forget_world();
         self.sequencer_ui = None;
+        self.threshold_ui = None;
+        self.link_ui = None;
+        self.links = links::Links::default();
+        self.boards.clear();
         self.sequencer_edits.clear();
         gearshifts::forget_world();
         crusher::forget_world();
@@ -840,6 +854,7 @@ const PLACEMENT_BLOCKS: &[&str] = &[
     brackets::IDS[0],
     brackets::IDS[1],
     crafter_hooks::ID,
+    boards::ID,
     arm_hooks::ID,
     vaults::ID,
     windmills::ID,
@@ -1222,6 +1237,18 @@ impl BlockPart for CreatePlacementPart {
             }
             // `BracketBlockItem`: never a block of its own.
             "create:wooden_bracket" | "create:metal_bracket" => return Some(None),
+            boards::ID => {
+                let text = |at: [i32; 3]| level.state_string(level.block_state(at)?);
+                let on = text(tunnels::add(dest, face.opposite().vector()));
+                let wet = text(dest).is_some_and(|s| s.starts_with("minecraft:water[level=0"));
+                let placed = boards::placed(on.as_deref(), horiz, sneaking, ports, dest, wet, text);
+                for key in ["facing", "down", "up", "waterlogged"] {
+                    let value = gearshifts::prop(&placed, key).unwrap_or("false");
+                    if let Ok(ns) = s.with(&meta, key, value) {
+                        s = ns;
+                    }
+                }
+            }
             hoses::ID => {
                 let facing = hose_hooks::placement(horiz, ports, |d| {
                     let v = d.vector();
@@ -1605,6 +1632,7 @@ fn draw_machines(
             arm_selection,
             stock,
             gauges,
+            links,
             chains,
             frog,
             ..
@@ -1613,10 +1641,10 @@ fn draw_machines(
         render::draw_deployer_items(host, models, item_names, kinetics, storage, view, partial, draw);
         render::draw_crafters(host, models, item_names, kinetics, storage, view, partial, draw);
         render::draw_packagers(host, models, item_names, storage, view, partial, draw);
-        render::draw_stock(host, models, stock, view, partial, draw);
+        render::draw_stock(host, models, stock, &links.glow, view, partial, draw);
         render::draw_conveyors(host, models, item_names, kinetics, chains, view, partial, draw);
         render::draw_frogports(host, models, item_names, storage, chains, frog, view, partial, draw);
-        render::draw_gauges(host, models, item_names, gauges, view, partial, draw);
+        render::draw_gauges(host, models, item_names, gauges, &links.glow, view, partial, draw);
         render::draw_arms(host, models, item_names, kinetics, storage, arm_selection, view, partial, draw);
         render::draw_windmills(host, models, item_names, storage, view, partial, draw);
         render::draw_actuators(host, models, storage, view, partial, draw);
@@ -1829,6 +1857,10 @@ impl Hooks for CreateMod {
         steam_hooks::register(registrar);
         whistles::register(registrar);
         redstone::register(registrar);
+        observers::register(registrar);
+        nixie::register(registrar);
+        boards::register(registrar);
+        links::register(registrar);
         package_entity::register(registrar);
         let tunnel: Arc<dyn BlockPart> = Arc::new(tunnel_hooks::TunnelPart);
         for id in tunnel_hooks::TUNNEL_BLOCKS {
@@ -2190,7 +2222,7 @@ impl Hooks for CreateMod {
         }
         if event.hand == Hand::Main
             && event.key == mod_api::InteractionKey::Use
-            && gearshifts::click_client(host)
+            && (gearshifts::click_client(host) || threshold_screen::click_client(host) || link_screen::click_client(host))
         {
             return Flow::Cancel;
         }
@@ -2229,7 +2261,10 @@ impl Hooks for CreateMod {
         let _in = dims::at(&*host);
         if frogport_screen::screen_key(host, event.key)
             || gauge_screen::screen_key(host, event.key)
-            || stock_screen::screen_key(host, event.key, event.modifiers) || gearshifts::screen_key(host, event.key) {
+            || stock_screen::screen_key(host, event.key, event.modifiers) || gearshifts::screen_key(host, event.key)
+            || threshold_screen::screen_key(host, event.key)
+            || link_screen::screen_key(host, event.key)
+        {
             return Flow::Cancel;
         }
         jei::screen_key_pressed_pre(host, event)
@@ -2237,7 +2272,9 @@ impl Hooks for CreateMod {
 
     fn screen_char_typed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenCharTypedPreEvent<'_>) -> Flow {
         let _in = dims::at(&*host);
-        if frogport_screen::screen_char(host, event.c) || gauge_screen::screen_char(host, event.c) || stock_screen::screen_char(host, event.c) {
+        if gauge_screen::screen_char(host, event.c) || frogport_screen::screen_char(host, event.c) || stock_screen::screen_char(host, event.c)
+            || link_screen::screen_char(host, event.c)
+        {
             return Flow::Cancel;
         }
         jei::screen_char_typed_pre(host, event)
@@ -2249,6 +2286,8 @@ impl Hooks for CreateMod {
             || gauge_screen::screen_pressed(host, event.screen, event.button, event.modifiers)
             || stock_screen::screen_pressed(host, event.screen, event.button, event.modifiers)
             || gearshifts::screen_pressed(host, event.screen, event.button)
+            || threshold_screen::screen_pressed(host, event.screen, event.button)
+            || link_screen::screen_pressed(host, event.screen, event.button)
         {
             return Flow::Cancel;
         }
@@ -2317,6 +2356,9 @@ impl Hooks for CreateMod {
         belt_hooks::connector_preview(host);
         glue::client_tick(host);
         gearshifts::client_tick(host);
+        threshold_screen::client_tick(host);
+        link_screen::client_tick(host);
+        links::client_tick(host);
         stock_screen::client_tick(host);
         conveyor_hooks::client_tick(host);
         frogport_hooks::client_tick(host);
@@ -2730,6 +2772,8 @@ impl Hooks for CreateMod {
         let _in = dims::at(&*host);
         jei::screen_render_post(host, event);
         gearshifts::screen_render_post(host, event);
+        threshold_screen::screen_render_post(host, event);
+        link_screen::screen_render_post(host, event);
         stock_screen::screen_render_post(host, event);
         frogport_screen::screen_render_post(host, event);
         gauge_screen::screen_render_post(host, event);
@@ -2799,6 +2843,8 @@ impl Hooks for CreateMod {
         if stock_screen::screen_scrolled(host, event.screen, dy as f32, shift, control)
             || gearshifts::screen_scrolled(host, event.screen, dy > 0.0, shift)
             || gauge_screen::screen_scrolled(host, event.screen, dy > 0.0, shift)
+            || threshold_screen::screen_scrolled(host, event.screen, dy > 0.0, shift)
+            || link_screen::screen_scrolled(host, event.screen, dy > 0.0, shift)
         {
             return Flow::Cancel;
         }
@@ -2845,6 +2891,8 @@ impl Hooks for CreateMod {
         let _in = dims::at(&*host);
         jei::screen_closing(host, event);
         gearshifts::screen_closing(host);
+        threshold_screen::screen_closing(host);
+        link_screen::screen_closing(host);
         stock_screen::screen_closing(host);
         frogport_screen::screen_closing(host);
         gauge_screen::screen_closing(host);
@@ -2993,6 +3041,12 @@ impl Hooks for CreateMod {
             && state().lock().is_ok_and(|st| steam_hooks::slot_active(&st.storage.steam, &st.kinetics, pos))
         {
             value_settings::draw_hover_tip(event.draw, &["Rotation Direction", "Click and hold to edit"]);
+        }
+
+        if let Some((pos, _)) = observers::aimed_slot(host) {
+            let set = redstone::redstone().watchers.get(&pos).is_some_and(|w| w.filter.is_some());
+            let tip = if set { "Click with item to replace" } else { "Click with item to set" };
+            value_settings::draw_hover_tip(event.draw, &["Filter", tip]);
         }
 
         // `LinkRenderer` and `ScrollValueRenderer`
@@ -3498,6 +3552,29 @@ impl Hooks for CreateMod {
                         return Flow::Cancel;
                     }
                 }
+                let held = held_id.as_deref().zip(event.click.stack);
+                let has_text = || nixie::has_text(client, level, event.click.pos);
+                if links::classify(client, level, &state_str, event.click.pos, held, sneaking, click_face).is_some() {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
+                let at = |pos| belt_hooks::block_string(client, level, pos);
+                let free = |pos| at(pos).is_some_and(|s| is_replaceable_state(&s));
+                let on_board = boards::classify(
+                    client, &state_str, event.click.pos, held, sneaking, click_face, click_point, at, free,
+                );
+                if on_board.is_some() {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
+                if nixie::classify(client, &state_str, held, sneaking, has_text).is_some() {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
+                if observers::classify(&state_str, event.click.pos, held_id.as_deref(), sneaking, click_face, click_point) {
+                    *event.cancellation_result = InteractionResult::Success;
+                    return Flow::Cancel;
+                }
                 if let Some(click) = redstone::classify(
                     &state_str, event.click.pos, held_id.as_deref(), sneaking, click_face, click_point,
                 ) {
@@ -3886,6 +3963,42 @@ impl Hooks for CreateMod {
                 && let (Some(face), Ok(mut st)) = (vault_face, state().lock())
             {
                 st.placing_tanks.push(tank_hooks::Placing { player: event.click.player, on: pos, face });
+            }
+            let held = held_id.as_deref().zip(event.click.stack);
+            if let Some(click) = links::classify(&*server, level, &state_str, pos, held, sneaking, click_face) {
+                links::click_server(server, level, pos, click_face, event.click.player, click);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            let on_board = {
+                let at = |pos| belt_hooks::block_string(&*server, level, pos);
+                let free = |pos| at(pos).is_some_and(|s| is_replaceable_state(&s));
+                boards::classify(&*server, &state_str, pos, held, sneaking, click_face, click_point, at, free)
+            };
+            if let Some((click, first, line)) = on_board {
+                if let boards::Click::Extend(place) = click {
+                    if boards::extend(server, level, &state_str, place) {
+                        consume_held_in_survival(server, event.click.player, boards::ID);
+                    }
+                } else {
+                    boards::click_server(server, level, first, line, click);
+                }
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            let has_text = || nixie::has_text(&*server, level, pos);
+            if let Some(click) = nixie::classify(&*server, &state_str, held, sneaking, has_text) {
+                nixie::click_server(server, level, pos, &state_str, click);
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if observers::classify(&state_str, pos, held_id.as_deref(), sneaking, click_face, click_point) {
+                if let Ok(mut st) = state().lock() {
+                    let player = event.click.player;
+                    st.pending_filters.push((pos, funnel_hooks::FilterChange::Item { player }));
+                }
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
             }
             if let Some(click) = vault_hooks::classify(&state_str, held_id.as_deref(), sneaking, vault_face) {
                 vault_hooks::click_server(server, level, pos, &state_str, event.click.player, click);
@@ -4478,6 +4591,7 @@ impl CreateMod {
         let mut glue_requests = Vec::new();
         let mut steam_writes = steam_hooks::Writes::default();
         let mut packager_writes = packager_hooks::PackagerWrites::default();
+        let mut watcher_writes = observers::Writes::default();
         let mut stock_writes = stock_hooks::StockWrites::default();
         let mut frogport_writes = frogport_hooks::Writes::default();
         let mut gauge_writes = gauge_hooks::Writes::default();
@@ -4887,6 +5001,7 @@ impl CreateMod {
             );
 
 
+            observers::tick(host, overworld, &mut st, &mut watcher_writes);
             // Under the same lock as the new state, so no frame sees one without the other.
             st.server_clock.tick();
         }
@@ -4928,6 +5043,7 @@ impl CreateMod {
         glue::answer(host, overworld, glue_requests);
         steam_hooks::apply_writes(host, overworld, steam_writes);
         packager_hooks::apply_writes(host, overworld, packager_writes);
+        observers::apply_writes(host, overworld, watcher_writes);
         stock_hooks::apply_writes(host, overworld, stock_writes);
         frogport_hooks::apply_writes(host, overworld, frogport_writes);
         gauge_hooks::apply_writes(host, overworld, gauge_writes);
