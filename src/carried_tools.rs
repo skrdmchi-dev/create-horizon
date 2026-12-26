@@ -395,7 +395,7 @@ impl Tools {
 
 /// The way a bearing looks, and how far it turned in the last tick.
 fn turning(bearings: &crate::windmills::Windmills, owner: Owner, body: &Body) -> Option<(Dir, f32)> {
-    let Owner::Bearing(pos) = owner else { return None };
+    let (Owner::Bearing(pos) | Owner::MinuteHand(pos)) = owner else { return None };
     let turned = (body.now.angle - body.before.angle + 540.0).rem_euclid(360.0) - 180.0;
     bearings.get(&pos).map(|b| (b.facing, turned))
 }

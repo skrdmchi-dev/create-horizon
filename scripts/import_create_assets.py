@@ -500,6 +500,8 @@ ROTATION_MODES = {"clockwise": (3, 1), "counter_clockwise": (4, 5)}
 MOVEMENT_MODES = {"rotate_place": (6, 1), "rotate_place_returned": (7, 1), "rotate_never_place": (8, 1),
                   "move_place": (9, 1), "move_place_returned": (10, 1), "move_never_place": (11, 1)}
 
+CLOCK_HANDS = {"hour_first": (5, 5), "minute_first": (6, 5), "hour_first_24": (7, 5)}
+
 
 def write_mode_icon(write, icons, folder, name, column, row):
     """An icon of `AllIcons` for a value box in the world and for the board's cursor."""
@@ -608,6 +610,8 @@ def import_windmill(source: str, create_assets: str) -> int:
         write_mode_icon(write, icons, "rotation_mode", name, column, row)
     for name, (column, row) in MOVEMENT_MODES.items():
         write_mode_icon(write, icons, "movement_mode", name, column, row)
+    for name, (column, row) in CLOCK_HANDS.items():
+        write_mode_icon(write, icons, "clock_hands", name, column, row)
     # One block face of the box shown around glued blocks.
     glue = os.path.join(source, "src", "main", "resources", "assets", "create", "textures", "special", "glue.png")
     with open(glue, "rb") as f:
