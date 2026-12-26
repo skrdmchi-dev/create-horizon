@@ -19,6 +19,8 @@ use crate::tunnels::add;
 const FOLDER: &str = "create:block/connected/";
 const COLUMNS: usize = 8;
 const ROWS: usize = 6;
+/// How far from the edge of its tile a face starts, of the tile.
+const EDGE: f32 = 1.0 / 256.0;
 
 const U: u8 = 1;
 const UR: u8 = 2;
@@ -68,6 +70,9 @@ fn sheet_axes(side: Dir) -> [Dir; 2] {
 const WOODS: [&str; 11] = [
     "oak", "spruce", "birch", "acacia", "jungle", "dark_oak", "mangrove", "crimson", "warped", "cherry", "bamboo",
 ];
+
+/// The windows drawn see-through, `WindowBlock.isTranslucent`.
+const TRANSLUCENT: [&str; 2] = ["create:birch_window", "create:weathered_iron_window"];
 
 fn axis_name(side: Dir) -> &'static str {
     side.axis().name()
@@ -322,11 +327,17 @@ pub fn faces_of(blocks: &[Held]) -> Vec<Option<Vec<Drawn>>> {
     blocks.iter().zip(found).map(|(held, model)| Some(faces(held, model?))).collect()
 }
 
-/// Between two casings, or two of a kind, nothing is seen.
+/// Whether a neighbour hides a side: a casing, or `ConnectedGlassBlock.skipRendering` and `WindowBlock`'s.
 fn hidden<'a>(read: &impl Fn(Pos) -> Option<&'a str>, pos: Pos, side: Dir) -> bool {
-    let (Some(own), Some(next)) = (read(pos), read(add(pos, side.vector()))) else { return false };
-    let full = |s: &str| id_of(s).ends_with("_casing");
-    full(next) || id_of(own) == id_of(next) && matches!(id_of(own), "create:framed_glass" | "create:oak_window")
+    let (Some(own), Some(next)) = (read(pos).map(id_of), read(add(pos, side.vector())).map(id_of)) else { return false };
+    let glass = |id: &str| id.starts_with("create:") && (id.ends_with("framed_glass") || id.ends_with("_window"));
+    if next.ends_with("_casing") {
+        return true;
+    }
+    if !glass(own) || !glass(next) {
+        return false;
+    }
+    own == next || !own.ends_with("_window") || !TRANSLUCENT.contains(&own) && side.axis() != Axis::Y
 }
 
 fn shown<'a>(read: &impl Fn(Pos) -> Option<&'a str>, pos: Pos, face: &Face) -> Drawn {
@@ -344,7 +355,10 @@ fn shown<'a>(read: &impl Fn(Pos) -> Option<&'a str>, pos: Pos, face: &Face) -> D
     let at = tile(mask);
     let (x, y) = ((at % COLUMNS) as f32, (at / COLUMNS) as f32);
     let [u0, v0, u1, v1] = face.uv;
-    let (across, along) = (|u: f32| (x + u) * 16.0 / COLUMNS as f32, |v: f32| (y + v) * 16.0 / ROWS as f32);
+    // Just inside the tile, or the edge of the next one shows as a line.
+    let inside = |v: f32| v.clamp(EDGE, 1.0 - EDGE);
+    let across = |u: f32| (x + inside(u)) * 16.0 / COLUMNS as f32;
+    let along = |v: f32| (y + inside(v)) * 16.0 / ROWS as f32;
     Drawn { sprite: face.sprite.clone(), corners: face.corners, uv: [across(u0), along(v0), across(u1), along(v1)] }
 }
 
@@ -392,6 +406,18 @@ mod tests {
         assert_eq!(mask(&[([0, 0, 0], alone), ([1, 0, 0], joined)], Dir::South), R);
         assert_eq!(mask(&[([0, 0, 0], alone), ([1, 0, 0], alone)], Dir::South), 0);
         assert_eq!(mask(&[([0, 0, 0], alone), ([0, 1, 0], alone)], Dir::South), U);
+    }
+
+    #[test]
+    fn glass_hides_the_sides_between() {
+        let hides = |own: &str, next: &str, side: Dir| {
+            let at = add([0; 3], side.vector());
+            hidden(&|p: Pos| if p == at { Some(next) } else { (p == [0; 3]).then_some(own) }, [0; 3], side)
+        };
+        let (glass, window) = ("create:framed_glass", "create:oak_window");
+        assert!(hides(glass, glass, Dir::Up) && hides(glass, window, Dir::Up));
+        assert!(hides(window, window, Dir::Up) && hides(window, glass, Dir::East) && !hides(window, glass, Dir::Up));
+        assert!(!hides(glass, "minecraft:stone", Dir::East) && !hides("create:layered_tuff", glass, Dir::East));
     }
 
     #[test]

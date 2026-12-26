@@ -1632,8 +1632,13 @@ impl Shell {
         let at: HashMap<Pos, &str> = body.blocks.iter().map(|b| (b.at, b.state.as_str())).collect();
         let opaque = |text: &str| host.block_state_id(text).and_then(|s| blocks.is_solid_render(s)).unwrap_or(false);
         let mut models: HashMap<String, Pieces> = HashMap::new();
-        for held in &body.blocks {
+        let joined = body.joined.get_or_init(|| connected::faces_of(&body.blocks));
+        for (i, held) in body.blocks.iter().enumerate() {
             let id = id_of(&held.state);
+            // Glass that joins is drawn with the other blocks that do.
+            if joined.get(i).is_some_and(Option::is_some) {
+                continue;
+            }
             let Some(name) = see_through(id) else { continue };
             let hidden = Dir::ALL.into_iter().filter(|d| {
                 at.get(&add(held.at, d.vector())).is_some_and(|next| id_of(next) == id || opaque(next))
@@ -1693,7 +1698,11 @@ pub fn draw_body(host: &dyn ClientHost, pos: Pos, body: &Body, partial: f32, dra
     draw.translate(std::array::from_fn(|i| (place.at[i] - f64::from(pos[i])) as f32));
     draw.rotate_about(axis, place.angle, [0.5; 3]);
     let joined = body.joined.get_or_init(|| connected::faces_of(&body.blocks));
-    for (i, held) in body.blocks.iter().enumerate().filter(|(_, b)| drawn_whole(id_of(&b.state))) {
+    for (i, held) in body.blocks.iter().enumerate() {
+        let faces = joined.get(i).and_then(Option::as_ref);
+        if faces.is_none() && !drawn_whole(id_of(&held.state)) {
+            continue;
+        }
         let Some(key) = host.block_key(id_of(&held.state)) else { continue };
         // The light where the block is now.
         let cell = place.to_world(corner(held.at).map(|v| v + 0.5)).map(|v| v.floor() as i32);
@@ -1705,7 +1714,7 @@ pub fn draw_body(host: &dyn ClientHost, pos: Pos, body: &Body, partial: f32, dra
         draw.set_light(light);
         if crate::copycats::is(id_of(&held.state)) {
             crate::copycats::draw_held(host, cell, &held.state, held.data.as_ref(), draw);
-        } else if let Some(faces) = joined.get(i).and_then(Option::as_ref) {
+        } else if let Some(faces) = faces {
             connected::draw(faces, draw);
         } else {
             draw.block(key, &properties);
