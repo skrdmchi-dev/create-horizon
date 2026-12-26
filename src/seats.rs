@@ -35,8 +35,6 @@ struct Seat {
 #[derive(Default)]
 struct Seats {
     seats: Vec<Seat>,
-    /// Displays that joined, some of which may be seats from a saved world.
-    joined: Vec<u32>,
     /// Chunks whose saved entities have loaded, and for how many ticks they were looked through.
     loaded: Vec<([i32; 2], u8)>,
 }
@@ -53,24 +51,8 @@ pub fn forget_world() {
     with(|s| *s = Seats::default());
 }
 
-pub fn joined(kind: &str, entity: u32) {
-    if kind == KIND {
-        with(|s| s.joined.push(entity));
-    }
-}
-
 pub fn loaded(chunk: [i32; 2]) {
     with(|s| s.loaded.push((chunk, 0)));
-}
-
-/// An entity is gone, or its chunk is.
-pub fn left(kind: &str, entity: u32) {
-    if kind == KIND {
-        with(|s| {
-            s.joined.retain(|id| *id != entity);
-            s.seats.retain(|seat| seat.entity.id() != entity);
-        });
-    }
 }
 
 /// Who sits at `pos`, on either side.
@@ -181,44 +163,34 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
     for (chunk, age) in with(|s| std::mem::take(&mut s.loaded)) {
         let low = [f64::from(chunk[0]) * 16.0, -2048.0, f64::from(chunk[1]) * 16.0];
         let there = level.entities_in(&*host, low, [low[0] + 16.0, 2048.0, low[2] + 16.0]);
+        // The game tells no display's joining, only that the chunk's entities have.
         for entity in there.unwrap_or_default() {
-            if entity.kind(&*host).is_some_and(|k| k.id(&*host) == KIND) {
-                eprintln!("[seatdbg] {} in loaded chunk {chunk:?}, age {age}", entity.id());
-                with(|s| s.joined.push(entity.id()));
+            if with(|s| s.seats.iter().any(|seat| seat.entity == entity))
+                || entity.kind(&*host).is_none_or(|k| k.id(&*host) != KIND)
+                || !entity.tags(&*host).is_some_and(|tags| tags.iter().any(|t| t == TAG))
+            {
+                continue;
+            }
+            if let Some(at) = entity.position(&*host) {
+                let pos = at.map(|v| v.floor() as i32);
+                let rider = entity.passengers(&*host).and_then(|p| p.into_iter().next());
+                with(|s| s.seats.push(Seat { entity, pos, rider }));
             }
         }
         if age < 20 {
             with(|s| s.loaded.push((chunk, age + 1)));
         }
     }
-    for id in with(|s| std::mem::take(&mut s.joined)) {
-        // While a world loads, the game may not find it yet. `left` tells when it's gone.
-        let found = host.entity(id).and_then(|e| Some((e, e.tags(&*host)?)));
-        let Some((entity, tags)) = found else {
-            eprintln!("[seatdbg] {id} not found: {:?}", host.entity(id).is_some());
-            with(|s| s.joined.push(id));
-            continue;
-        };
-        eprintln!("[seatdbg] {id} has tags {tags:?}");
-        if with(|s| s.seats.iter().any(|seat| seat.entity == entity))
-            || !tags.iter().any(|t| t == TAG)
-        {
-            continue;
-        }
-        if let Some(at) = entity.position(&*host) {
-            let pos = at.map(|v| v.floor() as i32);
-            let rider = entity.passengers(&*host).and_then(|p| p.into_iter().next());
-            eprintln!("[seatdbg] {id} adopted at {pos:?} alive {:?} vehicle {:?}", entity.is_alive(&*host), entity.is_vehicle(&*host));
-            with(|s| s.seats.push(Seat { entity, pos, rider }));
-        }
-    }
     // `SeatEntity.tick`
     for seat in with(|s| std::mem::take(&mut s.seats)) {
-        // Neither is known while its chunk loads.
+        // One that isn't loaded any more comes back with its chunk.
+        if seat.entity.is_alive(&*host) != Some(true) {
+            continue;
+        }
+        // The block isn't known while its chunk loads.
         let empty = seat.entity.is_vehicle(&*host) == Some(false);
         let gone = block_string(&*host, level, seat.pos).is_some_and(|s| !is(&s));
         if empty || gone {
-            eprintln!("[seatdbg] {} leaves: empty {empty} gone {gone}", seat.entity.id());
             leave(host, seat);
         } else {
             with(|s| s.seats.push(seat));
