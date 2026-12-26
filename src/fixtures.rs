@@ -589,7 +589,7 @@ impl BlockPart for HatchPart {
 }
 
 /// `ProperWaterloggedBlock.withWater`
-fn wet(level: &dyn LevelHost, pos: Pos) -> &'static str {
+pub fn wet(level: &dyn LevelHost, pos: Pos) -> &'static str {
     let there = level.block_state(pos).and_then(|s| level.state_string(s));
     if there.is_some_and(|s| s.starts_with("minecraft:water[level=0")) { "true" } else { "false" }
 }

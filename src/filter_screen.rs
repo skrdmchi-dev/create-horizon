@@ -5,7 +5,8 @@ use std::time::Instant;
 use mod_api::{ClientHost, DrawContext, ItemStack, ScreenRenderPostEvent, ScreenView, ServerHost, Text};
 
 use crate::filters::{self, Attribute, Mode, SLOTS, Settings};
-use crate::stock_screen::{Field, SHIFT, alpha, centred, inside, line, play, tooltip, wrap};
+use crate::addresses::{self, AddressBox};
+use crate::stock_screen::{SHIFT, alpha, centred, inside, line, play, tooltip, wrap};
 use crate::{CreateState, state};
 
 const INVENTORY: &str = "create:gui/player_inventory";
@@ -30,7 +31,7 @@ pub struct Ui {
     reference: Option<ItemStack>,
     attributes: Vec<Attribute>,
     chosen: usize,
-    address: Field,
+    address: AddressBox,
     focused: bool,
     /// The inventory slot whose item the mouse carries.
     carried: Option<usize>,
@@ -181,7 +182,7 @@ impl Ui {
             reference: None,
             attributes: Vec::new(),
             chosen: 0,
-            address: Field::new(address, 25),
+            address: AddressBox::new(address),
             focused: true,
             carried: None,
             swap: None,
@@ -244,7 +245,7 @@ impl Ui {
             Settings::List { items, .. } => items.fill(None),
             Settings::Attributes { tests, .. } => tests.clear(),
             Settings::Address(_) => {
-                self.address = Field::new(String::new(), self.address.limit);
+                self.address.clear();
                 self.focused = true;
             }
         }
@@ -298,7 +299,10 @@ pub fn open(host: &dyn ClientHost, stack: &ItemStack) {
     let Some(player) = host.local_player().map(|p| p.uuid()) else { return };
     let Some(settings) = Settings::of(host, stack) else { return };
     if let Ok(mut st) = state().lock() {
-        st.filter_ui = Some(Ui::new(stack.clone(), player, settings));
+        let mut ui = Ui::new(stack.clone(), player, settings);
+        ui.address.known = crate::clipboard::addresses(host, &st, None);
+        ui.address.start();
+        st.filter_ui = Some(ui);
     }
 }
 
@@ -306,7 +310,7 @@ pub fn open(host: &dyn ClientHost, stack: &ItemStack) {
 fn finish(st: &mut CreateState) {
     if let Some(mut ui) = st.filter_ui.take() {
         if let Settings::Address(address) = &mut ui.settings {
-            *address = ui.address.text;
+            *address = std::mem::take(&mut ui.address.text);
         }
         st.filter_edits.push(Edit { player: ui.player, before: ui.holder, settings: ui.settings });
     }
@@ -527,6 +531,9 @@ pub fn screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPostEve
             draw.gui_draw_item_decorations_with(stack, place, None);
         }
     }
+    if matches!(ui.settings, Settings::Address(_)) {
+        ui.address.draw_over(host, draw, address_spot(at), mouse);
+    }
     if let Some(place) = match hovered {
         Some(Spot::Ghost(i)) => Some(kind.ghost(at, i)),
         Some(Spot::Player(i)) => Some(kind.slot(at, i)),
@@ -602,6 +609,10 @@ fn with_ui<R>(host: &dyn ClientHost, act: impl FnOnce(&mut Ui) -> R) -> Option<R
     st.filter_ui.as_mut().map(act)
 }
 
+fn address_spot([x, y]: [f32; 2]) -> addresses::Spot {
+    addresses::Spot { at: [x + 44.0, y + 28.0], size: [129.0, 9.0], above: false }
+}
+
 /// True when the click was on this screen.
 pub fn screen_pressed(host: &dyn ClientHost, screen: &ScreenView<'_>, button: i32, modifiers: u32) -> bool {
     let inventory = host.local_inventory().unwrap_or_default();
@@ -609,10 +620,15 @@ pub fn screen_pressed(host: &dyn ClientHost, screen: &ScreenView<'_>, button: i3
     let clicked = with_ui(host, |ui| {
         let kind = Kind::of(&ui.settings);
         let over = kind.spot(kind.corner([screen.rect[2], screen.rect[3]]), screen.mouse);
+        let at = kind.corner([screen.rect[2], screen.rect[3]]);
+        if ui.focused && ui.address.click(host, address_spot(at), screen.mouse) {
+            return false;
+        }
         ui.focused = over == Some(Spot::Address);
+        ui.address.follow(ui.focused);
         let quick = modifiers & SHIFT != 0;
         match over {
-            Some(Spot::Address) if button == 1 => ui.address = Field::new(String::new(), ui.address.limit),
+            Some(Spot::Address) if button == 1 => ui.address.clear(),
             Some(Spot::Ghost(_)) if quick && matches!(kind, Kind::Attributes) => {}
             Some(Spot::Ghost(i)) => {
                 let carried = ui.carried.filter(|_| !quick).and_then(|c| inventory.get(c)?.clone());
@@ -644,6 +660,10 @@ pub fn screen_scrolled(host: &dyn ClientHost, screen: &ScreenView<'_>, up: bool,
     let scrolled = with_ui(host, |ui| {
         let kind = Kind::of(&ui.settings);
         let over = kind.spot(kind.corner([screen.rect[2], screen.rect[3]]), screen.mouse);
+        let at = kind.corner([screen.rect[2], screen.rect[3]]);
+        if ui.address.scroll(host, address_spot(at), screen.mouse, up) {
+            return None;
+        }
         if over == Some(Spot::Selector) { ui.scroll(up, shift) } else { None }
     });
     if let Some(pitch) = scrolled.flatten() {
@@ -655,9 +675,15 @@ pub fn screen_scrolled(host: &dyn ClientHost, screen: &ScreenView<'_>, up: bool,
 pub fn screen_key(host: &dyn ClientHost, key: &str) -> bool {
     with_ui(host, |ui| {
         let typing = ui.focused && matches!(ui.settings, Settings::Address(_));
+        if typing && ui.address.steer(key) {
+            return true;
+        }
         match key {
             "key.keyboard.escape" => return false,
-            "key.keyboard.enter" => ui.focused = false,
+            "key.keyboard.enter" => {
+                ui.focused = false;
+                ui.address.follow(false);
+            }
             _ if typing => {
                 ui.address.key(key);
             }

@@ -906,6 +906,11 @@ fn short_client(host: &mut dyn ClientHost, at: At, held: Option<&str>) {
     let mut message = None;
     {
         let Ok(mut st) = state().lock() else { return };
+        // `getFrogAddress`
+        let block = st.gauges.all.0.get(&at.pos).filter(|b| b.restocker);
+        let above = block.map(|b| b.support(at.pos)).map(|[x, y, z]| [x, y + 1, z]);
+        let frog = above.and_then(|pos| st.storage.frogports.0.get(&pos)).map(|p| p.filter.clone());
+        let known = crate::clipboard::addresses(host, &st, frog.as_deref().filter(|f| !f.trim().is_empty()));
         let CreateState { gauges, stock, .. } = &mut *st;
         let Some(gauge) = gauges.all.get(at) else { return };
         if !stock.may_interact(gauge.network, player) || turns_arrows(gauge, held) {
@@ -927,7 +932,7 @@ fn short_client(host: &mut dyn ClientHost, at: At, held: Option<&str>) {
                 gauges.client.ui = Some(Ui::choose(at));
             }
         } else if !held.is_some_and(stock_hooks::is_linked_item) {
-            gauges.client.ui = Ui::settings(&gauges.all, at);
+            gauges.client.ui = Ui::settings(&gauges.all, at, known);
         }
     }
     match message {

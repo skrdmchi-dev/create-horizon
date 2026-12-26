@@ -1426,10 +1426,11 @@ pub fn dismantle(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, player: u
         .player(player)
         .and_then(|p| p.is_creative(host))
         .unwrap_or(false);
+    let clipboard = crate::clipboard::dismantled(&*host, pos);
     let drops = level.destroy_block(host, pos, true, None, true);
     let drops = drops.map(|d| d.map(|all| all.into_iter().map(|s| crate::cloths::picked_up(pos, s)).collect::<Vec<_>>()));
     if let (Ok(Some(drops)), false, Some(p)) = (drops, creative, host.player(player)) {
-        for stack in drops {
+        for stack in drops.into_iter().chain(clipboard) {
             let _ = p.give_stack(host, stack);
         }
     }
@@ -1569,6 +1570,50 @@ pub fn filter_items(st: &CreateState, pos: Pos) -> Vec<(Option<Dir>, HeldItem)> 
         }
     }
     all
+}
+
+/// `FilteringBehaviour.getFilter` for a block with a filter slot, on the side of a tunnel. None when
+/// it has no slot.
+pub fn filter_slot(host: &dyn Host, st: &CreateState, pos: Pos, side: Dir) -> Option<Option<ItemStack>> {
+    if let Some(watcher) = crate::redstone::redstone().watchers.get(&pos) {
+        return Some(watcher.filter.clone());
+    }
+    if let Some(tunnel) = st.tunnels.get(pos).filter(|t| t.has_side(side)) {
+        return Some(tunnel.filters.iter().find(|(d, _)| *d == side).map(|(_, f)| f.clone()));
+    }
+    if let Some(chute) = st.storage.chutes.get(pos).filter(|c| c.state.smart) {
+        return Some(chute.filter.item.clone());
+    }
+    if let Some(cloth) = st.cloths.all.get(&pos).filter(|c| c.is_shop()) {
+        return Some(cloth.price.clone());
+    }
+    let named = |item: Option<&HeldItem>| Some(item.and_then(|i| i.with_count(1).stack(host)));
+    if st.known_basins.contains(&pos) {
+        return named(st.storage.basins.get(&pos).and_then(|b| b.filter.as_ref()));
+    }
+    if let Some(deployer) = st.storage.deployers.get(&pos) {
+        return Some(deployer.filter.clone());
+    }
+    if let Some(pipe) = st.storage.pipes.get(pos).filter(|p| p.shape.kind == crate::pipes::Kind::Smart) {
+        return named(pipe.filter.as_ref());
+    }
+    if st.kinetics.nodes.get(&pos).is_some_and(|n| n.block_id == crate::saw::ID) {
+        return named(st.storage.saws.get(&pos).and_then(|s| s.filter.as_ref()));
+    }
+    st.funnels.get(pos).filter(|f| f.state.brass).map(|f| f.filter.clone())
+}
+
+/// Puts a copied filter into the slot [`filter_slot`] speaks of.
+pub fn put_filter(
+    host: &dyn Host,
+    st: &mut CreateState,
+    pos: Pos,
+    side: Dir,
+    filter: Option<ItemStack>,
+    id: Option<&str>,
+) -> bool {
+    let side = st.tunnels.get(pos).is_some_and(|t| t.has_side(side)).then_some(side);
+    set_filter(host, st, pos, side, filter, id) == Some(true)
 }
 
 /// `FilteringBehaviour.setFilter` for whatever is at `pos`: whether it takes the item, or None when

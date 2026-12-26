@@ -18,7 +18,8 @@ use crate::belt_hooks::to_stack;
 use crate::persistence::{child, put, put_bool, put_text, text};
 use crate::stock::Summary;
 use crate::stock_hooks::{Ask, colored, id_tag, network_of};
-use crate::stock_screen::{Field, SHIFT, alpha, centred, inside, line, play, tooltip};
+use crate::addresses::{self, AddressBox};
+use crate::stock_screen::{SHIFT, alpha, centred, inside, line, play, tooltip};
 use crate::{CreateState, resolve_item_id, state};
 
 pub const ID: &str = "create:redstone_requester";
@@ -281,7 +282,7 @@ pub struct Ui {
     ticks: u32,
     /// `ghostInventory`, each with its amount.
     slots: [Option<Stack<ItemStack>>; SLOTS],
-    address: Field,
+    address: AddressBox,
     focused: bool,
     partial: bool,
     /// The inventory slot whose item the mouse carries.
@@ -345,7 +346,7 @@ impl Ui {
             opened: Instant::now(),
             ticks: 0,
             slots: std::array::from_fn(|_| items.next().map(|s| Stack { count: s.count.max(1), ..s })),
-            address: Field::new(requester.order.address.clone(), 25),
+            address: AddressBox::new(requester.order.address.clone()),
             focused: false,
             partial: requester.partial,
             carried: None,
@@ -379,14 +380,16 @@ pub fn open(host: &dyn ClientHost, pos: Pos) {
     let Ok(mut st) = state().lock() else { return };
     let Some(requester) = st.stock.requesters.get(&pos) else { return };
     if st.stock.may_interact(requester.freq, player) {
-        st.requester_ui = Some(Ui::new(pos, requester));
+        let mut ui = Ui::new(pos, requester);
+        ui.address.known = crate::clipboard::addresses(host, &st, None);
+        st.requester_ui = Some(ui);
     }
 }
 
 /// `RedstoneRequesterConfigurationPacket`
 fn finish(st: &mut CreateState) {
     if let Some(ui) = st.requester_ui.take() {
-        let order = Order { items: ui.slots.into_iter().flatten().collect(), address: ui.address.text };
+        let order = Order { items: ui.slots.into_iter().flatten().collect(), address: ui.address.text.clone() };
         st.stock.asks.push(Ask::Configure { requester: ui.pos, order, partial: ui.partial });
     }
 }
@@ -499,6 +502,7 @@ pub fn screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPostEve
             draw.gui_draw_item_decorations_with(&stack.payload, at, Some(&stack.count.to_string()));
         }
     }
+    ui.address.draw_over(host, draw, address_spot([x, y]), mouse);
     if let Some(at) = match hovered {
         Some(Spot::Ghost(i)) => Some(ghost_at([x, y], i)),
         Some(Spot::Player(i)) => Some(player_at([x, y], i)),
@@ -555,6 +559,10 @@ pub fn screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPostEve
     let _ = draw.gui_tooltip(&lines, mouse);
 }
 
+fn address_spot(at: [f32; 2]) -> addresses::Spot {
+    addresses::Spot { at: [at[0] + 55.0, at[1] + 68.0], size: [110.0, 10.0], above: false }
+}
+
 /// The row of `I_SEND_ONLY` in the icon sheet.
 const ICON_ROW: f32 = 12.0;
 
@@ -572,9 +580,14 @@ pub fn screen_pressed(host: &dyn ClientHost, screen: &ScreenView<'_>, button: i3
     let item = |slot: usize| to_stack(host, inventory.get(slot)?.as_ref()?);
     let over = spot(corner([screen.rect[2], screen.rect[3]]), screen.mouse);
     let clicked = with_ui(host, |ui| {
+        let at = corner([screen.rect[2], screen.rect[3]]);
+        if ui.focused && ui.address.click(host, address_spot(at), screen.mouse) {
+            return false;
+        }
         ui.focused = over == Some(Spot::Address);
+        ui.address.follow(ui.focused);
         match over {
-            Some(Spot::Address) if button == 1 => ui.address = Field::new(String::new(), ui.address.limit),
+            Some(Spot::Address) if button == 1 => ui.address.clear(),
             Some(Spot::Ghost(i)) if modifiers & SHIFT != 0 => ui.slots[i] = None,
             Some(Spot::Ghost(i)) => {
                 let carried = ui.carried.and_then(&item);
@@ -610,7 +623,11 @@ pub fn screen_pressed(host: &dyn ClientHost, screen: &ScreenView<'_>, button: i3
 
 pub fn screen_scrolled(host: &dyn ClientHost, screen: &ScreenView<'_>, up: bool, shift: bool) -> bool {
     let over = spot(corner([screen.rect[2], screen.rect[3]]), screen.mouse);
+    let at = corner([screen.rect[2], screen.rect[3]]);
     with_ui(host, |ui| {
+        if ui.address.scroll(host, address_spot(at), screen.mouse, up) {
+            return;
+        }
         if let Some(Spot::Ghost(i)) = over {
             ui.scroll(i, up, shift);
         }
@@ -620,9 +637,15 @@ pub fn screen_scrolled(host: &dyn ClientHost, screen: &ScreenView<'_>, up: bool,
 
 pub fn screen_key(host: &dyn ClientHost, key: &str) -> bool {
     with_ui(host, |ui| {
+        if ui.focused && ui.address.steer(key) {
+            return true;
+        }
         match key {
             "key.keyboard.escape" => return false,
-            "key.keyboard.enter" => ui.focused = false,
+            "key.keyboard.enter" => {
+                ui.focused = false;
+                ui.address.follow(false);
+            }
             _ if ui.focused => {
                 ui.address.key(key);
             }

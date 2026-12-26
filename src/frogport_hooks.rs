@@ -412,6 +412,10 @@ pub fn click(host: &dyn ClientHost, pos: Pos, held: Option<&str>, sneaking: bool
         let Ok(mut st) = state().lock() else { return };
         let st = &mut *st;
         let Some(port) = st.storage.frogports.0.get(&pos) else { return };
+        // The server writes its address down.
+        if held == Some(crate::clipboard::ID) {
+            return;
+        }
         if held == Some(GOGGLES) && !port.goggles {
             st.frog.asks.push(Ask::Goggles { port: pos });
             false

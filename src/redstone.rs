@@ -230,6 +230,12 @@ fn tone(host: &dyn Host, item: Option<&ItemStack>) -> Tone {
     Some((item.item(), color.unwrap_or(-1)))
 }
 
+/// `LinkBehaviour.setFrequency`
+pub fn set_frequency(host: &dyn Host, pos: Pos, which: usize, item: Option<ItemStack>) {
+    let tone = tone(host, item.as_ref());
+    redstone().set_tone(pos, which, item, tone);
+}
+
 /// `RedstoneLinkFrequencySlot`
 pub fn link_slot(facing: Dir, first: bool) -> Slot {
     let up = if first { 5.0 } else { 0.0 };

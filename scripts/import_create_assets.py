@@ -742,6 +742,7 @@ def import_stock(source: str, create_assets: str) -> int:
         ("textures/gui/filters.png", "textures/gui/sprites/gui/filters.png"),
         ("textures/gui/filters_2.png", "textures/gui/sprites/gui/filters_2.png"),
         ("textures/gui/stock_keeper_categories.png", "textures/gui/sprites/gui/stock_keeper_categories.png"),
+        ("textures/gui/clipboard.png", "textures/gui/sprites/gui/clipboard.png"),
         ("textures/gui/player_inventory.png", "textures/gui/sprites/gui/player_inventory.png"),
         ("textures/entity/logistics_hat.png", "textures/block/logistics_hat.png"),
         ("textures/block/link_details.png", None),
@@ -767,6 +768,15 @@ def import_stock(source: str, create_assets: str) -> int:
     # Create turns some boxes inside out to show their inner faces, which the game refuses.
     hat["elements"] = [e for e in hat["elements"] if all(a <= b for a, b in zip(e["from"], e["to"]))]
     write("logistics_hat", hat)
+    # The clipboard's picture says whether something is written on it: `ClipboardOverrides`.
+    def look(n):
+        return {"type": "minecraft:model", "model": f"create:item/clipboard_{n}"}
+
+    cases = [{"when": kind, "model": look(n)} for n, kind in ((1, "written"), (2, "editing"))]
+    select = {"type": "minecraft:select", "property": "minecraft:custom_model_data", "index": 0,
+              "cases": cases, "fallback": look(0)}
+    with open(os.path.join(create_assets, "items", "clipboard.json"), "w") as f:
+        json.dump({"model": select}, f, indent=2)
     face = {"uv": [0, 0, 16, 16], "texture": "#ring"}
     for n in frames:
         texture = f"create:block/wifi/{n}"

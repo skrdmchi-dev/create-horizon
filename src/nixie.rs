@@ -154,6 +154,11 @@ pub fn classify(
     if id == "minecraft:name_tag" {
         return stack.display_name_plain(host).map(Click::Show);
     }
+    if id == crate::clipboard::ID {
+        // The first line of the page it was closed on.
+        let first = crate::clipboard::Content::of(host, stack).and_then(|c| Some(c.last_viewed().first()?.text.clone()));
+        return Some(Click::Show(first.unwrap_or_default()));
+    }
     let dye = id.strip_prefix("minecraft:")?.strip_suffix("_dye")?;
     COLORS.iter().find(|c| c.0 == dye).map(|c| Click::Dye(c.0))
 }

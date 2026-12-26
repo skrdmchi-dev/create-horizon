@@ -5,6 +5,7 @@ use mod_api::{
     TooltipElement, text::TextStyle,
 };
 
+use crate::addresses::{self, AddressBox};
 use crate::engine::kinetics::Pos;
 use crate::engine::transport::Stack;
 use crate::state;
@@ -47,6 +48,11 @@ impl Field {
 
     fn byte(&self, at: usize) -> usize {
         self.text.char_indices().nth(at).map_or(self.text.len(), |(i, _)| i)
+    }
+
+    /// The text up to the cursor.
+    pub fn before(&self) -> String {
+        self.text[..self.byte(self.cursor)].to_owned()
     }
 
     pub fn type_char(&mut self, c: char) -> bool {
@@ -199,7 +205,7 @@ pub struct Ui {
     /// `forcedEntries`: what to show at most until the stock updates.
     forced: Vec<(ItemStack, u32)>,
     search: Field,
-    address: Field,
+    address: AddressBox,
     focus: Focus,
     ignore_char: bool,
     refresh: bool,
@@ -285,7 +291,7 @@ impl Ui {
             recipes: Vec::new(),
             forced: Vec::new(),
             search: Field::new(String::new(), 50),
-            address: Field::new(address, 25),
+            address: AddressBox::new(address),
             focus: Focus::None,
             ignore_char: false,
             refresh: false,
@@ -607,6 +613,7 @@ pub fn open(host: &dyn ClientHost, pos: Pos) -> bool {
     ui.program = held.map(|stack| (stack, player));
     ui.filters = ticker.categories.iter().map(|f| (f.clone(), host.hover_name(f))).collect();
     ui.hidden = ticker.hidden.get(&player).cloned().unwrap_or_default();
+    ui.address.known = crate::clipboard::addresses(host, &st, None);
     st.stock_ui = Some(ui);
     true
 }
@@ -615,7 +622,7 @@ pub fn open(host: &dyn ClientHost, pos: Pos) -> bool {
 fn finish(st: &mut CreateState) {
     if let Some(ui) = st.stock_ui.take() {
         st.stock.asks.push(Ask::Hide { ticker: ui.ticker, player: ui.player, hidden: ui.hidden });
-        st.stock.asks.push(Ask::Order { ticker: ui.ticker, player: ui.player, items: Vec::new(), crafts: Vec::new(), address: ui.address.text });
+        st.stock.asks.push(Ask::Order { ticker: ui.ticker, player: ui.player, items: Vec::new(), crafts: Vec::new(), address: ui.address.text.clone() });
     }
 }
 
@@ -738,6 +745,7 @@ pub fn screen_closing(host: &dyn ClientHost) {
     requester::screen_closing(host);
     crate::filter_screen::screen_closing(host);
     crate::category_screen::screen_closing(host);
+    crate::clipboard_screen::screen_closing(host);
     if let Ok(mut st) = state().lock()
         && is_open(host, &st)
     {
@@ -818,6 +826,7 @@ pub fn screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPostEve
     requester::screen_render_post(host, event);
     crate::filter_screen::screen_render_post(host, event);
     crate::category_screen::screen_render_post(host, event);
+    crate::clipboard_screen::screen_render_post(host, event);
     let Ok(st) = state().lock() else { return };
     if !is_open(host, &st) {
         return;
@@ -986,6 +995,7 @@ pub fn screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPostEve
         }
     }
 
+    ui.address.draw_over(host, draw, address_spot(place), mouse);
     if crate::jei::is_viewing() {
         return;
     }
@@ -1017,6 +1027,10 @@ fn confirm(place: Place) -> [f32; 4] {
     [place.x + 143.0, place.y + place.height - 39.0, 78.0, 18.0]
 }
 
+fn address_spot(place: Place) -> addresses::Spot {
+    addresses::Spot { at: [place.x + 27.0, place.y + place.height - 36.0], size: [92.0, 10.0], above: true }
+}
+
 fn lock(place: Place) -> [f32; 4] {
     [place.x + 187.0, place.y + 19.0, 15.0, 15.0]
 }
@@ -1045,6 +1059,7 @@ pub fn screen_pressed(host: &dyn ClientHost, screen: &ScreenView<'_>, button: i3
         let click = vec![("minecraft:ui.button.click", 1.0, 1.0)];
         if inside(mouse, [place.x + 71.0, place.y + 22.0, 100.0, 9.0]) && (left || right) {
             ui.focus = Focus::Search;
+            ui.address.follow(false);
             if right {
                 ui.search = Field::new(String::new(), ui.search.limit);
                 ui.filter(host, true);
@@ -1053,9 +1068,17 @@ pub fn screen_pressed(host: &dyn ClientHost, screen: &ScreenView<'_>, button: i3
         }
         if inside(mouse, [place.x + 27.0, place.y + place.height - 36.0, 92.0, 10.0]) && (left || right) {
             ui.focus = Focus::Address;
+            ui.address.follow(true);
+            if right {
+                ui.address.clear();
+            }
+            return Vec::new();
+        }
+        if ui.focus == Focus::Address && ui.address.click(host, address_spot(place), mouse) {
             return Vec::new();
         }
         ui.focus = Focus::None;
+        ui.address.follow(false);
         let bar = [place.items()[0] + COLS as f32 * CELL, place.y + 16.0, 8.0, place.height - 98.0];
         if left && ui.max_scroll(place) > 0.0 && inside(mouse, bar) {
             ui.dragging = true;
@@ -1113,6 +1136,9 @@ pub fn screen_scrolled(host: &dyn ClientHost, screen: &ScreenView<'_>, by: f32, 
     let place = Place::new([screen.rect[2], screen.rect[3]]);
     let steps = by.abs().ceil() * by.signum();
     let sounds = with_ui(host, |ui, _| {
+        if ui.address.scroll(host, address_spot(place), screen.mouse, by > 0.0) {
+            return Vec::new();
+        }
         let max = ui.max_scroll(place);
         match ui.hovered(place, screen.mouse) {
             Some(slot) if matches!(slot, Slot::Order(_) | Slot::Recipe(_)) || shift || max == 0.0 => {
@@ -1135,6 +1161,9 @@ pub fn screen_scrolled(host: &dyn ClientHost, screen: &ScreenView<'_>, by: f32, 
 pub fn screen_key(host: &dyn ClientHost, key: &str, modifiers: u32) -> bool {
     with_ui(host, |ui, asks| {
         ui.ignore_char = false;
+        if ui.focus == Focus::Address && ui.address.steer(key) {
+            return true;
+        }
         if key == "key.keyboard.escape" {
             return false;
         }
@@ -1150,7 +1179,10 @@ pub fn screen_key(host: &dyn ClientHost, key: &str, modifiers: u32) -> bool {
                     ui.filter(host, true);
                 }
             }
-            Focus::Address if key == "key.keyboard.enter" => ui.focus = Focus::None,
+            Focus::Address if key == "key.keyboard.enter" => {
+                ui.focus = Focus::None;
+                ui.address.follow(false);
+            }
             Focus::Address => {
                 ui.address.key(key);
             }

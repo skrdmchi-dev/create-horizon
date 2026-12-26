@@ -1964,6 +1964,14 @@ fn machines(host: &dyn Host, st: &CreateState) -> (BTreeMap<Pos, Compound>, Hash
             add(pos, "TableCloth", write_cloth(&host, cloth));
         }
     }
+    for (&pos, item) in &st.clipboards.all {
+        blocks.insert(pos);
+        if let Some(saved) = item.as_ref().and_then(|s| s.to_saved_nbt(host)) {
+            let mut c = Compound::new();
+            put(&mut c, "Item", Tag::Compound(saved));
+            add(pos, "Clipboard", c);
+        }
+    }
     for (&pos, ticker) in &st.stock.tickers {
         blocks.insert(pos);
         let mut c = Compound::new();
@@ -2383,6 +2391,11 @@ pub fn restore_ghost(host: &dyn Host, st: &mut CreateState, pos: Pos, id: &str, 
         id if crate::cloths::is_cloth(id) => {
             if let (Some(c), Some(cloth)) = (child(c, "TableCloth"), st.cloths.all.get_mut(&pos)) {
                 read_cloth(host, c, cloth);
+            }
+        }
+        crate::clipboard::ID => {
+            if let Some(item) = child(c, "Clipboard").and_then(|c| child(c, "Item")) {
+                st.clipboards.restore(pos, ItemStack::from_saved_nbt(host, item));
             }
         }
         crate::requester::ID => {

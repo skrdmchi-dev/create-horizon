@@ -5,7 +5,7 @@
 param(
     [Parameter(Mandatory)][string]$Build,
     [string]$Tag = "after",
-    [ValidateSet("", "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes", "categories", "crafting")][string]$Part = "",
+    [ValidateSet("", "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes", "categories", "crafting", "clipboard")][string]$Part = "",
     # Where the "+" of the recipe is, for the part "crafting".
     [int[]]$Plus = @(390, 136),
     [string]$Version = "nightly-2026-12-20-c666da0"
@@ -13,7 +13,7 @@ param(
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path (Split-Path $repo -Parent) "stock-verify\$Tag"
-$parts = "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes", "categories", "crafting"
+$parts = "order", "links", "request", "restock", "recipe", "merge", "shop", "keeper", "list", "attributes", "categories", "crafting", "clipboard"
 if (-not $Part) {
     $children = foreach ($p in $parts) {
         Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Build $Build -Tag $Tag -Part $p"
@@ -453,6 +453,34 @@ try {
         Do-Ctl click-at ($x + 40) ($y + $tall - 31); Do-Ctl type "Main Base"; Do-Ctl wait 3; Do-Ctl click-at ($x + 180) ($y + $tall - 30); Do-Ctl wait 40; Shot "06_sent"; Do-Ctl key esc tap; Do-Ctl wait 5
         Holds "six iron and three sticks left" '"count":34,"item":"minecraft:iron_ingot".*"count":7,"item":"minecraft:stick"' 2 120 2
         Stand 4.0 121 5.0; Click 2.5 122.0 2.5; Do-Ctl wait 4; Carries "the package knows the recipe" 'ordered_crafts:\[\{count:3,(?:(?!ordered_stacks).)*iron_ingot'; Add-Content $log ((Ctl inventory).Trim())
+    }
+    if ($Part -eq "clipboard") {
+        Shot "00_size"; Screen-Size; $x = [math]::Truncate(($w - 256) / 2); $y = [math]::Truncate(($h - 256) / 2)
+        function Tap($dx, $dy) { Do-Ctl click-at ($x + $dx) ($y + $dy); Do-Ctl wait 3 }
+        function Hit($px, $py, $pz) { Do-Ctl look-at $px $py $pz; Start-Sleep -Milliseconds 250; Do-Ctl mouse left click; Do-Ctl wait 4 }
+        Do-Ctl command "clear @s"; Hold "create:clipboard" 1; Use-Item; Shot "01_empty"
+        Do-Ctl type "Iron ingots"; Do-Ctl key enter tap; Do-Ctl type "A long line that has to go on in the next row"; Do-Ctl key enter tap; Do-Ctl type "#Main Base"; Do-Ctl key enter tap; Do-Ctl type "#Mine"; Do-Ctl wait 3; Shot "02_written"
+        Tap 48 47; Tap 188 228; Do-Ctl type "Page two"; Do-Ctl wait 3; Shot "03_page_two"; Tap 60 228; Shot "04_checked"; Tap 243 176; Do-Ctl wait 10
+        Carries "the item keeps the text" 'checked:1b.*Iron ingots.*#Main Base.*Page two.*type:.{0,2}written'; Shot "05_in_hand"
+        # On a wall, on the floor, read there, and back into the hand.
+        Do-Ctl fill 2 120 1 12 123 1 minecraft:stone; Stand 4.5 120 5.0; Sneak $true; Aim 4 121 1 south; Sneak $false; Do-Ctl wait 5
+        Note ("block " + (Block 4 121 2)); Do-Ctl command "clear @s"; Do-Ctl look-at 4.5 121.5 2.0; Do-Ctl wait 4; Shot "06_on_wall"
+        Do-Ctl mouse right click; Do-Ctl wait 8; Shot "07_read"; Do-Ctl key esc tap; Do-Ctl wait 5
+        Restart; Do-Ctl select 1; Stand 4.5 120 5.0; Do-Ctl command "gamemode survival"; Hit 4.5 121.5 2.0; Do-Ctl wait 5; Carries "it comes back into the hand" 'checked:1b.*#Main Base.*Page two'; Do-Ctl command "gamemode creative"
+        # From one Smart Chute to another, and from one Pulse Repeater to another.
+        Do-Ctl command "item replace entity @s hotbar.1 with minecraft:iron_ingot"; Do-Ctl select 2; foreach ($at in 8, 10) { Do-Ctl setblock $at 121 2 "minecraft:chest[facing=north]"; Do-Ctl setblock $at 122 2 "create:smart_chute[powered=false]"; Do-Ctl setblock $at 123 2 "minecraft:chest[facing=north]" }
+        Stand 8.5 122 5.2; Click 8.5 122.69 2.97; Do-Ctl wait 4; Do-Ctl select 1; Do-Ctl look-at 8.5 122.3 2.9; Do-Ctl wait 5; Shot "08_tip"; Click 8.5 122.3 2.9; Do-Ctl wait 3; Shot "09_copied"; Carries "the settings are on the clipboard" 'copied_values:.*Filtering.*iron_ingot'
+        Stand 10.5 122 5.2; Do-Ctl look-at 10.5 122.3 2.9; Do-Ctl wait 5; Shot "10_paste_tip"; Hit 10.5 122.3 2.9; Shot "11_pasted"
+        Do-Ctl container 10 123 2 minecraft:cobblestone 30 0; Do-Ctl container 10 123 2 minecraft:iron_ingot 20 1; Do-Ctl wait 50; Holds "iron passes the other chute" '"count":20,"item":"minecraft:iron_ingot"' 10 121 2; Holds "stone stays" '"count":30,"item":"minecraft:cobblestone"' 10 123 2
+        Do-Ctl setblock 14 120 3 "create:pulse_repeater[inverted=true]"; Do-Ctl setblock 16 120 3 "create:pulse_repeater[inverted=false]"; Do-Ctl wait 5; Stand 15.0 120 6.0; Click 14.5 120.12 3.5; Hit 16.5 120.12 3.5; Do-Ctl wait 4
+        $made = Block 16 120 3; Note ("{0} the repeater is turned over: {1}" -f $(if ($made -match "inverted.{0,3}true") { "PASS" } else { "FAIL" }), $made)
+        # Its addresses are offered in a Package Filter; without a clipboard a tip says how.
+        Do-Ctl command "item replace entity @s hotbar.1 with create:package_filter"; Do-Ctl select 2; Use-Item; Do-Ctl type "M"; Do-Ctl wait 3; Shot "12_offers"; Do-Ctl key down tap; Do-Ctl key tab tap; Do-Ctl wait 3; Shot "13_taken"; Do-Ctl key esc tap; Do-Ctl wait 8; Do-Ctl command "clear @s create:clipboard"; Carries "the address was taken" 'Mine'
+        # A second clipboard takes the lines of the first off the wall, on either click.
+        Do-Ctl command "clear @s"; Do-Ctl setblock 5 121 2 "create:clipboard[face=wall,facing=south]"; Do-Ctl select 1; Stand 4.5 120 5.0; Do-Ctl look-at 5.5 121.5 2.0; Do-Ctl wait 3; Do-Ctl mouse right click; Do-Ctl wait 8; Do-Ctl type "#Depot"; Do-Ctl wait 3; Do-Ctl key esc tap; Do-Ctl wait 8
+        Hold "create:clipboard" 1; Do-Ctl look-at 5.5 121.5 2.0; Do-Ctl wait 5; Shot "15_copy_tip"; Hit 5.5 121.5 2.0; Do-Ctl wait 3; Shot "16_entries"; Carries "it has the other's lines" '#Depot'
+        Do-Ctl setblock 5 121 1 minecraft:air; Do-Ctl wait 5; Has "without its wall it drops" "entity @e[type=item,nbt={Item:{id:'create:clipboard'}}]"
+        Do-Ctl command "clear @s"; Hold "create:package_filter" 1; Use-Item; $fx = [math]::Truncate(($w - 218) / 2) - 11; Do-Ctl scroll-at ($fx + 44 + 129 + 10) ([math]::Truncate(($h - 79 - 112) / 2) + 7 + 30) 1; Do-Ctl wait 3; Shot "14_tip"; Do-Ctl key esc tap
     }
 }
 catch { Note "FAILED: $_" }
